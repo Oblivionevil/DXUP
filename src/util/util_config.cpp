@@ -310,6 +310,14 @@ namespace dxup {
       if (dllFolder.empty())
         return {};
       std::string text;
+      // DXUP_CONFIG_FILE: a dxup.conf anywhere, over everything else (as
+      // DXVK_CONFIG_FILE). A path that cannot be read counts as not set.
+      wchar_t envPath[MAX_PATH * 2] = {};
+      const DWORD envLength = GetEnvironmentVariableW(L"DXUP_CONFIG_FILE", envPath, DWORD(std::size(envPath)));
+      if (envLength && envLength < std::size(envPath) && readFile(envPath, text)) {
+        configSource() = narrow(envPath) + " (DXUP_CONFIG_FILE)";
+        return text;
+      }
       if (readFile(dllFolder + L"\\dxup.conf", text)) {
         configSource() = narrow(dllFolder) + "\\dxup.conf";
         return text;

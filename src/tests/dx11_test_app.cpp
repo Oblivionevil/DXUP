@@ -493,6 +493,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"games_config", &Dx11TestApp::testGamesConfig},
         {"games_config_alias", &Dx11TestApp::testGamesConfigAlias},
         {"games_config_global", &Dx11TestApp::testGamesConfigGlobal},
+        {"config_file_env", &Dx11TestApp::testConfigFileEnv},
         {"gpu_spoof", &Dx11TestApp::testGpuSpoof},
         {"forced_sgssaa", &Dx11TestApp::testForcedSgssaa},
         {"forced_msaa_targets", &Dx11TestApp::testForcedMsaaTargets},
@@ -9945,6 +9946,38 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
       SetEnvironmentVariableA("DXUP_INSTALL_DIR", nullptr);
       DeleteFileA(configPath.c_str());
       RemoveDirectoryA(installDir.c_str());
+      return passed;
+    }
+
+    // DXUP_CONFIG_FILE names a dxup.conf elsewhere, which wins over the one
+    // next to the DLL (8 samples from it against 2 there); a path that cannot
+    // be read counts as not set (8 from the one next to the DLL).
+    bool testConfigFileEnv(std::string& error) {
+      char tempPath[MAX_PATH] = {};
+      GetTempPathA(MAX_PATH, tempPath);
+      const std::string dir = std::string(tempPath) + "dxup_config_env_test";
+      CreateDirectoryA(dir.c_str(), nullptr);
+      const std::string envConfig = dir + "\\elsewhere.conf";
+      FILE* file = nullptr;
+      if (fopen_s(&file, envConfig.c_str(), "wb") || !file) {
+        error = "cannot write " + envConfig;
+        return false;
+      }
+      std::fputs("d3d11.msaaSamples = 8\n", file);
+      std::fclose(file);
+      SetEnvironmentVariableA("DXUP_CONFIG_FILE", envConfig.c_str());
+      bool passed = runChildWithConfig("d3d11.msaaSamples = 2\n", "--msaa-child edge", error);
+      if (!passed)
+        error = "DXUP_CONFIG_FILE over dxup.conf: " + error;
+      if (passed) {
+        SetEnvironmentVariableA("DXUP_CONFIG_FILE", (dir + "\\missing.conf").c_str());
+        passed = runChildWithConfig("d3d11.msaaSamples = 8\n", "--msaa-child edge", error);
+        if (!passed)
+          error = "an unreadable DXUP_CONFIG_FILE: " + error;
+      }
+      SetEnvironmentVariableA("DXUP_CONFIG_FILE", nullptr);
+      DeleteFileA(envConfig.c_str());
+      RemoveDirectoryA(dir.c_str());
       return passed;
     }
 
