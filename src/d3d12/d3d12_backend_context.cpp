@@ -3121,6 +3121,11 @@ namespace dxup::d3d12 {
       d3d12Rects[i].right  = rects[i].right;
       d3d12Rects[i].bottom = rects[i].bottom;
     }
+    // The tracked rectangles are on the command list: a reset, a pass of
+    // DXUP's own and foreign commands set them again. Rasterizer state
+    // changes resend the same ones.
+    if (count == m_trackedScissorCount && !std::memcmp(m_trackedScissors, d3d12Rects, count * sizeof(D3D12_RECT)))
+      return;
     m_trackedScissorCount = count;
     std::memcpy(m_trackedScissors, d3d12Rects, count * sizeof(D3D12_RECT));
     m_cmdList->RSSetScissorRects(count, d3d12Rects);
