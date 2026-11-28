@@ -251,6 +251,7 @@ D3D11Device::~D3D11Device() {
   // The immediate context shares this device's reference count, so it is
   // destroyed directly. Its destructor drops the bindings, which may be the
   // last references to some objects; the backend is still alive for them.
+  m_immediateContextIface.store(nullptr, std::memory_order_relaxed);
   delete m_immediateContext;
   m_immediateContext = nullptr;
 }
@@ -258,6 +259,13 @@ D3D11Device::~D3D11Device() {
 void D3D11Device::GetImmediateContext(ID3D11DeviceContext** ppImmediateContext) {
   if (!ppImmediateContext)
     return;
+  // Once created, the context stays until the device is destroyed: no lock
+  // for it then (the D3D10 wrappers ask on every Map).
+  if (ID3D11DeviceContext* context = m_immediateContextIface.load(std::memory_order_acquire)) {
+    context->AddRef();
+    *ppImmediateContext = context;
+    return;
+  }
   // Threads asking at once get the same context.
   std::lock_guard<std::mutex> lock(m_immediateContextMutex);
   if (!m_immediateContext) {
@@ -270,6 +278,7 @@ void D3D11Device::GetImmediateContext(ID3D11DeviceContext** ppImmediateContext) 
         return;
       }
       m_immediateContext = new D3D11ImmediateContext(this, std::move(backendCtx));
+      m_immediateContextIface.store(m_immediateContext, std::memory_order_release);
       logMessage(LogLevel::Info, "Immediate context created successfully");
     } catch (const std::exception& e) {
       logMessage(LogLevel::Error, "Failed to create immediate context: %s", e.what());

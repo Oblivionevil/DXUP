@@ -35,7 +35,19 @@ namespace dxup {
     bool        swapChainBuffer = false;
   };
 
-  inline bool getViewResourceInfo(ID3D11Resource* resource, ViewResourceInfo& info) {
+  // Whether a texture carries kDxupSwapChainBufferGuid with a value other
+  // than 0, as its private data tells.
+  inline bool hasSwapChainMarker(ID3D11Texture2D* texture) {
+    UINT marker = 0, markerSize = sizeof(marker);
+    return SUCCEEDED(texture->GetPrivateData(kDxupSwapChainBufferGuid, &markerSize, &marker)) && marker;
+  }
+
+  using SwapChainMarkerQuery = bool (*)(ID3D11Texture2D* texture);
+
+  // swapChainMarker answers for 2D textures: the D3D11 device passes one that
+  // reads a flag of its textures, where the private data lookup takes a lock.
+  inline bool getViewResourceInfo(ID3D11Resource* resource, ViewResourceInfo& info,
+                                  SwapChainMarkerQuery swapChainMarker = hasSwapChainMarker) {
     resource->GetType(&info.dimension);
     switch (info.dimension) {
       case D3D11_RESOURCE_DIMENSION_BUFFER: {
@@ -69,8 +81,7 @@ namespace dxup {
         info.samples = desc.SampleDesc.Count;
         info.bindFlags = desc.BindFlags;
         info.miscFlags = desc.MiscFlags;
-        UINT marker = 0, markerSize = sizeof(marker);
-        info.swapChainBuffer = SUCCEEDED(resource->GetPrivateData(kDxupSwapChainBufferGuid, &markerSize, &marker)) && marker;
+        info.swapChainBuffer = swapChainMarker(static_cast<ID3D11Texture2D*>(resource));
         return true;
       }
       case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
@@ -88,6 +99,18 @@ namespace dxup {
       default:
         return false;
     }
+  }
+
+  // The view information of a resource, looked up once per view creation:
+  // each lookup is a virtual GetType and GetDesc. Resources of no known
+  // dimension get D3D11_RESOURCE_DIMENSION_UNKNOWN, which every check
+  // below refuses.
+  inline ViewResourceInfo viewResourceInfo(ID3D11Resource* resource,
+                                           SwapChainMarkerQuery swapChainMarker = hasSwapChainMarker) {
+    ViewResourceInfo info;
+    if (!resource || !getViewResourceInfo(resource, info, swapChainMarker))
+      info = ViewResourceInfo();
+    return info;
   }
 
   // The typeless format a format can be cast from; itself for formats
@@ -239,10 +262,9 @@ namespace dxup {
 
   // ---- Shader resource views ----
 
-  inline HRESULT resolveSrvDesc(ID3D11Resource* resource, const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
+  inline HRESULT resolveSrvDesc(const ViewResourceInfo& info, const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
                                 const FormatSupportQuery& formatSupport, D3D11_SHADER_RESOURCE_VIEW_DESC& out) {
-    ViewResourceInfo info;
-    if (!getViewResourceInfo(resource, info) || !(info.bindFlags & D3D11_BIND_SHADER_RESOURCE))
+    if (info.dimension == D3D11_RESOURCE_DIMENSION_UNKNOWN || !(info.bindFlags & D3D11_BIND_SHADER_RESOURCE))
       return E_INVALIDARG;
     const bool structured = (info.miscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0;
 
@@ -389,10 +411,9 @@ namespace dxup {
 
   // Multisample views of single-sample textures read their only sample:
   // D3D12 takes them as plain views of the first mip.
-  inline D3D11_SHADER_RESOURCE_VIEW_DESC getBackendSrvDesc(ID3D11Resource* resource,
+  inline D3D11_SHADER_RESOURCE_VIEW_DESC getBackendSrvDesc(const ViewResourceInfo& info,
                                                            const D3D11_SHADER_RESOURCE_VIEW_DESC& desc) {
-    ViewResourceInfo info;
-    if (!getViewResourceInfo(resource, info) || info.samples > 1)
+    if (info.dimension == D3D11_RESOURCE_DIMENSION_UNKNOWN || info.samples > 1)
       return desc;
     D3D11_SHADER_RESOURCE_VIEW_DESC result = desc;
     if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS) {
@@ -407,10 +428,9 @@ namespace dxup {
 
   // ---- Render target views ----
 
-  inline HRESULT resolveRtvDesc(ID3D11Resource* resource, const D3D11_RENDER_TARGET_VIEW_DESC* pDesc,
+  inline HRESULT resolveRtvDesc(const ViewResourceInfo& info, const D3D11_RENDER_TARGET_VIEW_DESC* pDesc,
                                 const FormatSupportQuery& formatSupport, D3D11_RENDER_TARGET_VIEW_DESC& out) {
-    ViewResourceInfo info;
-    if (!getViewResourceInfo(resource, info) || !(info.bindFlags & D3D11_BIND_RENDER_TARGET))
+    if (info.dimension == D3D11_RESOURCE_DIMENSION_UNKNOWN || !(info.bindFlags & D3D11_BIND_RENDER_TARGET))
       return E_INVALIDARG;
 
     if (info.dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
@@ -501,10 +521,9 @@ namespace dxup {
 
   // ---- Depth-stencil views ----
 
-  inline HRESULT resolveDsvDesc(ID3D11Resource* resource, const D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc,
+  inline HRESULT resolveDsvDesc(const ViewResourceInfo& info, const D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc,
                                 const FormatSupportQuery& formatSupport, D3D11_DEPTH_STENCIL_VIEW_DESC& out) {
-    ViewResourceInfo info;
-    if (!getViewResourceInfo(resource, info) || !(info.bindFlags & D3D11_BIND_DEPTH_STENCIL)
+    if (info.dimension == D3D11_RESOURCE_DIMENSION_UNKNOWN || !(info.bindFlags & D3D11_BIND_DEPTH_STENCIL)
      || info.dimension == D3D11_RESOURCE_DIMENSION_BUFFER || info.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D)
       return E_INVALIDARG;
 
@@ -568,10 +587,9 @@ namespace dxup {
 
   // ---- Unordered access views ----
 
-  inline HRESULT resolveUavDesc(ID3D11Resource* resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+  inline HRESULT resolveUavDesc(const ViewResourceInfo& info, const D3D11_UNORDERED_ACCESS_VIEW_DESC* pDesc,
                                 const FormatSupportQuery& formatSupport, D3D11_UNORDERED_ACCESS_VIEW_DESC& out) {
-    ViewResourceInfo info;
-    if (!getViewResourceInfo(resource, info) || !(info.bindFlags & D3D11_BIND_UNORDERED_ACCESS))
+    if (info.dimension == D3D11_RESOURCE_DIMENSION_UNKNOWN || !(info.bindFlags & D3D11_BIND_UNORDERED_ACCESS))
       return E_INVALIDARG;
     const bool structured = (info.miscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0;
 
@@ -674,6 +692,33 @@ namespace dxup {
       default:
         return E_INVALIDARG;
     }
+  }
+
+  // The same checks for callers that have the resource only (the direct
+  // Direct3D 9 backend).
+  inline HRESULT resolveSrvDesc(ID3D11Resource* resource, const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
+                                const FormatSupportQuery& formatSupport, D3D11_SHADER_RESOURCE_VIEW_DESC& out) {
+    return resolveSrvDesc(viewResourceInfo(resource), pDesc, formatSupport, out);
+  }
+
+  inline HRESULT resolveRtvDesc(ID3D11Resource* resource, const D3D11_RENDER_TARGET_VIEW_DESC* pDesc,
+                                const FormatSupportQuery& formatSupport, D3D11_RENDER_TARGET_VIEW_DESC& out) {
+    return resolveRtvDesc(viewResourceInfo(resource), pDesc, formatSupport, out);
+  }
+
+  inline HRESULT resolveDsvDesc(ID3D11Resource* resource, const D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc,
+                                const FormatSupportQuery& formatSupport, D3D11_DEPTH_STENCIL_VIEW_DESC& out) {
+    return resolveDsvDesc(viewResourceInfo(resource), pDesc, formatSupport, out);
+  }
+
+  inline HRESULT resolveUavDesc(ID3D11Resource* resource, const D3D11_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+                                const FormatSupportQuery& formatSupport, D3D11_UNORDERED_ACCESS_VIEW_DESC& out) {
+    return resolveUavDesc(viewResourceInfo(resource), pDesc, formatSupport, out);
+  }
+
+  inline D3D11_SHADER_RESOURCE_VIEW_DESC getBackendSrvDesc(ID3D11Resource* resource,
+                                                           const D3D11_SHADER_RESOURCE_VIEW_DESC& desc) {
+    return getBackendSrvDesc(viewResourceInfo(resource), desc);
   }
 
 }
