@@ -7135,14 +7135,16 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::transitionPredicateBuffer(D3D12BackendQuery* query, D3D12_RESOURCE_STATES state) {
     if (query->m_predicateState == state)
       return;
-    flushBarriers();
+    // With the pending transitions: one batch. The resolve or
+    // SetPredication that follows needs it recorded now.
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource   = query->m_predicateBuffer.Get();
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = query->m_predicateState;
     barrier.Transition.StateAfter  = state;
-    m_cmdList->ResourceBarrier(1, &barrier);
+    m_pendingBarriers.push_back(barrier);
+    flushBarriers();
     query->m_predicateState = state;
   }
 
@@ -8297,7 +8299,9 @@ namespace dxup::d3d12 {
 
     DXUP_RECENT_OP("ClearUAVuint(image) res=%p vals=%u,%u,%u,%u", d3d12Image->getResource(), values[0], values[1], values[2], values[3]);
 
-    transitionResource(d3d12Image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // The view's subresources only: the other mips and layers keep their
+    // states (Hi-Z chains clear one mip while the others are read).
+    transitionResource(d3d12Image, d3d12View, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Clears write through the view like a draw or dispatch would.
     orderUavAccess(d3d12Image->getResource(), dxbc::kUavWrite);
     holdBatchResource(d3d12Image->getResource());
@@ -8374,7 +8378,9 @@ namespace dxup::d3d12 {
 
     DXUP_RECENT_OP("ClearUAVfloat(image) res=%p vals=%.3f,%.3f,%.3f,%.3f", d3d12Image->getResource(), values[0], values[1], values[2], values[3]);
 
-    transitionResource(d3d12Image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // The view's subresources only: the other mips and layers keep their
+    // states (Hi-Z chains clear one mip while the others are read).
+    transitionResource(d3d12Image, d3d12View, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Clears write through the view like a draw or dispatch would.
     orderUavAccess(d3d12Image->getResource(), dxbc::kUavWrite);
     holdBatchResource(d3d12Image->getResource());
@@ -8654,28 +8660,39 @@ namespace dxup::d3d12 {
     };
     setPassState();
 
-    for (uint32_t arraySlice = 0; arraySlice < arrayCount; arraySlice++) {
-      const uint32_t layer = baseArrayLayer + arraySlice;
-      for (uint32_t mip = 1; mip < mipCount; mip++) {
+    // Mip by mip, every layer of a mip at once: one barrier batch per mip
+    // (the previous mip of all layers becomes the source, this one the
+    // target) instead of one per mip of every layer (48 for a cube).
+    for (uint32_t mip = 1; mip < mipCount; mip++) {
+      const uint32_t srcMip = baseMip + mip - 1;
+      const uint32_t dstMip = baseMip + mip;
+      const uint32_t dstWidth  = (std::max)(imageDesc.width >> dstMip, 1u);
+      const uint32_t dstHeight = dimension == 0 ? 1u : (std::max)(imageDesc.height >> dstMip, 1u);
+      const uint32_t dstDepth  = dimension == 2 ? (std::max)(imageDesc.depth >> dstMip, 1u) : 1u;
+
+      ImageSubresource srcSub = { srcMip, baseArrayLayer, arrayCount };
+      ImageSubresource dstSub = { dstMip, baseArrayLayer, arrayCount };
+      transitionResource(d3d12Image, srcSub, kShaderReadState);
+      transitionResource(d3d12Image, dstSub, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      flushBarriers();
+
+      for (uint32_t arraySlice = 0; arraySlice < arrayCount; arraySlice++) {
+        const uint32_t layer = baseArrayLayer + arraySlice;
         // A view per mip and layer: large arrays take more than the reserve
         // made above. Room is made with the application's state on the list
         // (a new partition sets its root tables, a submission all of it),
-        // then the pass goes on.
+        // then the pass goes on. A submission lets sources promoted from the
+        // common state decay to it: the states of the layers left are set
+        // again (nothing to do without one).
         if (m_cbvSrvUavHeapOffset + kCbvSrvUavDescriptorReserve >= cbvSrvUavPartitionEnd()) {
           restoreAfterInternalPass();
           setPassState();
+          const ImageSubresource srcLeft = { srcMip, layer, arrayCount - arraySlice };
+          const ImageSubresource dstLeft = { dstMip, layer, arrayCount - arraySlice };
+          transitionResource(d3d12Image, srcLeft, kShaderReadState);
+          transitionResource(d3d12Image, dstLeft, D3D12_RESOURCE_STATE_RENDER_TARGET);
+          flushBarriers();
         }
-        const uint32_t srcMip = baseMip + mip - 1;
-        const uint32_t dstMip = baseMip + mip;
-        const uint32_t dstWidth  = (std::max)(imageDesc.width >> dstMip, 1u);
-        const uint32_t dstHeight = dimension == 0 ? 1u : (std::max)(imageDesc.height >> dstMip, 1u);
-        const uint32_t dstDepth  = dimension == 2 ? (std::max)(imageDesc.depth >> dstMip, 1u) : 1u;
-
-        ImageSubresource srcSub = { srcMip, layer, 1 };
-        ImageSubresource dstSub = { dstMip, layer, 1 };
-        transitionResource(d3d12Image, srcSub, kShaderReadState);
-        transitionResource(d3d12Image, dstSub, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        flushBarriers();
 
         // Array views select the layer for plain, array and cube textures.
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
