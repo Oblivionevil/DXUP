@@ -2891,7 +2891,7 @@ namespace dxup::d3d12 {
     const bool logDepthOnly = !effectiveCount && hasDsv && bindRtPhaseLogCount < 512;
     if (logBindings && (bindRtPhaseLogCount < 32 || logDepthOnly)) {
       logMessage(LogLevel::Info,
-        "bindRenderTargets-beforeFlush: tid=%lu effectiveCount=%u rtv0=%p hasDsv=%u dsvHandle=%p",
+        "bindRenderTargets-beforeOM: tid=%lu effectiveCount=%u rtv0=%p hasDsv=%u dsvHandle=%p",
         static_cast<unsigned long>(GetCurrentThreadId()),
         effectiveCount,
         effectiveCount ? reinterpret_cast<void*>(rtvHandles[0].ptr) : nullptr,
@@ -2901,15 +2901,12 @@ namespace dxup::d3d12 {
     }
 
     noteBoundTargets(effectiveCount, rtvs, dsv);
-    flushBarriers();
-    if (logBindings && (bindRtPhaseLogCount < 32 || logDepthOnly)) {
-      logMessage(LogLevel::Info,
-        "bindRenderTargets-afterFlush: tid=%lu effectiveCount=%u hasDsv=%u dsvHandle=%p",
-        static_cast<unsigned long>(GetCurrentThreadId()),
-        effectiveCount,
-        hasDsv ? 1u : 0u,
-        hasDsv ? reinterpret_cast<void*>(dsvHandle.ptr) : nullptr);
-    }
+    // The transitions stay pending: they go with the barriers of the next
+    // command (draw, clear, copy, internal pass, submission), which flushes
+    // them before it records. With legacy barriers every batch drains the
+    // GPU, and a batch of its own here made two per pass change. Binding
+    // render targets records no access; D3D12 checks the states when a draw
+    // or clear uses them.
     if (!effectiveCount && !hasDsv) {
       bool omSetSucceeded = true;
       if (m_trackedRTVCount || m_trackedDSVBound)
