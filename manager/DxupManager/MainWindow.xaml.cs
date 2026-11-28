@@ -245,6 +245,37 @@ namespace Dxup.Manager
             ShowDetails();
         }
 
+        // Everything back to a fresh installation: DXUP out of every game's
+        // folder (the files it replaced come back, as with Remove), every game
+        // off the list, the global settings back to DXUP's defaults. A game
+        // whose folder DXUP cannot be taken out of stays on the list.
+        void OnResetEverything(object sender, RoutedEventArgs e)
+        {
+            if (!Dialog.Show(this, Loc.F("ConfirmResetEverything", m_games.Count), Dialog.Kind.Warning, Loc.T("Yes"), Loc.T("No")))
+                return;
+            var failed = new List<string>();
+            foreach (var item in m_games.ToList())
+            {
+                if (item.Entry.Enabled && !m_deployer.Remove(item.Entry, m_games.Select(game => game.Entry), out string error))
+                {
+                    failed.Add(item.Name + ": " + error);
+                    continue;
+                }
+                m_games.Remove(item);
+            }
+            m_document.Global.Settings = new GameSettings();
+            m_document.Global.Extra.Clear();
+            m_document.Global.Lines.Clear();
+            m_global = false;
+            Save();
+            RefreshAll();
+            UpdateEmptyText();
+            ShowDetails();
+            StatusText.Text = Loc.T("StatusResetEverything");
+            if (failed.Count != 0)
+                Error(Loc.F("ErrRemove", string.Join("\n", failed)));
+        }
+
         // After a change of the global settings: the games that had them follow.
         void FollowGlobal(GameSettings before)
         {

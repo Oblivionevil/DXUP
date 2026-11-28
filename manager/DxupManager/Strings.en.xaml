@@ -8,7 +8,10 @@
   <sys:String x:Key="RemoveGame">Remove</sys:String>
   <sys:String x:Key="GlobalSettings">Global settings</sys:String>
   <sys:String x:Key="GlobalHint">Apply to every game. What a game sets itself comes first; a game that has a setting as here follows changes to it. The GPU, memory and diagnostics are set per game.</sys:String>
-  <sys:String x:Key="ResetAll">Reset all</sys:String>
+  <sys:String x:Key="ResetAll">Reset settings</sys:String>
+  <sys:String x:Key="ResetEverything">Reset all</sys:String>
+  <sys:String x:Key="ConfirmResetEverything">Reset everything? DXUP is removed from all {0} games (files of other programs DXUP backed up come back), the list is emptied and the global settings go back to DXUP's defaults.</sys:String>
+  <sys:String x:Key="StatusResetEverything">Everything reset.</sys:String>
   <sys:String x:Key="ResetGameHint">Every setting of this game back to the global ones.</sys:String>
   <sys:String x:Key="ResetGlobalHint">Every global setting back to DXUP's default; games with values of their own keep them.</sys:String>
   <sys:String x:Key="ConfirmResetGame">Reset every setting of "{0}" to the global ones?</sys:String>

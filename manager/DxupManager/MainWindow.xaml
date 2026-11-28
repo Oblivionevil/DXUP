@@ -87,10 +87,13 @@
           <TextBlock x:Name="EmptyText" Grid.Row="1" Text="{DynamicResource NoGames}" TextWrapping="Wrap" Margin="24" Foreground="{DynamicResource Muted}"
                      VerticalAlignment="Center" TextAlignment="Center" />
           <Border Grid.Row="2" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0" Padding="10">
-            <DockPanel>
-              <Button x:Name="GlobalButton" Content="{DynamicResource GlobalSettings}" Click="OnGlobal" DockPanel.Dock="Right" Margin="0" />
-              <Button x:Name="RemoveButton" Content="{DynamicResource RemoveGame}" Click="OnRemove" HorizontalAlignment="Left" IsEnabled="False" />
-            </DockPanel>
+            <StackPanel>
+              <DockPanel>
+                <Button x:Name="ResetEverythingButton" Content="{DynamicResource ResetEverything}" Click="OnResetEverything" DockPanel.Dock="Right" Margin="0" />
+                <Button x:Name="RemoveButton" Content="{DynamicResource RemoveGame}" Click="OnRemove" HorizontalAlignment="Left" IsEnabled="False" />
+              </DockPanel>
+              <Button x:Name="GlobalButton" Content="{DynamicResource GlobalSettings}" Click="OnGlobal" HorizontalAlignment="Stretch" Margin="0,8,0,0" />
+            </StackPanel>
           </Border>
         </Grid>
       </Border>
