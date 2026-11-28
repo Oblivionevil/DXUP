@@ -237,9 +237,10 @@ namespace dxup::legacy {
     // The smallest and largest of `count` indices from index `start`, kept
     // until the buffer is written again; false past the buffer's end.
     bool indexRange(uint32_t start, uint32_t count, bool index32, uint32_t& lo, uint32_t& hi);
-    // Where the device's vertex ring holds bytes of this buffer as written
-    // (version) by its last upload there (generation of the ring's memory):
-    // a dynamic buffer drawn again unchanged is not uploaded again.
+    // Where the device's vertex ring (index ring for index buffers) holds
+    // bytes of this buffer as written (version) by its last upload there
+    // (generation of the ring's memory): a dynamic buffer drawn again
+    // unchanged is not uploaded again.
     struct RingCopy { uint64_t begin = 0; uint32_t size = 0, offset = 0, version = 0, generation = 0; };
     RingCopy& ringCopy() { return m_ringCopy; }
     uint32_t version() const { return m_version; }
@@ -711,6 +712,7 @@ namespace dxup::legacy {
     bool                            m_vertexRingDiscard = false;   // the next upload maps it discarded
     uint32_t                        m_vertexRingGeneration = 1;    // counts its memory (each discard)
     uint32_t                        m_indexRingSize = 0, m_indexRingOffset = 0;
+    uint32_t                        m_indexRingGeneration = 1;     // counts its memory (each discard)
     Ref<ID3D11SamplerState>         m_pointSampler, m_linearSampler;
     Ref<ID3D11BlendState>           m_opaqueBlend;
     Ref<ID3D11DepthStencilState>    m_noDepth, m_depthAlways;

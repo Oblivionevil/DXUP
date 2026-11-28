@@ -926,10 +926,12 @@ namespace dxup::legacy {
     if (m_dropped && !restoreCopy())
       return false;
     const uint64_t key = (uint64_t(start) << 33) ^ (uint64_t(count) << 1) ^ (index32 ? 1u : 0u);
-    // Ranges of dynamic buffers are drawn once each: not kept.
+    // Ranges of dynamic buffers are drawn about once per write: not in the
+    // map, only among the recent ones (a draw asks twice: widenVertexRange,
+    // then 16-bit strips for index 0xFFFF; checked against the version).
     const bool keep = !m_dynamic;
     RecentRange& recent = m_recentRanges[(uint32_t(key) ^ uint32_t(key >> 32)) * 0x9e3779b9u >> 29];
-    if (keep && recent.key == key && recent.version == m_version) {
+    if (recent.key == key && recent.version == m_version) {
       lo = recent.lo;
       hi = recent.hi;
       return true;
@@ -958,8 +960,10 @@ namespace dxup::legacy {
         hi = (std::max)(hi, uint32_t(indices[i]));
       }
     }
-    if (!keep)
+    if (!keep) {
+      recent = { key, m_version, lo, hi };
       return true;
+    }
     // Those of earlier contents go at once.
     if (m_indexRangesVersion != m_version || m_indexRanges.size() >= 4096) {
       m_indexRanges.clear();
@@ -4999,6 +5003,7 @@ namespace dxup::legacy {
     if (m_indexRingOffset + ((size + 63) & ~63u) > m_indexRingSize) {
       mode = D3D11_MAP_WRITE_DISCARD;
       m_indexRingOffset = 0;
+      m_indexRingGeneration++;   // offsets in the ring's present memory go
     }
     if (!writeBuffer(m_indexRing.get(), m_indexRingOffset, data, size, mode == D3D11_MAP_WRITE_DISCARD))
       return UINT32_MAX;
@@ -5307,15 +5312,29 @@ namespace dxup::legacy {
     }
     if (!a.userIndices && m_indices && m_indices->dynamic()
      && (uint64_t(a.startIndex) + a.indexCount) * indexSize <= m_indices->size()) {
-      // Dynamic indices: the range drawn through the index ring.
+      // Dynamic indices: the range drawn through the index ring, where its
+      // last upload left it if the buffer and the ring's memory are as then
+      // (draws of parts of one index buffer written once a frame).
       m_indices->noteStreamedDraw();
-      const uint32_t indexOffset = uploadIndices(m_indices->data() + size_t(a.startIndex) * indexSize, a.indexCount * indexSize);
+      const uint32_t begin = a.startIndex * indexSize, bytes = a.indexCount * indexSize;
+      Buffer::RingCopy& copy = m_indices->ringCopy();
+      uint32_t indexOffset = UINT32_MAX, ringStart = 0;
+      if (copy.generation == m_indexRingGeneration && copy.version == m_indices->version() && begin >= copy.begin
+       && uint64_t(begin) + bytes <= uint64_t(copy.begin) + copy.size && ((begin - uint32_t(copy.begin)) % indexSize) == 0) {
+        // Bound at the copy's start: draws of its parts share the binding.
+        indexOffset = copy.offset;
+        ringStart = (begin - uint32_t(copy.begin)) / indexSize;
+      } else if (const uint8_t* data = m_indices->data()) {
+        indexOffset = uploadIndices(data + begin, bytes);
+        if (indexOffset != UINT32_MAX)
+          copy = { begin, bytes, indexOffset, m_indices->version(), m_indexRingGeneration };
+      }
       if (indexOffset != UINT32_MAX) {
         bindIndexBuffer(m_indexRing.get(), m_index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, indexOffset);
         if (instances > 1)
-          m_context->DrawIndexedInstanced(a.indexCount, instances, 0, baseVertex, 0);
+          m_context->DrawIndexedInstanced(a.indexCount, instances, ringStart, baseVertex, 0);
         else
-          m_context->DrawIndexed(a.indexCount, 0, baseVertex);
+          m_context->DrawIndexed(a.indexCount, ringStart, baseVertex);
         return;
       }
     }
