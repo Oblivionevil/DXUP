@@ -55,6 +55,7 @@ namespace dxup::d3d12 {
   using PipelineResourceLimits = std::array<ShaderResourceLimits, kD3D12ShaderStageCount>;
 
   class D3D12DescriptorHeapManager;
+  struct OwnedGraphicsPipelineDesc;
 
   // ============================================================
   // Forward Declarations
@@ -1589,6 +1590,16 @@ namespace dxup::d3d12 {
       }
     };
     std::shared_ptr<const PatchedStages> patchedStages(const GraphicsPipelineDesc& desc);
+    // The shaders this device made, by bytecode hash and size, while they
+    // live: pipeline descriptions queued for a compiler thread keep the
+    // shader their code belongs to instead of copying the code.
+    std::mutex m_liveShaderMutex;
+    std::unordered_map<uint64_t, std::weak_ptr<D3D12BackendShader>> m_liveShaders;
+    size_t m_liveShaderSweepAt = 4096;   // under m_liveShaderMutex
+    void registerShader(const std::shared_ptr<D3D12BackendShader>& shader);
+    // Under m_liveShaderMutex: the shader whose code this is, or null.
+    std::shared_ptr<D3D12BackendShader> findLiveShader(const void* code, size_t size, uint64_t hash);
+    std::shared_ptr<OwnedGraphicsPipelineDesc> ownPipelineDesc(const GraphicsPipelineDesc& desc);
     std::shared_ptr<const PatchedStages> patchStages(const GraphicsPipelineDesc& desc, const uint8_t* outputMasks);
     static constexpr size_t kPatchedStageBudget = kSmallAddressSpace ? (8u << 20) : (64u << 20);
     std::mutex m_patchMutex;
@@ -1600,15 +1611,29 @@ namespace dxup::d3d12 {
     // A queued job is run by whoever claims it first: a compiler thread, or
     // a thread that needs the pipeline now instead of waiting behind the
     // queue.
+    // A compiler thread: its handle (for a waiter to raise its priority),
+    // its own priority, and whether a waiter raised it.
+    struct CompileThreadState {
+      std::atomic<HANDLE> handle{nullptr};
+      int                 basePriority = 0;
+      std::atomic<bool>   boosted{false};
+    };
     struct CompileJob {
       std::atomic<bool> claimed{false};
       // Queued again in front because a draw waits for it.
       std::atomic<bool> bumped{false};
+      // The compiler thread that runs it (null: none, or another thread).
+      std::atomic<CompileThreadState*> claimer{nullptr};
       std::function<void()> run;
     };
+    // Under m_psoCacheMutex, for a job some thread runs: raises the compiler
+    // thread running it to the calling thread's priority. False while the
+    // thread is not known yet.
+    bool boostCompileJob(const CompileJob& job);
     std::unordered_map<PsoCacheKey, std::shared_ptr<CompileJob>, PsoCacheHash> m_queuedPsoJobs;
     std::unordered_map<ComputePsoCacheKey, std::shared_ptr<CompileJob>, ComputePsoCacheHash> m_queuedComputeJobs;
     std::vector<Thread> m_compileThreads;
+    std::vector<std::unique_ptr<CompileThreadState>> m_compileThreadStates;
     std::deque<std::shared_ptr<CompileJob>> m_compileJobs;
     std::mutex m_compileMutex;
     std::condition_variable m_compileCv;   // the regular threads
@@ -1630,7 +1655,7 @@ namespace dxup::d3d12 {
     std::unordered_map<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE> m_nullViews;
     // Started with the device; the list does not change afterwards.
     void startCompileThreads();
-    void runCompileThread(bool burst);
+    void runCompileThread(bool burst, CompileThreadState* state);
     // Compiler threads of their own; the burst ones take jobs only while
     // many wait (loading screens create shaders by the thousand).
     static constexpr size_t kBurstBacklog = 32;
@@ -1677,7 +1702,7 @@ namespace dxup::d3d12 {
     // Warms the stage (perPixel; a pixel shader's per-sample variant too when
     // supersampling may run it: perSample).
     void warmShaderStage(const std::shared_ptr<D3D12BackendShader>& shader, bool perPixel = true, bool perSample = true);
-    void compileStageProbe(ShaderStage stage, const std::vector<uint8_t>& bytecode, uint32_t pixelShaderTraits,
+    void compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint32_t pixelShaderTraits,
                            bool perPixel, bool perSample);
     // Copies, not the compiler's blobs: those count references without
     // atomics, and the compiler threads share these.

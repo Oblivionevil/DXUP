@@ -3795,6 +3795,9 @@ namespace dxup::d3d12 {
   Rc<IBackendShader> D3D12BackendDevice::createShader(const ShaderDesc& desc) {
     auto shader = std::make_shared<D3D12BackendShader>(desc);
 #ifdef _WIN32
+    // Pipelines compiled in the background keep the shader, not a copy of
+    // its code (ownPipelineDesc).
+    registerShader(shader);
     // Diagnostics (dxup_dump_shaders.txt): the application's bytecode of
     // every shader, for benchmarks outside the game.
     static const bool dumpShaders = markerFileEnabled("dxup_dump_shaders.txt");
@@ -3959,8 +3962,6 @@ namespace dxup::d3d12 {
     if ((stage != ShaderStage::Vertex && stage != ShaderStage::Pixel) || !shader->getBytecodeSize()
      || m_compileThreads.empty() || !m_graphicsRootSignature)
       return;
-    const auto* code = static_cast<const uint8_t*>(shader->getBytecode());
-    auto bytecode = std::make_shared<std::vector<uint8_t>>(code, code + shader->getBytecodeSize());
     const uint32_t traits = shader->getPixelShaderTraits();
     const UserOverrides& overrides = UserOverrides::get();
     if (stage != ShaderStage::Pixel || overrides.sgssaa == SgssaaMode::Off || overrides.msaaSamples <= 1)
@@ -3968,8 +3969,11 @@ namespace dxup::d3d12 {
     if (!perPixel && !perSample)
       return;
     auto job = std::make_shared<CompileJob>();
-    job->run = [this, stage, bytecode, traits, perPixel, perSample] {
-      compileStageProbe(stage, *bytecode, traits, perPixel, perSample);
+    // The job keeps the shader (the application may destroy it meanwhile)
+    // rather than a copy of its code.
+    job->run = [this, stage, shader, traits, perPixel, perSample] {
+      compileStageProbe(stage, static_cast<const uint8_t*>(shader->getBytecode()), shader->getBytecodeSize(), traits,
+                        perPixel, perSample);
     };
     enqueueCompile(std::move(job), false);
   }
@@ -4023,7 +4027,7 @@ namespace dxup::d3d12 {
     return code;
   }
 
-  void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const std::vector<uint8_t>& bytecode,
+  void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize,
                                              uint32_t pixelShaderTraits, bool perPixel, bool perSample) {
     if (m_stopCompileThreads || FAILED(knownRemovedReason()))
       return;
@@ -4043,7 +4047,7 @@ namespace dxup::d3d12 {
 
     if (stage == ShaderStage::Vertex) {
       // Every attribute from one buffer as four 32-bit components.
-      if (dxbc::readSignature(bytecode.data(), bytecode.size(), false, signature)) {
+      if (dxbc::readSignature(code, codeSize, false, signature)) {
         for (const auto& element : signature.elements) {
           if (element.systemValue != D3D_NAME_UNDEFINED)
             continue;
@@ -4068,21 +4072,21 @@ namespace dxup::d3d12 {
       }
       if (!partner)
         return;
-      desc.VS = { bytecode.data(), bytecode.size() };
+      desc.VS = { code, codeSize };
       desc.PS = { partner->data(), partner->size() };
       desc.InputLayout = { inputs.data(), UINT(inputs.size()) };
       desc.NumRenderTargets = 1;
       desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     } else {
-      if (!dxbc::readSignature(bytecode.data(), bytecode.size(), false, signature)
+      if (!dxbc::readSignature(code, codeSize, false, signature)
        || !(partner = probePartnerVs(signature)))
         return;
       desc.VS = { partner->data(), partner->size() };
-      desc.PS = { bytecode.data(), bytecode.size() };
+      desc.PS = { code, codeSize };
       // Targets of the output types the shader writes, a depth buffer for
       // depth and stencil reference outputs.
       dxbc::Signature outputs;
-      if (dxbc::readSignature(bytecode.data(), bytecode.size(), true, outputs)) {
+      if (dxbc::readSignature(code, codeSize, true, outputs)) {
         for (const auto& element : outputs.elements) {
           // The signature names targets SV_Target with no system value.
           const bool target = element.systemValue == D3D_NAME_TARGET
@@ -4122,7 +4126,7 @@ namespace dxup::d3d12 {
      && (pixelShaderTraits & PixelShaderInterpolates)
      && !(pixelShaderTraits & (PixelShaderWritesUavs | PixelShaderReadsCoverage))
      && (overrides.sgssaa == SgssaaMode::Full || (pixelShaderTraits & PixelShaderDiscards))
-     && dxbc::makeSampleFrequency(bytecode.data(), bytecode.size(), sampleFrequency)) {
+     && dxbc::makeSampleFrequency(code, codeSize, sampleFrequency)) {
       desc.PS = { sampleFrequency.data(), sampleFrequency.size() };
       desc.SampleDesc.Count = overrides.msaaSamples;
       if (SUCCEEDED(createGraphicsPso(&desc, pso.ReleaseAndGetAddressOf())))
@@ -4298,54 +4302,113 @@ namespace dxup::d3d12 {
       return any;
     }
 
-    // A pipeline description that owns what it points to: the application
-    // may destroy shaders and input layouts while the pipeline compiles.
-    struct OwnedGraphicsPipelineDesc {
-      GraphicsPipelineDesc desc;
-      std::vector<uint8_t> bytecode[5];
-      std::vector<InputElementDesc> elements;
-      std::vector<GraphicsPipelineDesc::SOEntry> soEntries;
-      std::vector<uint32_t> soStrides;
-      std::deque<std::string> names;
+  }
 
-      explicit OwnedGraphicsPipelineDesc(const GraphicsPipelineDesc& source)
-      : desc(source) {
-        auto own = [](const void*& code, size_t size, std::vector<uint8_t>& storage) {
-          if (!code || !size)
-            return;
-          const auto* bytes = static_cast<const uint8_t*>(code);
-          storage.assign(bytes, bytes + size);
-          code = storage.data();
-        };
-        own(desc.vsBytecode, desc.vsBytecodeSize, bytecode[0]);
-        own(desc.psBytecode, desc.psBytecodeSize, bytecode[1]);
-        own(desc.gsBytecode, desc.gsBytecodeSize, bytecode[2]);
-        own(desc.hsBytecode, desc.hsBytecodeSize, bytecode[3]);
-        own(desc.dsBytecode, desc.dsBytecodeSize, bytecode[4]);
-        auto ownName = [this](const char* name) -> const char* {
-          if (!name)
-            return nullptr;
-          names.emplace_back(name);
-          return names.back().c_str();
-        };
-        if (desc.inputLayout.elements && desc.inputLayout.numElements) {
-          elements.assign(desc.inputLayout.elements, desc.inputLayout.elements + desc.inputLayout.numElements);
-          for (auto& element : elements)
-            element.semanticName = ownName(element.semanticName);
-          desc.inputLayout.elements = elements.data();
-        }
-        if (desc.soEntries && desc.numSOEntries) {
-          soEntries.assign(desc.soEntries, desc.soEntries + desc.numSOEntries);
-          for (auto& entry : soEntries)
-            entry.semanticName = ownName(entry.semanticName);
-          desc.soEntries = soEntries.data();
-        }
-        if (desc.soBufferStrides && desc.numSOStrides) {
-          soStrides.assign(desc.soBufferStrides, desc.soBufferStrides + desc.numSOStrides);
-          desc.soBufferStrides = soStrides.data();
-        }
+  // A pipeline description that owns what it points to: the application
+  // may destroy shaders and input layouts while the pipeline compiles. The
+  // shaders whose code the description points to are kept alive instead
+  // of copying their code (kilobytes per stage); code of no known shader
+  // is copied.
+  struct OwnedGraphicsPipelineDesc {
+    GraphicsPipelineDesc desc;
+    std::shared_ptr<D3D12BackendShader> shaders[5];
+    std::vector<uint8_t> bytecode[5];
+    std::vector<InputElementDesc> elements;
+    std::vector<GraphicsPipelineDesc::SOEntry> soEntries;
+    std::vector<uint32_t> soStrides;
+    std::deque<std::string> names;
+
+    OwnedGraphicsPipelineDesc(const GraphicsPipelineDesc& source, std::shared_ptr<D3D12BackendShader> known[5])
+    : desc(source) {
+      auto own = [](const void*& code, size_t size, std::vector<uint8_t>& storage) {
+        if (!code || !size)
+          return;
+        const auto* bytes = static_cast<const uint8_t*>(code);
+        storage.assign(bytes, bytes + size);
+        code = storage.data();
+      };
+      const void** codes[5] = { &desc.vsBytecode, &desc.psBytecode, &desc.gsBytecode, &desc.hsBytecode, &desc.dsBytecode };
+      const size_t sizes[5] = { desc.vsBytecodeSize, desc.psBytecodeSize, desc.gsBytecodeSize, desc.hsBytecodeSize,
+                                desc.dsBytecodeSize };
+      for (uint32_t i = 0; i < 5; i++) {
+        if (known[i])
+          shaders[i] = std::move(known[i]);
+        else
+          own(*codes[i], sizes[i], bytecode[i]);
       }
-    };
+      auto ownName = [this](const char* name) -> const char* {
+        if (!name)
+          return nullptr;
+        names.emplace_back(name);
+        return names.back().c_str();
+      };
+      if (desc.inputLayout.elements && desc.inputLayout.numElements) {
+        elements.assign(desc.inputLayout.elements, desc.inputLayout.elements + desc.inputLayout.numElements);
+        for (auto& element : elements)
+          element.semanticName = ownName(element.semanticName);
+        desc.inputLayout.elements = elements.data();
+      }
+      if (desc.soEntries && desc.numSOEntries) {
+        soEntries.assign(desc.soEntries, desc.soEntries + desc.numSOEntries);
+        for (auto& entry : soEntries)
+          entry.semanticName = ownName(entry.semanticName);
+        desc.soEntries = soEntries.data();
+      }
+      if (desc.soBufferStrides && desc.numSOStrides) {
+        soStrides.assign(desc.soBufferStrides, desc.soBufferStrides + desc.numSOStrides);
+        desc.soBufferStrides = soStrides.data();
+      }
+    }
+  };
+#endif
+
+#ifdef _WIN32
+  namespace {
+    uint64_t liveShaderId(uint64_t hash, uint64_t size) {
+      return hash ^ (size * 0x9e3779b97f4a7c15ull);
+    }
+  }
+
+  void D3D12BackendDevice::registerShader(const std::shared_ptr<D3D12BackendShader>& shader) {
+    if (!shader->getBytecodeSize())
+      return;
+    std::lock_guard<std::mutex> lock(m_liveShaderMutex);
+    m_liveShaders[liveShaderId(shader->getBytecodeHash(), shader->getBytecodeSize())] = shader;
+    // Destroyed shaders leave expired entries: swept when the map doubled.
+    if (m_liveShaders.size() >= m_liveShaderSweepAt) {
+      for (auto it = m_liveShaders.begin(); it != m_liveShaders.end();) {
+        if (it->second.expired())
+          it = m_liveShaders.erase(it);
+        else
+          ++it;
+      }
+      m_liveShaderSweepAt = (std::max)(size_t(4096), m_liveShaders.size() * 2);
+    }
+  }
+
+  std::shared_ptr<D3D12BackendShader> D3D12BackendDevice::findLiveShader(const void* code, size_t size, uint64_t hash) {
+    if (!code || !size || !hash)
+      return nullptr;
+    auto it = m_liveShaders.find(liveShaderId(hash, size));
+    if (it == m_liveShaders.end())
+      return nullptr;
+    // The very shader whose code the description points to (a shader with
+    // the same code made later replaced it in the map otherwise).
+    auto shader = it->second.lock();
+    return shader && shader->getBytecode() == code && shader->getBytecodeSize() == size ? shader : nullptr;
+  }
+
+  std::shared_ptr<OwnedGraphicsPipelineDesc> D3D12BackendDevice::ownPipelineDesc(const GraphicsPipelineDesc& desc) {
+    std::shared_ptr<D3D12BackendShader> shaders[5];
+    {
+      std::lock_guard<std::mutex> lock(m_liveShaderMutex);
+      shaders[0] = findLiveShader(desc.vsBytecode, desc.vsBytecodeSize, desc.vsBytecodeHash);
+      shaders[1] = findLiveShader(desc.psBytecode, desc.psBytecodeSize, desc.psBytecodeHash);
+      shaders[2] = findLiveShader(desc.gsBytecode, desc.gsBytecodeSize, desc.gsBytecodeHash);
+      shaders[3] = findLiveShader(desc.hsBytecode, desc.hsBytecodeSize, desc.hsBytecodeHash);
+      shaders[4] = findLiveShader(desc.dsBytecode, desc.dsBytecodeSize, desc.dsBytecodeHash);
+    }
+    return std::make_shared<OwnedGraphicsPipelineDesc>(desc, shaders);
   }
 #endif
 
@@ -4354,6 +4417,7 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
     const PsoCacheKey cacheKey = graphicsPipelineKey(desc);
     int64_t waitStart = 0;
+    bool boosted = false;
     {
       std::unique_lock<std::mutex> lock(m_psoCacheMutex);
       for (;;) {
@@ -4377,7 +4441,12 @@ namespace dxup::d3d12 {
           lock.lock();
           continue;
         }
-        m_psoCompiledCv.wait(lock);
+        if (queued != m_queuedPsoJobs.end() && !boosted)
+          boosted = boostCompileJob(*queued->second);
+        if (queued != m_queuedPsoJobs.end() && !boosted)
+          m_psoCompiledCv.wait_for(lock, std::chrono::milliseconds(1));
+        else
+          m_psoCompiledCv.wait(lock);
       }
       m_compilingPsos.insert(cacheKey);
     }
@@ -4397,14 +4466,21 @@ namespace dxup::d3d12 {
       return createGraphicsPipeline(desc);
     const PsoCacheKey cacheKey = graphicsPipelineKey(desc);
     std::shared_ptr<CompileJob> queuedJob;
-    {
-      std::lock_guard<std::mutex> lock(m_psoCacheMutex);
+    std::shared_ptr<OwnedGraphicsPipelineDesc> owned;
+    for (;;) {
+      std::unique_lock<std::mutex> lock(m_psoCacheMutex);
       auto it = m_psoCache.find(cacheKey);
       if (it != m_psoCache.end())
         return it->second;
       pending = true;
+      // The description is copied outside the lock, which every pipeline
+      // lookup and compiler thread takes; then everything is looked at again.
+      if (!owned && !m_compilingPsos.count(cacheKey)) {
+        lock.unlock();
+        owned = ownPipelineDesc(desc);
+        continue;
+      }
       if (!m_compilingPsos.count(cacheKey)) {
-        auto owned = std::make_shared<OwnedGraphicsPipelineDesc>(desc);
         auto job = std::make_shared<CompileJob>();
         job->run = [this, owned, cacheKey] { compileGraphicsPipeline(owned->desc, cacheKey); };
         m_compilingPsos.insert(cacheKey);
@@ -4417,6 +4493,7 @@ namespace dxup::d3d12 {
           enqueueCompile(queued->second);
         return nullptr;
       }
+      break;
     }
     if (enqueueCompile(queuedJob) || queuedJob->claimed.exchange(true))
       return nullptr;
@@ -4435,8 +4512,10 @@ namespace dxup::d3d12 {
     const PsoCacheKey cacheKey = graphicsPipelineKey(desc);
     std::shared_ptr<CompileJob> queuedJob;
     Rc<IBackendPipeline> pending;
-    {
-      std::lock_guard<std::mutex> lock(m_psoCacheMutex);
+    std::shared_ptr<OwnedGraphicsPipelineDesc> owned;
+    std::shared_ptr<D3D12BackendGraphicsPipeline> pipeline;
+    for (;;) {
+      std::unique_lock<std::mutex> lock(m_psoCacheMutex);
       auto cached = m_psoCache.find(cacheKey);
       if (cached != m_psoCache.end())
         return cached->second;
@@ -4444,12 +4523,18 @@ namespace dxup::d3d12 {
       if (known != m_pendingPsos.end())
         return known->second;
 
-      auto owned = std::make_shared<OwnedGraphicsPipelineDesc>(desc);
-      auto pipeline = std::make_shared<D3D12BackendGraphicsPipeline>(
-        ComPtr<ID3D12PipelineState>(), m_graphicsRootSignature.Get(), desc.topology);
-      pipeline->setTargetWrites(desc);
-      pipeline->m_pending = true;
-      pipeline->m_pendingDesc = owned;
+      // Made outside the lock, which every pipeline lookup and compiler
+      // thread takes; then everything is looked at again.
+      if (!owned) {
+        lock.unlock();
+        owned = ownPipelineDesc(desc);
+        pipeline = std::make_shared<D3D12BackendGraphicsPipeline>(
+          ComPtr<ID3D12PipelineState>(), m_graphicsRootSignature.Get(), desc.topology);
+        pipeline->setTargetWrites(desc);
+        pipeline->m_pending = true;
+        pipeline->m_pendingDesc = owned;
+        continue;
+      }
       pending = pipeline;
       m_pendingPsos.emplace(cacheKey, pending);
       if (!m_compilingPsos.count(cacheKey)) {
@@ -4464,6 +4549,7 @@ namespace dxup::d3d12 {
         if (queued != m_queuedPsoJobs.end() && !queued->second->claimed.load() && !queued->second->bumped.exchange(true))
           enqueueCompile(queued->second);
       }
+      break;
     }
     // Without compiler threads (the device goes away) the bind compiles it.
     if (queuedJob)
@@ -4481,17 +4567,20 @@ namespace dxup::d3d12 {
     if (pipeline->m_failed.load(std::memory_order_acquire))
       return nullptr;
     std::lock_guard<std::mutex> lock(pipeline->m_resolveMutex);
-    if (!pipeline->m_pendingDesc)
+    // Gone once the pipeline compiled (compileGraphicsPipeline resolves it
+    // then, also without a bind).
+    auto pendingDesc = std::atomic_load(&pipeline->m_pendingDesc);
+    if (!pendingDesc)
       return pipeline->m_failed.load(std::memory_order_acquire) ? nullptr : pipeline->m_resolved.load(std::memory_order_acquire);
     // Waits for the compiler thread, or compiles it here if none started it.
-    auto owned = std::static_pointer_cast<OwnedGraphicsPipelineDesc>(pipeline->m_pendingDesc);
+    auto owned = std::static_pointer_cast<OwnedGraphicsPipelineDesc>(pendingDesc);
     Rc<IBackendPipeline> compiled = createGraphicsPipeline(owned->desc);
     auto* result = static_cast<D3D12BackendGraphicsPipeline*>(compiled.get());
     if (result)
       pipeline->m_resolved.store(result, std::memory_order_release);
     else
       pipeline->m_failed.store(true, std::memory_order_release);
-    pipeline->m_pendingDesc.reset();
+    std::atomic_store(&pipeline->m_pendingDesc, std::shared_ptr<void>());
     return result;
   }
 
@@ -4524,6 +4613,7 @@ namespace dxup::d3d12 {
     // a later run then finds the record and precompiles the same pipeline.
     if (pipeline)
       storePipelineRecord(source, key);
+    Rc<IBackendPipeline> pendingPipeline;
     {
       std::lock_guard<std::mutex> lock(m_psoCacheMutex);
       // Failures stay cached too: the state is not tried again for every draw.
@@ -4532,8 +4622,20 @@ namespace dxup::d3d12 {
         pipeline = cached->second;
       m_compilingPsos.erase(key);
       m_queuedPsoJobs.erase(key);
+      auto known = m_pendingPsos.find(key);
+      if (known != m_pendingPsos.end())
+        pendingPipeline = known->second;
     }
     m_psoCompiledCv.notify_all();
+    // The pending pipeline standing for it resolves now, and its description
+    // (the shaders it keeps alive) goes, also when no draw ever binds it.
+    if (auto* stand = static_cast<D3D12BackendGraphicsPipeline*>(pendingPipeline.get())) {
+      if (auto* compiled = static_cast<D3D12BackendGraphicsPipeline*>(pipeline.get()))
+        stand->m_resolved.store(compiled, std::memory_order_release);
+      else
+        stand->m_failed.store(true, std::memory_order_release);
+      std::atomic_store(&stand->m_pendingDesc, std::shared_ptr<void>());
+    }
     return pipeline;
   }
 
@@ -5122,7 +5224,7 @@ namespace dxup::d3d12 {
 
   void D3D12BackendDevice::queueMaskedPipeline(const GraphicsPipelineDesc& desc, const PsoCacheKey& key,
                                                const std::shared_ptr<D3D12BackendGraphicsPipeline>& pipeline) {
-    auto owned = std::make_shared<OwnedGraphicsPipelineDesc>(desc);
+    auto owned = ownPipelineDesc(desc);
     std::weak_ptr<D3D12BackendGraphicsPipeline> target = pipeline;
     auto job = std::make_shared<CompileJob>();
     // Behind the pipelines draws wait for and the warm-ups.
@@ -5217,6 +5319,7 @@ namespace dxup::d3d12 {
       return nullptr;
 
     const ComputePsoCacheKey cacheKey = computePipelineKey(desc);
+    bool boosted = false;
     {
       std::unique_lock<std::mutex> lock(m_psoCacheMutex);
       for (;;) {
@@ -5234,7 +5337,12 @@ namespace dxup::d3d12 {
           lock.lock();
           continue;
         }
-        m_psoCompiledCv.wait(lock);
+        if (queued != m_queuedComputeJobs.end() && !boosted)
+          boosted = boostCompileJob(*queued->second);
+        if (queued != m_queuedComputeJobs.end() && !boosted)
+          m_psoCompiledCv.wait_for(lock, std::chrono::milliseconds(1));
+        else
+          m_psoCompiledCv.wait(lock);
       }
       m_compilingComputePsos.insert(cacheKey);
     }
@@ -5249,13 +5357,22 @@ namespace dxup::d3d12 {
     if (m_compileThreads.empty() || !desc.csBytecode || !desc.csBytecodeSize)
       return;
     const ComputePsoCacheKey cacheKey = computePipelineKey(desc);
-    // The application may destroy the shader while it compiles.
-    const auto* code = static_cast<const uint8_t*>(desc.csBytecode);
-    auto bytecode = std::make_shared<std::vector<uint8_t>>(code, code + desc.csBytecodeSize);
+    // The application may destroy the shader while it compiles: the job
+    // keeps it (or a copy of code of no known shader).
+    std::shared_ptr<D3D12BackendShader> shader;
+    {
+      std::lock_guard<std::mutex> lock(m_liveShaderMutex);
+      shader = findLiveShader(desc.csBytecode, desc.csBytecodeSize, desc.csBytecodeHash);
+    }
+    std::shared_ptr<std::vector<uint8_t>> bytecode;
     ComputePipelineDesc owned = desc;
-    owned.csBytecode = bytecode->data();
+    if (!shader) {
+      const auto* code = static_cast<const uint8_t*>(desc.csBytecode);
+      bytecode = std::make_shared<std::vector<uint8_t>>(code, code + desc.csBytecodeSize);
+      owned.csBytecode = bytecode->data();
+    }
     auto job = std::make_shared<CompileJob>();
-    job->run = [this, bytecode, owned, cacheKey] { compileComputePipeline(owned, cacheKey); };
+    job->run = [this, shader, bytecode, owned, cacheKey] { compileComputePipeline(owned, cacheKey); };
     {
       std::lock_guard<std::mutex> lock(m_psoCacheMutex);
       if (m_computePsoCache.count(cacheKey) || !m_compilingComputePsos.insert(cacheKey).second)
@@ -5480,10 +5597,14 @@ namespace dxup::d3d12 {
     const unsigned cores = (std::max)(1u, std::thread::hardware_concurrency());
     const unsigned count = (std::min)(6u, (std::max)(1u, cores / 4));
     const unsigned burst = (std::min)(12u, (std::max)(count, cores / 2));
+    m_compileThreadStates.reserve(burst);
     for (unsigned i = 0; i < burst; i++) {
       try {
         const bool extra = i >= count;
-        m_compileThreads.emplace_back([this, extra] { runCompileThread(extra); });
+        m_compileThreadStates.push_back(std::make_unique<CompileThreadState>());
+        m_compileThreadStates.back()->basePriority = extra ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL;
+        CompileThreadState* state = m_compileThreadStates.back().get();
+        m_compileThreads.emplace_back([this, extra, state] { runCompileThread(extra, state); });
       } catch (const std::exception& e) {
         logMessage(LogLevel::Warn, "Async shaders: failed to start a compiler thread: %s", e.what());
         break;
@@ -5492,10 +5613,16 @@ namespace dxup::d3d12 {
     logMessage(LogLevel::Info, "Async shaders: %zu compiler threads", m_compileThreads.size());
   }
 
-  void D3D12BackendDevice::runCompileThread(bool burst) {
+  void D3D12BackendDevice::runCompileThread(bool burst, CompileThreadState* state) {
     SetThreadDescription(GetCurrentThread(), burst ? L"dxup-compile-burst" : L"dxup-compile");
     // Below the application's threads: pipelines take longer, frames do not.
-    SetThreadPriority(GetCurrentThread(), burst ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+    // A thread that waits for one of its jobs lifts it to its own priority
+    // (boostCompileJob) through this handle.
+    SetThreadPriority(GetCurrentThread(), state->basePriority);
+    HANDLE self = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
+                        THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0))
+      state->handle.store(self, std::memory_order_release);
     for (;;) {
       std::shared_ptr<CompileJob> job;
       {
@@ -5508,9 +5635,31 @@ namespace dxup::d3d12 {
         job = std::move(m_compileJobs.front());
         m_compileJobs.pop_front();
       }
-      if (!job->claimed.exchange(true))
+      if (!job->claimed.exchange(true)) {
+        job->claimer.store(state, std::memory_order_release);
         job->run();
+      }
+      // Lifted for a waiter: back below the application for the next job.
+      if (state->boosted.exchange(false, std::memory_order_acq_rel))
+        SetThreadPriority(GetCurrentThread(), state->basePriority);
     }
+  }
+
+  bool D3D12BackendDevice::boostCompileJob(const CompileJob& job) {
+    CompileThreadState* claimer = job.claimer.load(std::memory_order_acquire);
+    if (!claimer)
+      return false;   // claimed, the compiler thread not known yet: asked again
+    const int priority = GetThreadPriority(GetCurrentThread());
+    HANDLE handle = claimer->handle.load(std::memory_order_acquire);
+    if (priority == THREAD_PRIORITY_ERROR_RETURN || priority <= claimer->basePriority || !handle)
+      return true;
+    // A render thread waiting for a pipeline that compiles at below normal
+    // priority waits for every thread of the application above it (15-30 ms
+    // in bad cases). The flag comes after the change: the thread puts its
+    // priority back after this job or, if it finished it meanwhile, the next.
+    if (SetThreadPriority(handle, priority))
+      claimer->boosted.store(true, std::memory_order_release);
+    return true;
   }
 
   bool D3D12BackendDevice::enqueueCompile(std::shared_ptr<CompileJob> job, bool urgent) {
@@ -5542,6 +5691,10 @@ namespace dxup::d3d12 {
     for (auto& thread : m_compileThreads) {
       if (thread.joinable())
         thread.join();
+    }
+    for (auto& state : m_compileThreadStates) {
+      if (HANDLE handle = state->handle.exchange(nullptr))
+        CloseHandle(handle);
     }
     // The dropped jobs never finish; whoever needs their pipelines compiles them.
     {
