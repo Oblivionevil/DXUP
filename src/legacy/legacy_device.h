@@ -96,11 +96,21 @@ namespace dxup::legacy {
     uint32_t slicePitch(uint32_t subresource) const;
 
     // Application memory of a subresource (rect or box: or null for all).
-    // Discarding locks need not see what the GPU drew.
-    bool lock(uint32_t subresource, const Rect* rect, bool readOnly, void** data, uint32_t* pitch, bool discard = false);
+    // Discarding locks need not see what the GPU drew. Writing locks add
+    // their box to Direct3D 9's dirty region unless dirtyRegion is false
+    // (D3DLOCK_NO_DIRTY_UPDATE); the GPU gets what they wrote either way.
+    bool lock(uint32_t subresource, const Rect* rect, bool readOnly, void** data, uint32_t* pitch, bool discard = false,
+              bool dirtyRegion = true);
     bool lockBox(uint32_t subresource, const Box* box, bool readOnly, void** data, uint32_t* rowPitch, uint32_t* slicePitch,
-                 bool discard = false);
+                 bool discard = false, bool dirtyRegion = true);
     void unlock(uint32_t subresource);
+    // Direct3D 9's dirty region of a face (what UpdateTexture copies), in
+    // level 0's texels: the boxes of writing locks of level 0, and
+    // AddDirtyRect/AddDirtyBox (null box: all of it). A new texture is
+    // dirty all over; UpdateTexture clears it.
+    void addDirtyRegion(uint32_t face, const Box* box);
+    bool dirtyRegion(uint32_t face, Box& box) const;
+    void clearDirtyRegions() { m_dirtyFaces = 0; }
     // Uploads changed subresources (unlocked since the last draw), and
     // generates mips the texture generates when mips (it is sampled, not
     // drawn into).
@@ -141,6 +151,9 @@ namespace dxup::legacy {
   private:
     struct Level {
       std::vector<uint8_t> data;   // application format
+      Box  changed = {};           // written since the last upload (with dirty): what upload sends
+      Box  lockedBox = {};         // the open writing lock's box
+      bool lockDirtyRegion = false;   // the open lock adds to Direct3D 9's dirty region
       bool dirty = false;
       bool locked = false;
       bool lockReadOnly = false;
@@ -149,6 +162,9 @@ namespace dxup::legacy {
       bool kept = false;           // locked again after a drop: the data stays
     };
     void upload(uint32_t subresource);
+    Box wholeBox(uint32_t subresource) const { return { 0, 0, 0, width(subresource), height(subresource), depth(subresource) }; }
+    // The level changed in box (null: all of it) for the next upload.
+    void markChanged(uint32_t subresource, const Box* box);
     void readBack(uint32_t subresource);
     // Whether the GPU gives a level back exactly as the application wrote
     // it, so its copy may go (TextureDesc::dropCopies).
@@ -193,6 +209,8 @@ namespace dxup::legacy {
     bool                   m_colorKeyEnabled = false;
     uint32_t               m_colorKey = 0;
     bool                   m_gpuWritten = false;
+    Box                    m_dirtyRegions[6] = {};   // per face, level 0 (addDirtyRegion)
+    uint8_t                m_dirtyFaces = 0;         // faces with a dirty region
   };
 
   // A vertex or index buffer, kept in application memory. A draw uploads

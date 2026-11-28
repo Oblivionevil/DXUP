@@ -278,6 +278,11 @@ namespace dxup::legacy {
       m_desc.samples = 1;
     const FormatInfo info = formatInfo(m_desc.format);
     m_levels.resize(subresourceCount());
+    // Direct3D 9: a new texture is dirty all over (its first UpdateTexture
+    // copies everything).
+    m_dirtyFaces = m_desc.cube ? 0x3f : 1;
+    for (Box& region : m_dirtyRegions)
+      region = wholeBox(0);
     // Render targets without memory: nothing to create.
     if (m_desc.format == FormatNULL) {
       m_valid = true;
@@ -549,15 +554,62 @@ namespace dxup::legacy {
     return view;
   }
 
-  bool Texture::lock(uint32_t subresource, const Rect* rect, bool readOnly, void** data, uint32_t* pitch, bool discard) {
+  bool Texture::lock(uint32_t subresource, const Rect* rect, bool readOnly, void** data, uint32_t* pitch, bool discard,
+                     bool dirtyRegion) {
     if (!rect)
-      return lockBox(subresource, nullptr, readOnly, data, pitch, nullptr, discard);
+      return lockBox(subresource, nullptr, readOnly, data, pitch, nullptr, discard, dirtyRegion);
     const Box box = { uint32_t(rect->left), uint32_t(rect->top), 0, uint32_t(rect->right), uint32_t(rect->bottom), 1 };
-    return lockBox(subresource, &box, readOnly, data, pitch, nullptr, discard);
+    return lockBox(subresource, &box, readOnly, data, pitch, nullptr, discard, dirtyRegion);
+  }
+
+  namespace {
+    void unite(Box& a, const Box& b) {
+      a.left = (std::min)(a.left, b.left);
+      a.top = (std::min)(a.top, b.top);
+      a.front = (std::min)(a.front, b.front);
+      a.right = (std::max)(a.right, b.right);
+      a.bottom = (std::max)(a.bottom, b.bottom);
+      a.back = (std::max)(a.back, b.back);
+    }
+
+    bool covers(const Box& a, const Box& b) {
+      return a.left <= b.left && a.top <= b.top && a.front <= b.front && a.right >= b.right && a.bottom >= b.bottom
+          && a.back >= b.back;
+    }
+  }
+
+  void Texture::markChanged(uint32_t subresource, const Box* box) {
+    Level& level = m_levels[subresource];
+    const Box whole = wholeBox(subresource);
+    if (!box || !level.dirty)
+      level.changed = box ? *box : whole;
+    else
+      unite(level.changed, *box);
+    level.dirty = true;
+  }
+
+  void Texture::addDirtyRegion(uint32_t face, const Box* box) {
+    if (face >= (m_desc.cube ? 6u : 1u))
+      return;
+    const Box whole = wholeBox(0);
+    const Box region = box ? *box : whole;
+    const uint8_t bit = uint8_t(1u << face);
+    if (!(m_dirtyFaces & bit))
+      m_dirtyRegions[face] = region;
+    else
+      unite(m_dirtyRegions[face], region);
+    m_dirtyFaces |= bit;
+  }
+
+  bool Texture::dirtyRegion(uint32_t face, Box& box) const {
+    if (face >= 6 || !(m_dirtyFaces & (1u << face)))
+      return false;
+    box = m_dirtyRegions[face];
+    return true;
   }
 
   bool Texture::lockBox(uint32_t subresource, const Box* box, bool readOnly, void** data, uint32_t* rowPitch,
-                        uint32_t* slicePitchOut, bool discard) {
+                        uint32_t* slicePitchOut, bool discard, bool dirtyRegion) {
     if (subresource >= m_levels.size() || !data || m_desc.format == FormatNULL)
       return false;
     if (box) {
@@ -570,6 +622,12 @@ namespace dxup::legacy {
         return false;
     }
     Level& level = m_levels[subresource];
+    // A discarding lock of part of a level whose copy is not current (the
+    // GPU drew into it, or the copy went): the rest of the copy is read back
+    // before a later lock reads it. Its writes alone go to the GPU.
+    const bool partial = box && !covers(*box, wholeBox(subresource));
+    const bool stale = discard && partial && (m_gpuWritten || level.dropped) && m_texture
+                    && !formatInfo(m_desc.format).depth;
     if (level.dropped) {
       // Locked again: back from the GPU, and kept from now on.
       level.dropped = false;
@@ -584,8 +642,22 @@ namespace dxup::legacy {
       flush();
       readBack(subresource);
     }
+    if (stale)
+      m_gpuWritten = true;
+    if (!readOnly) {
+      // Boxes of locks still open (nested ones) add up.
+      const Box written = box ? *box : wholeBox(subresource);
+      if (level.locked && !level.lockReadOnly) {
+        unite(level.lockedBox, written);
+        level.lockDirtyRegion = level.lockDirtyRegion || dirtyRegion;
+      } else {
+        level.lockedBox = written;
+        level.lockDirtyRegion = dirtyRegion;
+      }
+    }
+    // A writing lock open with a reading one still writes.
+    level.lockReadOnly = level.locked ? level.lockReadOnly && readOnly : readOnly;
     level.locked = true;
-    level.lockReadOnly = readOnly;
     const uint32_t rowBytes = pitch(subresource);
     const uint32_t sliceBytes = slicePitch(subresource);
     size_t offset = 0;
@@ -612,8 +684,14 @@ namespace dxup::legacy {
     if (!level.locked)
       return;
     level.locked = false;
-    if (!level.lockReadOnly && d3dResource()) {
-      level.dirty = true;
+    if (level.lockReadOnly)
+      return;
+    // Windows' Direct3D 9 records the locks of level 0 only (a sublevel
+    // locked alone is not copied by UpdateTexture).
+    if (level.lockDirtyRegion && subresource % m_desc.levels == 0)
+      addDirtyRegion(subresource / m_desc.levels, &level.lockedBox);
+    if (d3dResource()) {
+      markChanged(subresource, &level.lockedBox);
       markPending();
     }
   }
@@ -655,7 +733,7 @@ namespace dxup::legacy {
   }
 
   void Texture::upload(uint32_t subresource) {
-    const Level& level = m_levels[subresource];
+    Level& level = m_levels[subresource];
     if (!d3dResource() || level.data.empty())
       return;
     const uint32_t w = width(subresource), h = height(subresource), d = depth(subresource);
@@ -687,48 +765,84 @@ namespace dxup::legacy {
         box.bottom = (std::max)(1u, fullHeight >> mip);
       }
     }
+    // Only what was written since the last upload (a lock of part of a
+    // texture atlas sent the whole level): once the level was uploaded
+    // whole, as the first upload is. Compressed boxes take whole blocks
+    // (levels below a block go whole); ATI1 and ATI2 go whole, their whole
+    // locks write rows of another pitch than their blocks.
+    const Box changed = level.changed;
+    if (level.uploaded && m_desc.format != FormatATI1 && m_desc.format != FormatATI2
+     && !covers(changed, wholeBox(subresource)) && !(info.block && ((box.right & 3) || (box.bottom & 3)))) {
+      D3D11_BOX part = box;
+      if (info.block) {
+        part.left = (std::min)(changed.left & ~3u, box.right);
+        part.top = (std::min)(changed.top & ~3u, box.bottom);
+        part.right = (std::min)((changed.right + 3) & ~3u, box.right);
+        part.bottom = (std::min)((changed.bottom + 3) & ~3u, box.bottom);
+      } else {
+        part.left = (std::min)(changed.left, w);
+        part.top = (std::min)(changed.top, h);
+        part.right = (std::min)(changed.right, w);
+        part.bottom = (std::min)(changed.bottom, h);
+      }
+      part.front = (std::min)(changed.front, d);
+      part.back = (std::min)(changed.back, d);
+      if (part.left >= part.right || part.top >= part.bottom || part.front >= part.back)
+        return;   // an empty lock
+      box = part;
+    }
+    // The box's first byte in the application's copy, and its texels.
+    const size_t srcOffset = size_t(box.front) * srcSlice
+      + (info.block ? size_t(box.top / 4) * srcPitch + size_t(box.left / 4) * info.bytesPerBlock
+                    : size_t(box.top) * srcPitch + size_t(box.left) * info.bytesPerBlock);
+    const uint8_t* src = level.data.data() + srcOffset;
+    const uint32_t bw = box.right - box.left, bh = box.bottom - box.top, bd = box.back - box.front;
     const bool keyed = m_colorKeyEnabled;
     if (m_desc.format == FormatA2R10G10B10) {
-      std::vector<uint8_t> swapped(size_t(w) * h * d * 4);
-      for (uint32_t z = 0; z < d; z++)
-        for (uint32_t y = 0; y < h; y++)
-          std::memcpy(swapped.data() + (size_t(z) * h + y) * w * 4,
-                      level.data.data() + size_t(z) * srcSlice + size_t(y) * srcPitch, size_t(w) * 4);
-      swapRedBlue1010102(swapped.data(), size_t(w) * h * d);
-      write(subresource, box, swapped.data(), w * 4, w * h * 4);
+      std::vector<uint8_t> swapped(size_t(bw) * bh * bd * 4);
+      for (uint32_t z = 0; z < bd; z++)
+        for (uint32_t y = 0; y < bh; y++)
+          std::memcpy(swapped.data() + (size_t(z) * bh + y) * bw * 4, src + size_t(z) * srcSlice + size_t(y) * srcPitch,
+                      size_t(bw) * 4);
+      swapRedBlue1010102(swapped.data(), size_t(bw) * bh * bd);
+      write(subresource, box, swapped.data(), bw * 4, bw * bh * 4);
       return;
     }
     if (!m_convert && !keyed && m_desc.format != FormatX1R5G5B5) {
-      write(subresource, box, level.data.data(), srcPitch, srcSlice);
+      write(subresource, box, src, srcPitch, srcSlice);
       if (canDropCopy(subresource)) {
-        std::vector<uint8_t>().swap(m_levels[subresource].data);
-        m_levels[subresource].dropped = true;
+        std::vector<uint8_t>().swap(level.data);
+        level.dropped = true;
       }
       return;
     }
-    std::vector<uint32_t> converted(size_t(w) * h * d);
+    std::vector<uint32_t> converted(size_t(bw) * bh * bd);
     const uint32_t bpp = info.bytesPerBlock;
-    for (uint32_t z = 0; z < d; z++) {
-      for (uint32_t y = 0; y < h; y++) {
-        const uint8_t* row = level.data.data() + size_t(z) * srcSlice + size_t(y) * srcPitch;
-        const bool yuv = m_desc.format == FormatYUY2 || m_desc.format == FormatUYVY;
-        for (uint32_t x = 0; x < w; x++) {
-          uint32_t argb = yuv ? yuvToArgb(m_desc.format, row, x) : toArgb(m_desc.format, row + size_t(x) * bpp, m_palette.data());
+    const bool yuv = m_desc.format == FormatYUY2 || m_desc.format == FormatUYVY;
+    for (uint32_t z = 0; z < bd; z++) {
+      for (uint32_t y = 0; y < bh; y++) {
+        // Rows from the level's start: YUY2 and UYVY pairs share their chroma
+        // with the texel beside them.
+        const uint8_t* row = level.data.data() + size_t(box.front + z) * srcSlice + size_t(box.top + y) * srcPitch;
+        for (uint32_t x = 0; x < bw; x++) {
+          const uint32_t texel = box.left + x;
+          uint32_t argb = yuv ? yuvToArgb(m_desc.format, row, texel) : toArgb(m_desc.format, row + size_t(texel) * bpp, m_palette.data());
           if (keyed && (argb & 0x00ffffffu) == (m_colorKey & 0x00ffffffu))
             argb = 0;
-          converted[(size_t(z) * h + y) * w + x] = argb;
+          converted[(size_t(z) * bh + y) * bw + x] = argb;
         }
       }
     }
     if (m_dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM || m_dxgiFormat == DXGI_FORMAT_B8G8R8X8_UNORM) {
-      write(subresource, box, converted.data(), w * 4, w * h * 4);
+      write(subresource, box, converted.data(), bw * 4, bw * bh * 4);
       return;
     }
     // A direct format with a color key or alpha bit to fix: back to the format.
     std::vector<uint8_t> packed(converted.size() * bpp);
     for (size_t i = 0; i < converted.size(); i++)
       fromArgb(m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format, converted[i], packed.data() + i * bpp);
-    m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), w * bpp, w * h * bpp);
+    m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), bw * bpp, bw * bh * bpp);
+    level.uploaded = true;
   }
 
   bool Texture::canDropCopy(uint32_t subresource) const {
@@ -854,8 +968,8 @@ namespace dxup::legacy {
     if (entries)
       std::memcpy(m_palette.data(), entries, sizeof(uint32_t) * 256);
     if (m_desc.format == FormatP8) {
-      for (auto& level : m_levels)
-        if (!level.data.empty()) level.dirty = true;
+      for (uint32_t i = 0; i < m_levels.size(); i++)
+        if (!m_levels[i].data.empty()) markChanged(i, nullptr);
       markPending();
     }
   }
@@ -882,7 +996,7 @@ namespace dxup::legacy {
         level.kept = true;
         restoreCopy(i);
       }
-      if (!level.data.empty()) level.dirty = true;
+      if (!level.data.empty()) markChanged(i, nullptr);
     }
     markPending();
   }

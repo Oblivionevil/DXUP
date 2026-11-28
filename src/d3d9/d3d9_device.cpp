@@ -1127,26 +1127,69 @@ namespace dxup::d3d9 {
       offset++;
     const uint32_t faces = s->desc().cube ? 6 : 1;
     const uint32_t levels = (std::min)(d->desc().levels, s->desc().levels - offset);
+    const legacy::FormatInfo info = legacy::formatInfo(s->desc().format);
+    bool copied = false;
     for (uint32_t face = 0; face < faces; face++) {
+      // As Direct3D 9: the source's dirty region of the face only (locks
+      // and AddDirtyRect since the last UpdateTexture), in each level scaled
+      // down; none, nothing to copy.
+      legacy::Box region = {};
+      if (!s->dirtyRegion(face, region))
+        continue;
       for (uint32_t level = 0; level < levels; level++) {
         const uint32_t srcSub = face * s->desc().levels + level + offset;
         const uint32_t dstSub = face * d->desc().levels + level;
+        const uint32_t mip = level + offset;
+        const uint32_t step = (1u << mip) - 1;
+        uint32_t w = s->width(srcSub), h = s->height(srcSub);
+        const uint32_t depth = (std::min)(s->depth(srcSub), d->depth(dstSub));
+        legacy::Box box = { region.left >> mip, region.top >> mip, region.front >> mip, (region.right + step) >> mip,
+                            (region.bottom + step) >> mip, (region.back + step) >> mip };
+        if (info.block) {
+          // Whole blocks.
+          w = (w + 3) & ~3u;
+          h = (h + 3) & ~3u;
+          box.left &= ~3u;
+          box.top &= ~3u;
+          box.right = (box.right + 3) & ~3u;
+          box.bottom = (box.bottom + 3) & ~3u;
+        }
+        box.right = (std::min)(box.right, w);
+        box.bottom = (std::min)(box.bottom, h);
+        box.back = (std::min)(box.back, depth);
+        if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back)
+          continue;
+        const bool whole = box.left == 0 && box.top == 0 && box.front == 0 && box.right == w && box.bottom == h
+                        && box.back == depth;
         void* srcData = nullptr;
         void* dstData = nullptr;
         uint32_t srcRow = 0, dstRow = 0, srcSlice = 0, dstSlice = 0;
-        if (!s->lockBox(srcSub, nullptr, true, &srcData, &srcRow, &srcSlice))
+        if (!s->lockBox(srcSub, whole ? nullptr : &box, true, &srcData, &srcRow, &srcSlice))
           continue;
-        if (!d->lockBox(dstSub, nullptr, false, &dstData, &dstRow, &dstSlice, true)) {
+        if (!d->lockBox(dstSub, whole ? nullptr : &box, false, &dstData, &dstRow, &dstSlice, true)) {
           s->unlock(srcSub);
           continue;
         }
-        const size_t bytes = size_t((std::min)(srcSlice, dstSlice)) * (std::min)(s->depth(srcSub), d->depth(dstSub));
-        std::memcpy(dstData, srcData, bytes);
+        if (whole) {
+          const size_t bytes = size_t((std::min)(srcSlice, dstSlice)) * depth;
+          std::memcpy(dstData, srcData, bytes);
+        } else {
+          // Box locks report the pitch of block rows (ATI1 and ATI2 too).
+          const uint32_t rows = info.block ? (box.bottom - box.top) / 4 : box.bottom - box.top;
+          const size_t rowBytes = info.block ? size_t((box.right - box.left) / 4) * info.bytesPerBlock
+                                             : size_t(box.right - box.left) * info.bytesPerBlock;
+          for (uint32_t z = 0; z < box.back - box.front; z++)
+            for (uint32_t row = 0; row < rows; row++)
+              std::memcpy(static_cast<uint8_t*>(dstData) + size_t(z) * dstSlice + size_t(row) * dstRow,
+                          static_cast<const uint8_t*>(srcData) + size_t(z) * srcSlice + size_t(row) * srcRow, rowBytes);
+        }
         d->unlock(dstSub);
         s->unlock(srcSub);
+        copied = true;
       }
     }
-    if (d->desc().autoMips)
+    s->clearDirtyRegions();
+    if (copied && d->desc().autoMips)
       d->markGpuWritten();
     return D3D_OK;
   }
