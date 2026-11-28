@@ -208,32 +208,25 @@ namespace dxup::d3d12 {
 #endif
 
 #ifdef _WIN32
-  // Whether the pacing timers are high-resolution ones (paceSleep).
-  inline std::atomic<bool> g_highResolutionPaceTimer{true};
-
   // Holds the calling thread back `ms`: on a high-resolution waitable timer
-  // (created in `timer` the first time) up to the last 0.15 milliseconds,
-  // which it spins: such a timer wakes the thread well within that. Half a
-  // millisecond with the default timer, which only comes on its tick.
-  // wait(timer, timeoutMs) waits for the timer; a caller can take sent
-  // messages meanwhile (it returns early then, and the sleep goes on).
+  // (created in `timer` the first time) up to the last half millisecond,
+  // which it spins. wait(timer, timeoutMs) waits for the timer; a caller
+  // can take sent messages meanwhile (it returns early then, and the sleep
+  // goes on).
   template<typename Wait>
   void paceSleep(HANDLE& timer, double ms, Wait&& wait) {
     LARGE_INTEGER frequency, now;
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&now);
     const int64_t target = now.QuadPart + int64_t(ms * double(frequency.QuadPart) / 1000.0);
+    const int64_t spin = frequency.QuadPart / 2000;
     if (!timer) {
       // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803), else the
       // default timer resolution.
       timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2, TIMER_ALL_ACCESS);
-      if (!timer) {
+      if (!timer)
         timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-        g_highResolutionPaceTimer.store(false, std::memory_order_relaxed);
-      }
     }
-    const int64_t spin = g_highResolutionPaceTimer.load(std::memory_order_relaxed)
-      ? frequency.QuadPart * 15 / 100000 : frequency.QuadPart / 2000;
     while (timer) {
       QueryPerformanceCounter(&now);
       const int64_t left = target - spin - now.QuadPart;
