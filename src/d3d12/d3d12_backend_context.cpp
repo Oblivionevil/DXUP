@@ -3238,6 +3238,7 @@ namespace dxup::d3d12 {
     }
     m_currentGraphicsResourceLimits = newResourceLimits;
     m_currentGraphicsStageMask = newStageMask;
+    noteShaderAccessChanged(false);
 
     // Force dirty flags when switching between compute and graphics modes,
     // since the commit functions use different root param indices per mode
@@ -3296,6 +3297,7 @@ namespace dxup::d3d12 {
     if (!sameShaderResourceLimits(m_currentComputeResourceLimits, newResourceLimits))
       markDescriptorStageDirty(static_cast<uint32_t>(ShaderStage::Compute));
     m_currentComputeResourceLimits = newResourceLimits;
+    noteShaderAccessChanged(true);
 
     // Force dirty flags when switching between graphics and compute modes
     bool wasGraphics = !m_isComputePipeline;
@@ -4311,22 +4313,85 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  void D3D12BackendContext::shaderAccessEnds(bool compute, uint32_t stage, uint32_t& srvEnd, uint32_t& uavEnd) const {
+    srvEnd = m_srvBindingEnd[stage];
+    uavEnd = m_uavBindingEnd[stage];
+    if (compute) {
+      if (m_currentComputeResourceLimits.known) {
+        srvEnd = (std::min)(srvEnd, m_currentComputeResourceLimits.srvCount);
+        uavEnd = (std::min)(uavEnd, m_currentComputeResourceLimits.uavCount);
+      }
+      return;
+    }
+    // A stage without a shader reads nothing; one with a shader reads the
+    // slots its tables hold. Graphics UAVs are shared by the stages (as in
+    // orderUavAccess): the most any active stage declares.
+    if (!(m_currentGraphicsStageMask & (1u << stage))) {
+      srvEnd = 0;
+    } else if (m_currentGraphicsResourceLimits[stage].known) {
+      srvEnd = (std::min)(srvEnd, m_currentGraphicsResourceLimits[stage].srvCount);
+    }
+    if (uavEnd) {
+      uint32_t declared = 0;
+      for (uint32_t shaderStage = 0; shaderStage < kGraphicsShaderStages; shaderStage++) {
+        if (!(m_currentGraphicsStageMask & (1u << shaderStage)))
+          continue;
+        const ShaderResourceLimits& limits = m_currentGraphicsResourceLimits[shaderStage];
+        declared = limits.known ? (std::max)(declared, limits.uavCount) : UINT32_MAX;
+        if (declared == UINT32_MAX)
+          break;
+      }
+      uavEnd = (std::min)(uavEnd, declared);
+    }
+  }
+
+  void D3D12BackendContext::noteShaderAccessChanged(bool compute) {
+    bool& dirty = compute ? m_computeImageStatesDirty : m_graphicsImageStatesDirty;
+    if (dirty || !m_restorePartial[compute])
+      return;
+    constexpr uint32_t computeStage = static_cast<uint32_t>(ShaderStage::Compute);
+    const uint32_t firstStage = compute ? computeStage : 0u;
+    const uint32_t lastStage = compute ? computeStage + 1 : computeStage;
+    for (uint32_t stage = firstStage; stage < lastStage; stage++) {
+      uint32_t srvEnd = 0, uavEnd = 0;
+      shaderAccessEnds(compute, stage, srvEnd, uavEnd);
+      if (srvEnd > m_restoredSrvEnd[stage] || uavEnd > m_restoredUavEnd[stage]) {
+        dirty = true;
+        return;
+      }
+    }
+  }
+#endif
+
   void D3D12BackendContext::restoreBoundImageStates(bool compute) {
 #ifdef _WIN32
     constexpr uint32_t computeStage = static_cast<uint32_t>(ShaderStage::Compute);
     const uint32_t firstStage = compute ? computeStage : 0u;
     const uint32_t lastStage = compute ? computeStage + 1 : computeStage;
+    // Only the views the bound shaders can access: the stages the pipeline
+    // has and the slots below the counts their shaders declare. Views left
+    // bound past them (a pipeline before used more) keep whatever state a
+    // copy or clear left; binding a pipeline that accesses more marks them
+    // dirty again (noteShaderAccessChanged).
+    bool partial = false;
     for (uint32_t stage = firstStage; stage < lastStage; stage++) {
-      for (uint32_t slot = 0; slot < m_srvBindingEnd[stage]; slot++) {
+      uint32_t srvEnd = 0, uavEnd = 0;
+      shaderAccessEnds(compute, stage, srvEnd, uavEnd);
+      for (uint32_t slot = 0; slot < srvEnd; slot++) {
         if (auto* view = m_srvImageViews[stage][slot])
           ensureImageViewState(view, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
-      for (uint32_t slot = 0; slot < m_uavBindingEnd[stage]; slot++) {
+      for (uint32_t slot = 0; slot < uavEnd; slot++) {
         if (auto* view = m_uavImageViews[stage][slot])
           ensureImageViewState(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
+      m_restoredSrvEnd[stage] = static_cast<uint8_t>(srvEnd);
+      m_restoredUavEnd[stage] = static_cast<uint8_t>(uavEnd);
+      partial |= srvEnd < m_srvBindingEnd[stage] || uavEnd < m_uavBindingEnd[stage];
     }
+    m_restorePartial[compute] = partial;
     // The transitions made here are the ones this pipeline needs; the other
     // pipeline checks its views again.
     if (compute)
@@ -4371,11 +4436,25 @@ namespace dxup::d3d12 {
     auto* image = static_cast<D3D12BackendImage*>(view->getImage());
     if (!image || image->isStaging())
       return;
+    // A depth buffer read by shaders takes the depth read state too: binding
+    // it read-only for depth tests next (or again) needs no transition.
+    const D3D12_RESOURCE_STATES target = needed == kShaderReadState
+      && (image->getDesc().bindFlags & BindFlags::DepthStencil) != BindFlags::None
+      ? needed | D3D12_RESOURCE_STATE_DEPTH_READ : needed;
+    // Transitions into the state a shader binding needs leave the other
+    // bound views as they are: the subresources of this view are not bound
+    // for another kind of access at the same time (Direct3D 11 unbinds
+    // reads that overlap writes, and writes of one kind those of another),
+    // and views that read them need the state they now have. Images whose
+    // memory changes otherwise (swap chain buffers, lazily committed ones)
+    // still mark them.
+    ShaderAccessTransitionScope shaderAccess(m_shaderAccessTransition,
+      !image->isRetargetable() && !image->isLazyUncommitted());
     // A state that includes the needed one also serves, such as a depth
     // buffer bound read-only for depth tests and for shaders at once.
     if (image->hasUniformState()) {
       if ((image->getCurrentState() & needed) != needed)
-        transitionResource(image, view, needed);
+        transitionResource(image, view, target);
       return;
     }
 
@@ -4392,7 +4471,7 @@ namespace dxup::d3d12 {
         for (uint32_t mip = 0; mip < mipCount; mip++) {
           const uint32_t subresource = image->calcSubresource(viewDesc.baseMipLevel + mip, layer, plane);
           if ((image->getSubresourceState(subresource) & needed) != needed)
-            transitionSubresource(image, subresource, needed);
+            transitionSubresource(image, subresource, target);
         }
       }
     }
