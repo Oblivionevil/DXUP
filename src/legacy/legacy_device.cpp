@@ -2237,6 +2237,7 @@ namespace dxup::legacy {
         m_createMappedView = directCreateMappedView;
         m_createSampler = directCreateSampler;
         m_writeBuffer = directWriteBuffer;
+        m_writeBufferDiscard = directWriteBufferDiscard;
         m_writeBufferWith = directWriteBufferWith;
         for (WorkerConstants*& constants : m_workerConstants)
           constants = new WorkerConstants();
@@ -5055,6 +5056,8 @@ namespace dxup::legacy {
   }
 
   bool Device::writeBuffer(ID3D11Buffer* buffer, uint32_t offset, const void* data, uint32_t size, bool discard) {
+    if (discard && m_writeBufferDiscard)
+      return SUCCEEDED(m_writeBufferDiscard(m_context.get(), buffer, offset, data, size));
     if (m_writeBuffer) {
       if (discard) {
         D3D11_MAPPED_SUBRESOURCE mapped = {};
