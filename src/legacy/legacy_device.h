@@ -589,8 +589,34 @@ namespace dxup::legacy {
     void changeRenderState(uint32_t state, uint32_t value);
     void changeSamplerState(uint32_t sampler, uint32_t type, uint32_t value);
     uint32_t uploadIndices(const void* data, uint32_t size);
+    // What the callers of drawQuad bound for it themselves (drawQuad marks
+    // those bindings and its own for the next draw, no others).
+    enum QuadBinds : uint32_t {
+      QuadTargets   = 1u << 0,   // OMSetRenderTargets
+      QuadViewport  = 1u << 1,   // viewport and scissor
+      QuadStates    = 1u << 2,   // blend and depth-stencil states
+      QuadViews     = 1u << 3,   // pixel shader resources: all 24 null afterwards
+      QuadSampler0  = 1u << 4,   // pixel sampler 0
+    };
     void drawQuad(ID3D11PixelShader* shader, const float rect[4], const float texRect[4], const float color[4],
-                  float depth, float keyEnabled);
+                  float depth, float keyEnabled, uint32_t binds);
+    // A texture bound as a target outside bindTargets (quads): D3D11 may
+    // unbind its views from the shader stages, so those slots are unknown.
+    void forgetBoundViews(Texture* texture);
+    void bindTopology(D3D11_PRIMITIVE_TOPOLOGY topology) {
+      if (topology != m_boundTopology) {
+        m_context->IASetPrimitiveTopology(topology);
+        m_boundTopology = topology;
+      }
+    }
+    void bindIndexBuffer(ID3D11Buffer* buffer, DXGI_FORMAT format, UINT offset) {
+      if (buffer != m_boundIndexBuffer || format != m_boundIndexFormat || offset != m_boundIndexOffset) {
+        m_context->IASetIndexBuffer(buffer, format, offset);
+        m_boundIndexBuffer = buffer;
+        m_boundIndexFormat = format;
+        m_boundIndexOffset = offset;
+      }
+    }
     void markTargetsWritten();
     // Points drawn as quads (point sprites, sizes above one pixel): a
     // geometry shader per vertex output layout.
@@ -649,7 +675,6 @@ namespace dxup::legacy {
     std::unordered_map<uint64_t, std::shared_ptr<FfpPixelVariant>> m_ffpPixelVariants;
     FfpPixelVariant*                m_ffpPixelVariant = nullptr;
     uint64_t                        m_ffpPixelSetup = 0;
-    ID3D11PixelShader*              m_boundFfpPs = nullptr;
     Ref<ID3D11VertexShader>         m_quadVs;
     Ref<ID3D11PixelShader>          m_clearPs;
     Ref<ID3D11PixelShader>          m_blitPs;
@@ -690,6 +715,12 @@ namespace dxup::legacy {
     Ref<ID3D11BlendState>           m_opaqueBlend;
     Ref<ID3D11DepthStencilState>    m_noDepth, m_depthAlways;
     Ref<ID3D11RasterizerState>      m_quadRaster;
+    // Partial clears (quads): depth-stencil states by depth and stencil
+    // written (bit 0 depth, bit 1 stencil), blend states by the targets
+    // written. Made once each: a new state object per clear was a new
+    // pipeline on the D3D12 backend too.
+    Ref<ID3D11DepthStencilState>    m_clearDepthStates[4];
+    Ref<ID3D11BlendState>           m_clearBlendStates[1u << kMaxRenderTargets];
     std::unordered_map<uint64_t, ID3D11InputLayout*>        m_inputLayouts;
     std::unordered_map<uint64_t, ID3D11BlendState*>         m_blendStates;   // by the states they come from
     // The states of recent draws by key, before the maps (games switch
@@ -908,6 +939,14 @@ namespace dxup::legacy {
     UINT                      m_boundStreamOffsets[kMaxStreams] = {};
     UINT                      m_boundStreamStrides[kMaxStreams] = {};
     ID3D11InputLayout*        m_boundLayout = nullptr;
+    // Shaders, topology and index buffer as bound on D3D11 (unknown after
+    // invalidateBindings: values no draw binds).
+    ID3D11VertexShader*       m_boundVs = nullptr;
+    ID3D11PixelShader*        m_boundPs = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY  m_boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11Buffer*             m_boundIndexBuffer = nullptr;
+    DXGI_FORMAT               m_boundIndexFormat = DXGI_FORMAT_UNKNOWN;
+    UINT                      m_boundIndexOffset = 0;
     bool                      m_boundFfpPixel = true;
     bool                      m_defaultStreamBound = false;
     bool                      m_fixedPixelsWithShaders = false;

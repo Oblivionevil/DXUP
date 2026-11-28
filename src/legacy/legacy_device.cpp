@@ -623,7 +623,11 @@ namespace dxup::legacy {
 
   void Texture::markGpuWritten() {
     m_gpuWritten = true;
-    if (m_desc.autoMips) {
+    // Draws flush their textures once when the mips go stale, not after
+    // every draw into the target: flushing targets keeps the mips stale
+    // (flush(false)), and a texture bound later is flushed by setTexture or
+    // by the next target change.
+    if (m_desc.autoMips && !m_mipsDirty) {
       m_mipsDirty = true;
       m_device->noteTexturePending();
     }
@@ -2375,6 +2379,7 @@ namespace dxup::legacy {
     enum StateGroup : uint8_t {
       GroupBlend = 1, GroupDepth = 2, GroupRaster = 4, GroupStencilRef = 8, GroupVertex = 16, GroupPixel = 32,
       GroupTargets = 64,
+      GroupShaderFixed = 128,   // what shader pixel stages read of them (ShaderFixedConstants)
     };
 
     struct StateGroups {
@@ -2388,6 +2393,7 @@ namespace dxup::legacy {
                             151u, 152u, 167u })
           groups[s] |= GroupVertex;
         for (uint32_t s : { 15u, 24u, 25u, 28u, 29u, 34u, 35u, 36u, 37u, 38u, 48u, 60u, 140u }) groups[s] |= GroupPixel;
+        for (uint32_t s : { 15u, 24u, 25u, 28u, 34u, 35u, 36u, 37u, 38u }) groups[s] |= GroupShaderFixed;
         groups[194] |= GroupTargets;
       }
     };
@@ -2418,7 +2424,8 @@ namespace dxup::legacy {
     if (groups & GroupVertex) m_vertexConstantsDirty = true;
     if (state == RsVertexBlend || state == RsIndexedVertexBlendEnable || state == RsLighting)
       m_transformConstantsDirty = true;
-    if (groups & GroupPixel) m_pixelConstantsDirty = m_shaderFixedDirty = true;
+    if (groups & GroupPixel) m_pixelConstantsDirty = true;
+    if (groups & GroupShaderFixed) m_shaderFixedDirty = true;
     if (groups & GroupTargets) m_targetsDirty = true;
     // Shader vertex stages write the clip distances of enabled planes.
     if (state == RsClipPlaneEnable && m_vertexShader)
@@ -2429,7 +2436,10 @@ namespace dxup::legacy {
     if (stage >= kFixedStages || type >= TssCount || m_stageStates[stage][type] == value)
       return;
     m_stageStates[stage][type] = value;
-    m_pixelConstantsDirty = m_shaderFixedDirty = true;
+    m_pixelConstantsDirty = true;
+    // Shader pixel stages read the bump-mapping matrices only.
+    if ((type >= TssBumpEnvMat00 && type <= TssBumpEnvMat11) || type == TssBumpEnvLScale || type == TssBumpEnvLOffset)
+      m_shaderFixedDirty = true;
     if (type == TssTexCoordIndex || type == TssTextureTransformFlags)
       m_vertexConstantsDirty = true;
     if (type == TssTextureTransformFlags && m_pixelShader)   // ps_1_1-1_3 projection
@@ -2453,6 +2463,10 @@ namespace dxup::legacy {
     std::memset(m_boundStreams, 0, sizeof(m_boundStreams));
     m_boundLayout = nullptr;
     m_defaultStreamBound = false;
+    m_boundVs = reinterpret_cast<ID3D11VertexShader*>(~uintptr_t(0));
+    m_boundPs = reinterpret_cast<ID3D11PixelShader*>(~uintptr_t(0));
+    m_boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;   // draws never bind it
+    m_boundIndexBuffer = reinterpret_cast<ID3D11Buffer*>(~uintptr_t(0));
   }
 
   uint32_t Device::textureStageState(uint32_t stage, uint32_t type) const {
@@ -3578,9 +3592,9 @@ namespace dxup::legacy {
     ID3D11PixelShader* shader = m_ffpPixelVariant ? m_ffpPixelVariant->ready.load(std::memory_order_acquire) : nullptr;
     if (!shader)
       shader = m_ffpPs.get();
-    if (shader != m_boundFfpPs) {
+    if (shader != m_boundPs) {
       m_context->PSSetShader(shader, nullptr, 0);
-      m_boundFfpPs = shader;
+      m_boundPs = shader;
     }
   }
 
@@ -4780,11 +4794,18 @@ namespace dxup::legacy {
     const bool ffpVertex = !m_vertexShader;
     const bool ffpPixel = !m_psVariant;
     if (m_dirty & DirtyShaders) {
-      m_context->VSSetShader(m_vsVariant ? m_vsVariant->vs.get() : m_ffpVs.get(), nullptr, 0);
+      // Shader changes that select the same variants (another declaration
+      // of the same shader pair) bind nothing.
+      ID3D11VertexShader* vs = m_vsVariant ? m_vsVariant->vs.get() : m_ffpVs.get();
+      if (vs != m_boundVs) {
+        m_context->VSSetShader(vs, nullptr, 0);
+        m_boundVs = vs;
+      }
       // The fixed-function one below, with its constants.
-      if (m_psVariant)
+      if (m_psVariant && m_psVariant->ps.get() != m_boundPs) {
         m_context->PSSetShader(m_psVariant->ps.get(), nullptr, 0);
-      m_boundFfpPs = nullptr;
+        m_boundPs = m_psVariant->ps.get();
+      }
       // A shader's window binds b0 (bindShaderConstants keeps the bound
       // one when it fits); the other buffers change with the kind of stage
       // only.
@@ -5221,15 +5242,15 @@ namespace dxup::legacy {
       const uint32_t indexOffset = uploadIndices(list.data(), uint32_t(list.size() * 4));
       if (indexOffset == UINT32_MAX)
         return dropDraw(DropUpload, uint32_t(list.size() * 4));
-      m_context->IASetIndexBuffer(m_indexRing.get(), DXGI_FORMAT_R32_UINT, indexOffset);
-      m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      bindIndexBuffer(m_indexRing.get(), DXGI_FORMAT_R32_UINT, indexOffset);
+      bindTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       if (instances > 1)
         m_context->DrawIndexedInstanced(UINT(list.size()), instances, 0, base, 0);
       else
         m_context->DrawIndexed(UINT(list.size()), 0, base);
       return;
     }
-    m_context->IASetPrimitiveTopology(topology(a.type));
+    bindTopology(topology(a.type));
     if (!a.indexed) {
       m_context->Draw(a.vertexCount, rebase ? 0 : a.startVertex);
       return;
@@ -5256,7 +5277,7 @@ namespace dxup::legacy {
         const uint32_t indexOffset = uploadIndices(list.data(), uint32_t(list.size() * 4));
         if (indexOffset == UINT32_MAX)
           return dropDraw(DropUpload, uint32_t(list.size() * 4));
-        m_context->IASetIndexBuffer(m_indexRing.get(), DXGI_FORMAT_R32_UINT, indexOffset);
+        bindIndexBuffer(m_indexRing.get(), DXGI_FORMAT_R32_UINT, indexOffset);
         if (instances > 1)
           m_context->DrawIndexedInstanced(a.indexCount, instances, 0, baseVertex, 0);
         else
@@ -5270,7 +5291,7 @@ namespace dxup::legacy {
       m_indices->noteStreamedDraw();
       const uint32_t indexOffset = uploadIndices(m_indices->data() + size_t(a.startIndex) * indexSize, a.indexCount * indexSize);
       if (indexOffset != UINT32_MAX) {
-        m_context->IASetIndexBuffer(m_indexRing.get(), m_index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, indexOffset);
+        bindIndexBuffer(m_indexRing.get(), m_index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, indexOffset);
         if (instances > 1)
           m_context->DrawIndexedInstanced(a.indexCount, instances, 0, baseVertex, 0);
         else
@@ -5283,13 +5304,13 @@ namespace dxup::legacy {
       const uint32_t indexOffset = uploadIndices(a.userIndices, size);
       if (indexOffset == UINT32_MAX)
         return dropDraw(DropUpload, size);
-      m_context->IASetIndexBuffer(m_indexRing.get(), a.userIndex32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, indexOffset);
+      bindIndexBuffer(m_indexRing.get(), a.userIndex32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, indexOffset);
       startIndex = 0;
     } else {
       if (!m_indices)
         return dropDraw(DropIndices);
       m_indices->prepare(clampBytes(uint64_t(a.startIndex) * indexSize), clampBytes(uint64_t(a.indexCount) * indexSize));
-      m_context->IASetIndexBuffer(m_indices->resource(), m_index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+      bindIndexBuffer(m_indices->resource(), m_index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
     }
     if (instances > 1)
       m_context->DrawIndexedInstanced(a.indexCount, instances, startIndex, baseVertex, 0);
@@ -5491,7 +5512,7 @@ namespace dxup::legacy {
   // ---- Quads: partial clears, blits, presentation ----
 
   void Device::drawQuad(ID3D11PixelShader* shader, const float rect[4], const float texRect[4], const float color[4],
-                        float depth, float keyEnabled) {
+                        float depth, float keyEnabled, uint32_t binds) {
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(m_context->Map(m_quadConstants.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
       return;
@@ -5506,18 +5527,72 @@ namespace dxup::legacy {
     ID3D11Buffer* constants[3] = { nullptr, nullptr, m_quadConstants.get() };
     m_context->VSSetConstantBuffers(0, 3, constants);
     m_context->PSSetConstantBuffers(0, 3, constants);
-    m_context->IASetInputLayout(nullptr);
-    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    if (m_boundLayout) {
+      m_context->IASetInputLayout(nullptr);
+      m_boundLayout = nullptr;
+    }
+    bindTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     if (m_boundGs) {
       m_context->GSSetShader(nullptr, nullptr, 0);
       m_boundGs = nullptr;
     }
-    m_context->VSSetShader(m_quadVs.get(), nullptr, 0);
-    m_context->PSSetShader(shader, nullptr, 0);
+    if (m_boundVs != m_quadVs.get()) {
+      m_context->VSSetShader(m_quadVs.get(), nullptr, 0);
+      m_boundVs = m_quadVs.get();
+    }
+    if (m_boundPs != shader) {
+      m_context->PSSetShader(shader, nullptr, 0);
+      m_boundPs = shader;
+    }
     m_context->RSSetState(m_quadRaster.get());
     m_context->Draw(4, 0);
-    // The next draw sets everything again.
-    invalidateBindings();
+    // The next draw sets again what the quad changed, nothing else (a
+    // partial clear or blit each frame rebound every texture, sampler and
+    // stream). Its own: constant buffers (with the shader stages), input
+    // layout, rasterizer state.
+    m_dirty |= DirtyShaders | DirtyLayout | DirtyRaster;
+    m_constantStageKinds[0] = m_constantStageKinds[1] = -1;
+    if (binds & QuadTargets) {
+      m_targetsDirty = true;
+      m_targetsBound = false;
+    }
+    if (binds & QuadViewport) {
+      m_viewportDirty = true;
+      m_viewportBound = false;
+    }
+    if (binds & QuadStates)
+      m_dirty |= DirtyBlend | DirtyDepth;
+    if (binds & QuadViews) {
+      std::fill(std::begin(m_boundViews), std::end(m_boundViews), nullptr);
+      m_textureDirtyMask |= (1u << kPixelSamplers) - 1;
+    }
+    if (binds & QuadSampler0) {
+      m_boundSamplers[0] = nullptr;
+      m_samplerDirtyMask |= 1u;
+    }
+  }
+
+  void Device::forgetBoundViews(Texture* texture) {
+    if (!texture)
+      return;
+    ID3D11ShaderResourceView* const a = texture->srv();
+    ID3D11ShaderResourceView* const b = texture->srgbSrv();
+    if (!a && !b)
+      return;
+    auto* unknown = reinterpret_cast<ID3D11ShaderResourceView*>(~uintptr_t(0));
+    auto bound = [&](ID3D11ShaderResourceView* view) { return view && (view == a || view == b); };
+    for (ID3D11ShaderResourceView*& view : m_boundViews) {
+      if (bound(view)) {
+        view = unknown;
+        m_textureDirtyMask |= (1u << kPixelSamplers) - 1;
+      }
+    }
+    for (ID3D11ShaderResourceView*& view : m_boundVertexViews) {
+      if (bound(view)) {
+        view = unknown;
+        m_textureDirtyMask |= ((1u << kSamplerCount) - 1) & ~((1u << kVertexSamplerBase) - 1);
+      }
+    }
   }
 
   void Device::clear(uint32_t count, const Rect* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
@@ -5567,25 +5642,35 @@ namespace dxup::legacy {
       return;
     }
     // Parts: quads writing what is cleared, inside the viewport.
-    D3D11_DEPTH_STENCIL_DESC dd = {};
-    dd.DepthEnable = (flags & ClearZBuffer) != 0 && dsv;
-    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
-    dd.StencilEnable = (flags & ClearStencil) != 0 && dsv;
-    dd.StencilReadMask = dd.StencilWriteMask = 0xff;
-    dd.FrontFace = dd.BackFace = { D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE,
-                                   D3D11_COMPARISON_ALWAYS };
-    Ref<ID3D11DepthStencilState> depthState;
-    m_device->CreateDepthStencilState(&dd, depthState.put());
-    D3D11_BLEND_DESC bd = {};
-    bd.IndependentBlendEnable = TRUE;
+    const uint32_t depthKey = ((flags & ClearZBuffer) && dsv ? 1u : 0u) | ((flags & ClearStencil) && dsv ? 2u : 0u);
+    Ref<ID3D11DepthStencilState>& depthState = m_clearDepthStates[depthKey];
+    if (!depthState) {
+      D3D11_DEPTH_STENCIL_DESC dd = {};
+      dd.DepthEnable = (depthKey & 1) != 0;
+      dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+      dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+      dd.StencilEnable = (depthKey & 2) != 0;
+      dd.StencilReadMask = dd.StencilWriteMask = 0xff;
+      dd.FrontFace = dd.BackFace = { D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE,
+                                     D3D11_COMPARISON_ALWAYS };
+      m_device->CreateDepthStencilState(&dd, depthState.put());
+    }
+    uint32_t blendKey = 0;
     for (uint32_t i = 0; i < kMaxRenderTargets; i++)
-      bd.RenderTarget[i].RenderTargetWriteMask = rtvs[i] ? D3D11_COLOR_WRITE_ENABLE_ALL : 0;
-    Ref<ID3D11BlendState> blend;
-    m_device->CreateBlendState(&bd, blend.put());
-    m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
-    m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
+      blendKey |= rtvs[i] ? 1u << i : 0u;
+    Ref<ID3D11BlendState>& blend = m_clearBlendStates[blendKey];
+    if (!blend) {
+      D3D11_BLEND_DESC bd = {};
+      bd.IndependentBlendEnable = TRUE;
+      for (uint32_t i = 0; i < kMaxRenderTargets; i++)
+        bd.RenderTarget[i].RenderTargetWriteMask = (blendKey >> i) & 1 ? D3D11_COLOR_WRITE_ENABLE_ALL : 0;
+      m_device->CreateBlendState(&bd, blend.put());
+    }
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, float(targetWidth), float(targetHeight), 0.0f, 1.0f };
+    // The quads bind the targets and the writable depth view.
+    for (Texture* target : m_renderTargets)
+      forgetBoundViews(target);
+    forgetBoundViews(m_depthStencil);
     const uint32_t rectCount = count ? count : 1;
     for (uint32_t i = 0; i < rectCount; i++) {
       Rect r = count ? rects[i] : full;
@@ -5608,7 +5693,7 @@ namespace dxup::legacy {
       D3D11_RECT scissor = { r.left, r.top, r.right, r.bottom };
       m_context->RSSetScissorRects(1, &scissor);
       const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
-      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f);
+      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, QuadTargets | QuadViewport | QuadStates);
     }
   }
 
@@ -5731,6 +5816,7 @@ namespace dxup::legacy {
     ID3D11ShaderResourceView* nulls[24] = {};
     m_context->PSSetShaderResources(0, 24, nulls);
     m_context->OMSetRenderTargets(1, &rtv, nullptr);
+    forgetBoundViews(dst);
     const float dw = float(dst->width(dstSubresource)), dh = float(dst->height(dstSubresource));
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, dw, dh, 0.0f, 1.0f };
     m_context->RSSetViewports(1, &vp);
@@ -5753,7 +5839,8 @@ namespace dxup::legacy {
       std::memcpy(raw, &keyColor, 4);
       colorToFloats(toArgb(src->desc().format, raw, nullptr), key);
     }
-    drawQuad(m_blitPs.get(), clip, tex, key, 0.0f, colorKey ? 1.0f : 0.0f);
+    drawQuad(m_blitPs.get(), clip, tex, key, 0.0f, colorKey ? 1.0f : 0.0f,
+             QuadTargets | QuadViewport | QuadStates | QuadViews | QuadSampler0);
     ID3D11ShaderResourceView* none = nullptr;
     m_context->PSSetShaderResources(0, 1, &none);
   }
@@ -5793,6 +5880,7 @@ namespace dxup::legacy {
     colorToFloats(toArgb(dst->desc().format, raw, nullptr), rgba);
     ID3D11RenderTargetView* rtv = dst->rtv(dstSubresource);
     m_context->OMSetRenderTargets(1, &rtv, nullptr);
+    forgetBoundViews(dst);
     const float dw = float(dst->width(dstSubresource)), dh = float(dst->height(dstSubresource));
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, dw, dh, 0.0f, 1.0f };
     m_context->RSSetViewports(1, &vp);
@@ -5801,7 +5889,7 @@ namespace dxup::legacy {
     m_context->OMSetBlendState(m_opaqueBlend.get(), nullptr, 0xffffffffu);
     m_context->OMSetDepthStencilState(m_noDepth.get(), 0);
     const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
-    drawQuad(m_clearPs.get(), clip, nullptr, rgba, 0.0f, 0.0f);
+    drawQuad(m_clearPs.get(), clip, nullptr, rgba, 0.0f, 0.0f, QuadTargets | QuadViewport | QuadStates);
   }
 
   HRESULT Device::present(Texture* source, const Rect* sourceRect, HWND window, uint32_t syncInterval,
@@ -5982,7 +6070,8 @@ namespace dxup::legacy {
     const float tex[4] = { float(sr.left) / sw, float(sr.top) / sh, float(sr.right) / sw, float(sr.bottom) / sh };
     if (gamma)
       m_context->PSSetShaderResources(1, 1, &gamma);
-    drawQuad(gamma ? m_gammaPs.get() : m_blitPs.get(), clip, tex, nullptr, 0.0f, 0.0f);
+    drawQuad(gamma ? m_gammaPs.get() : m_blitPs.get(), clip, tex, nullptr, 0.0f, 0.0f,
+             QuadTargets | QuadViewport | QuadStates | QuadViews | QuadSampler0);
     ID3D11ShaderResourceView* none[2] = {};
     m_context->PSSetShaderResources(0, 2, none);
     m_context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -6008,6 +6097,7 @@ namespace dxup::legacy {
     colorToFloats(argb, rgba);
     ID3D11RenderTargetView* rtv = dst->rtv(dstSubresource);
     m_context->OMSetRenderTargets(1, &rtv, nullptr);
+    forgetBoundViews(dst);
     const float dw = float(dst->width(dstSubresource)), dh = float(dst->height(dstSubresource));
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, dw, dh, 0.0f, 1.0f };
     m_context->RSSetViewports(1, &vp);
@@ -6016,7 +6106,7 @@ namespace dxup::legacy {
     m_context->OMSetBlendState(m_opaqueBlend.get(), nullptr, 0xffffffffu);
     m_context->OMSetDepthStencilState(m_noDepth.get(), 0);
     const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
-    drawQuad(m_clearPs.get(), clip, nullptr, rgba, 0.0f, 0.0f);
+    drawQuad(m_clearPs.get(), clip, nullptr, rgba, 0.0f, 0.0f, QuadTargets | QuadViewport | QuadStates);
   }
 
 }
