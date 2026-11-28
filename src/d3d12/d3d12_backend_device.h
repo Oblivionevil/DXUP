@@ -239,7 +239,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Buffer
   // ============================================================
-  class D3D12BackendBuffer : public IBackendBuffer {
+  class D3D12BackendBuffer final : public IBackendBuffer {
   public:
 #ifdef _WIN32
     // A slice of an upload block, returned to the allocator when destroyed.
@@ -459,7 +459,7 @@ namespace dxup::d3d12 {
   };
 #endif
 
-  class D3D12BackendImage : public IBackendImage, public std::enable_shared_from_this<D3D12BackendImage> {
+  class D3D12BackendImage final : public IBackendImage, public std::enable_shared_from_this<D3D12BackendImage> {
   public:
 #ifdef _WIN32
     // Shader resource views of this image, rewritten when its min LOD
@@ -651,7 +651,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Buffer View
   // ============================================================
-  class D3D12BackendBufferView : public IBackendBufferView {
+  class D3D12BackendBufferView final : public IBackendBufferView {
   public:
     D3D12BackendBufferView(
       IBackendBuffer*          buffer,
@@ -712,7 +712,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Image View
   // ============================================================
-  class D3D12BackendImageView : public IBackendImageView {
+  class D3D12BackendImageView final : public IBackendImageView {
   public:
     D3D12BackendImageView(
       IBackendImage*           image,
@@ -794,7 +794,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Sampler
   // ============================================================
-  class D3D12BackendSampler : public IBackendSampler {
+  class D3D12BackendSampler final : public IBackendSampler {
   public:
     D3D12BackendSampler(
       const SamplerDesc&       desc,
@@ -825,7 +825,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Shader
   // ============================================================
-  class D3D12BackendShader : public IBackendShader {
+  class D3D12BackendShader final : public IBackendShader {
   public:
     D3D12BackendShader(const ShaderDesc& desc);
 
@@ -854,7 +854,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Graphics Pipeline
   // ============================================================
-  class D3D12BackendGraphicsPipeline : public IBackendPipeline {
+  class D3D12BackendGraphicsPipeline final : public IBackendPipeline {
   public:
     D3D12BackendGraphicsPipeline(
 #ifdef _WIN32
@@ -920,7 +920,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Compute Pipeline
   // ============================================================
-  class D3D12BackendComputePipeline : public IBackendPipeline {
+  class D3D12BackendComputePipeline final : public IBackendPipeline {
   public:
     D3D12BackendComputePipeline(
 #ifdef _WIN32
@@ -1011,7 +1011,7 @@ namespace dxup::d3d12 {
   // ============================================================
   class CommandListRecorder;
 
-  class D3D12BackendQuery : public IBackendQuery {
+  class D3D12BackendQuery final : public IBackendQuery {
     friend class D3D12BackendContext;
   public:
     D3D12BackendQuery(D3D12BackendDevice* device, const QueryDesc& desc);
@@ -1108,7 +1108,7 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Device
   // ============================================================
-  class D3D12BackendDevice : public IBackendDevice {
+  class D3D12BackendDevice final : public IBackendDevice {
   public:
     // adapterLuid selects the adapter the application asked for; without it
     // the first hardware adapter is used.
