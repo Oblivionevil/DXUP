@@ -214,8 +214,10 @@ namespace dxup::legacy {
   // ============================================================
 
   struct Device::TransformConstants {
-    float    worldView[4][16];
-    float    normalMatrix[4][16];
+    struct Pair {
+      float  worldView[16];
+      float  normalMatrix[16];
+    } pairs[4];
   };
 
   struct Device::VertexConstants {
@@ -2283,6 +2285,7 @@ namespace dxup::legacy {
     m_samplerStatesValues = {};
     m_textures = {};
     m_lights.clear();
+    m_lightCones.clear();
     m_lightEnabled.clear();
     m_material = {};
     m_clipPlanes = {};
@@ -2525,7 +2528,9 @@ namespace dxup::legacy {
     else if (state == TransformProjection) target = m_projection.data();
     else if (state >= TransformTexture0 && state < TransformTexture0 + 8) target = m_textureTransforms[state - TransformTexture0].data();
     else if (state >= TransformWorld && state < TransformWorld + 4) target = m_world[state - TransformWorld].data();
-    if (!target)
+    // The same matrix again (games set the view and projection per
+    // object) leaves the constants as they are.
+    if (!target || std::memcmp(target, matrix, 16 * sizeof(float)) == 0)
       return;
     std::memcpy(target, matrix, 16 * sizeof(float));
     if (state >= TransformWorld || state == TransformView)
@@ -2546,6 +2551,8 @@ namespace dxup::legacy {
   }
 
   void Device::setMaterial(const Material& material) {
+    if (std::memcmp(&m_material, &material, sizeof(material)) == 0)
+      return;
     m_material = material;
     m_vertexConstantsDirty = true;
   }
@@ -2555,10 +2562,17 @@ namespace dxup::legacy {
       return false;
     if (index >= m_lights.size()) {
       m_lights.resize(index + 1);
+      m_lightCones.resize(index + 1, { 1.0f, 1.0f });   // cos(0) of the zero lights in between
       m_lightEnabled.resize(index + 1, false);
+    } else if (std::memcmp(&m_lights[index], &light, sizeof(light)) == 0) {
+      return true;
     }
     m_lights[index] = light;
-    m_vertexConstantsDirty = true;
+    // The cone's cosines once per light, not per constant update.
+    m_lightCones[index] = { std::cos(light.theta * 0.5f), std::cos(light.phi * 0.5f) };
+    // Lights not enabled are not in the constants.
+    if (m_lightEnabled[index])
+      m_vertexConstantsDirty = true;
     return true;
   }
 
@@ -2580,6 +2594,8 @@ namespace dxup::legacy {
       defaults.direction = { 0.0f, 0.0f, 1.0f };
       setLight(index, defaults);
     }
+    if (m_lightEnabled[index] == enable)
+      return true;
     m_lightEnabled[index] = enable;
     m_vertexConstantsDirty = true;
     return true;
@@ -3235,8 +3251,8 @@ namespace dxup::legacy {
         transformPoint(m_view.data(), m_lights[i].position, v.position);
         transformDirection(m_view.data(), m_lights[i].direction, v.direction);
         v.range = m_lights[i].range > 0.0f ? m_lights[i].range : 3.4e38f;
-        v.cosTheta = std::cos(m_lights[i].theta * 0.5f);
-        v.cosPhi = std::cos(m_lights[i].phi * 0.5f);
+        v.cosTheta = m_lightCones[i][0];
+        v.cosPhi = m_lightCones[i][1];
       }
     }
     // Material colors from the vertex only when it has them.
@@ -3427,8 +3443,8 @@ namespace dxup::legacy {
         out.params0[2] = l.attenuation0;
         out.params0[3] = l.attenuation1;
         out.params1[0] = l.attenuation2;
-        out.params1[1] = std::cos(l.theta * 0.5f);
-        out.params1[2] = std::cos(l.phi * 0.5f);
+        out.params1[1] = m_lightCones[i][0];
+        out.params1[2] = m_lightCones[i][1];
         out.params1[3] = float(l.type);
       }
     }
@@ -3502,18 +3518,22 @@ namespace dxup::legacy {
     const uint32_t blend = m_renderStates[RsVertexBlend];
     const uint32_t count = m_renderStates[RsIndexedVertexBlendEnable] ? 4u : (blend >= 1 && blend <= 3 ? blend + 1 : 1u);
     TransformConstants constants;
-    std::memset(&constants, 0, sizeof(constants));
     bool normals = m_renderStates[RsLighting] != 0;
     for (uint32_t stage = 0; stage < 8 && !normals; stage++) {
       const uint32_t generation = m_stageStates[stage][TssTexCoordIndex] >> 16;
       normals = generation == 1 || generation == 3 || generation == 4;
     }
     for (uint32_t i = 0; i < count; i++) {
-      multiply(m_world[i].data(), m_view.data(), constants.worldView[i]);
+      TransformConstants::Pair& pair = constants.pairs[i];
+      multiply(m_world[i].data(), m_view.data(), pair.worldView);
       if (normals)
-        normalMatrixOf(constants.worldView[i], constants.normalMatrix[i]);
+        normalMatrixOf(pair.worldView, pair.normalMatrix);
+      else
+        std::memset(pair.normalMatrix, 0, sizeof(pair.normalMatrix));
     }
-    writeBuffer(m_transformConstants.get(), 0, &constants, sizeof(constants), true);
+    // The pairs the shader reads only (it blends no more matrices than
+    // the vertex blend state counts; that change writes them again).
+    writeBuffer(m_transformConstants.get(), 0, &constants, uint32_t(count * sizeof(TransformConstants::Pair)), true);
     m_transformConstantsDirty = false;
   }
 

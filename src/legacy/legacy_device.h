@@ -768,6 +768,7 @@ namespace dxup::legacy {
     std::array<std::array<float, 16>, 8>  m_textureTransforms = {};
     Material                 m_material = {};
     std::vector<Light>       m_lights;
+    std::vector<std::array<float, 2>> m_lightCones;   // per light: cos(theta / 2), cos(phi / 2)
     std::vector<bool>        m_lightEnabled;
     Viewport                 m_viewport = {};
     Rect                     m_scissor = {};
