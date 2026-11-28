@@ -13,6 +13,11 @@ executable('shader_bench',
   dependencies : [test_d3d11_dep, d3dcompiler_dep],
   install : false,
 )
+executable('hots_frame_sim',
+  ['hots_frame_sim.cpp'],
+  dependencies : [test_d3d11_dep, test_dxgi_dep],
+  install : false,
+)
 if enable_ddraw
   executable('dx7_test_app',
     ['dx7_test_app.cpp'],
