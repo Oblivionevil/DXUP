@@ -83,20 +83,22 @@ namespace dxup::d3d12 {
       return enabled;
     }
 
-    ShaderResourceLimits reflectShaderResourceLimits(const void* bytecode, size_t bytecodeSize) {
+    // The registers a shader declares, once per shader code: D3DReflect
+    // parses the bytecode, tens to hundreds of microseconds a stage. hash is
+    // the shader's bytecode hash (IBackendShader::getBytecodeHash), which the
+    // pipeline description carries; 0 when unknown. Every shader code stays
+    // in the cache (a few dozen bytes each): with a cap, a game with more
+    // shaders reflected every new pipeline's stages again.
+    ShaderResourceLimits reflectShaderResourceLimits(const void* bytecode, size_t bytecodeSize, uint64_t hash) {
       ShaderResourceLimits limits = {};
       if (!shaderDescriptorLimitsEnabled() || !bytecode || !bytecodeSize)
         return limits;
 
-      // Perf: cache reflect results by bytecode hash (D3DReflect parses bytecode,
-      // must not run per PSO creation). Semantics-preserving: same bytecode -> same limits.
-      uint64_t byteHash = 1469598103934665603ull;
-      const auto* bbytes = static_cast<const uint8_t*>(bytecode);
-      for (size_t i = 0; i < bytecodeSize; i++) {
-        byteHash ^= static_cast<uint64_t>(bbytes[i]);
-        byteHash = fnv64Multiply(byteHash);
-      }
-      uint64_t cacheKey = byteHash ^ (static_cast<uint64_t>(bytecodeSize) * 0x9e3779b97f4a7c15ull);
+      // Without the shader's hash the contents name it (another hash: a
+      // different key space).
+      const uint64_t cacheKey = hash
+        ? hash ^ (static_cast<uint64_t>(bytecodeSize) * 0x9e3779b97f4a7c15ull)
+        : dxbc::contentHash(bytecode, bytecodeSize) * 0xc2b2ae3d27d4eb4full;
       static std::unordered_map<uint64_t, ShaderResourceLimits> s_reflectCache;
       static std::mutex s_reflectMutex;
       {
@@ -192,8 +194,7 @@ namespace dxup::d3d12 {
           static std::set<std::array<uint16_t, 64>> s_uavAccess;
           limits.uavAccess = s_uavAccess.insert(uavAccess).first->data();
         }
-        if (s_reflectCache.size() < 4096)
-          s_reflectCache.emplace(cacheKey, limits);
+        s_reflectCache.emplace(cacheKey, limits);
       }
       return limits;
     }
@@ -4536,106 +4537,20 @@ namespace dxup::d3d12 {
     return pipeline;
   }
 
-  Rc<IBackendPipeline> D3D12BackendDevice::buildGraphicsPipeline(const GraphicsPipelineDesc& desc, const PsoCacheKey& cacheKey,
-                                                                 bool masksLater, uint32_t* knownStages) {
-    // Compiler threads count too.
-    static std::atomic<int> gfxPipeCreateLogCount{0};
-    if (gfxPipeCreateLogCount < 128) {
-      size_t cacheSize = 0;
-      {
-        std::lock_guard<std::mutex> lock(m_psoCacheMutex);
-        cacheSize = m_psoCache.size();
-      }
-      logMessage(LogLevel::Info,
-        "createGfxPipeline: CACHE MISS rootSig=%p vs=%p(%zu) ps=%p(%zu) numRT=%u dsvFmt=%u topo=%u sample=%u cacheSize=%zu",
-        m_graphicsRootSignature.Get(),
-        desc.vsBytecode, desc.vsBytecodeSize,
-        desc.psBytecode, desc.psBytecodeSize,
-        desc.numRenderTargets,
-        static_cast<uint32_t>(desc.dsvFormat),
-        static_cast<uint32_t>(desc.topology),
-        desc.sampleCount,
-        cacheSize);
-      gfxPipeCreateLogCount++;
-    }
-
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
-    psoDesc.pRootSignature = m_graphicsRootSignature.Get();
-
-    // Shaders - DXBC directly usable
+  // The vertex and pixel shader as a pipeline of this description compiles
+  // them: linked by register, run per sample, outputs nothing takes masked.
+  // The same shaders and state give the same code; rebuilding it (signature
+  // parses, code rewrites, an MD5 each) took 20-40 us of every new pipeline.
+  std::shared_ptr<const D3D12BackendDevice::PatchedStages> D3D12BackendDevice::patchStages(
+      const GraphicsPipelineDesc& desc, const uint8_t* outputMasks) {
+    auto patched = std::make_shared<PatchedStages>();
+    std::vector<uint8_t>& linkedVs = patched->linkedVs;
+    std::vector<uint8_t>& linkedPs = patched->linkedPs;
+    D3D12_SHADER_BYTECODE vs = {}, ps = {};
     if (desc.vsBytecode)
-      psoDesc.VS = { desc.vsBytecode, desc.vsBytecodeSize };
+      vs = { desc.vsBytecode, desc.vsBytecodeSize };
     if (desc.psBytecode)
-      psoDesc.PS = { desc.psBytecode, desc.psBytecodeSize };
-    if (desc.gsBytecode)
-      psoDesc.GS = { desc.gsBytecode, desc.gsBytecodeSize };
-    if (desc.hsBytecode)
-      psoDesc.HS = { desc.hsBytecode, desc.hsBytecodeSize };
-    if (desc.dsBytecode)
-      psoDesc.DS = { desc.dsBytecode, desc.dsBytecodeSize };
-
-    // Input Layout
-    std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
-    std::deque<std::string> missingInputNames;
-    uint32_t nullVertexSlot = UINT32_MAX;
-    std::vector<uint8_t> linkedPs, linkedVs;
-    if (desc.inputLayout.elements && desc.inputLayout.numElements > 0) {
-      inputElements.resize(desc.inputLayout.numElements);
-      for (uint32_t i = 0; i < desc.inputLayout.numElements; i++) {
-        auto& src = desc.inputLayout.elements[i];
-        auto& dst = inputElements[i];
-        dst.SemanticName         = src.semanticName;
-        dst.SemanticIndex        = src.semanticIndex;
-        dst.Format               = src.format;
-        dst.InputSlot            = src.inputSlot;
-        dst.AlignedByteOffset    = src.byteOffset;
-        dst.InputSlotClass       = (src.inputClass == InputClassification::PerVertex)
-          ? D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
-          : D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
-        dst.InstanceDataStepRate = src.instanceDataStepRate;
-      }
-    }
-
-    // Vertex shader inputs the input layout lacks read (0, 0, 0, 1) in
-    // D3D11; D3D12 refuses such pipelines. They read a vertex buffer slot
-    // the layout leaves free, which the context keeps unbound for them.
-    dxbc::Signature vsInputs;
-    if (desc.vsBytecode && dxbc::readSignature(desc.vsBytecode, desc.vsBytecodeSize, false, vsInputs)) {
-      uint32_t usedSlots = 0;
-      for (const auto& element : inputElements)
-        usedSlots |= 1u << (element.InputSlot & 31);
-      for (const auto& input : vsInputs.elements) {
-        if (input.systemValue != 0)
-          continue;
-        bool provided = false;
-        for (const auto& element : inputElements) {
-          provided |= element.SemanticIndex == input.semanticIndex
-                   && element.SemanticName && _stricmp(element.SemanticName, input.name.c_str()) == 0;
-        }
-        if (provided)
-          continue;
-        for (uint32_t slot = 32; nullVertexSlot == UINT32_MAX && slot-- > 0;) {
-          if (!(usedSlots & (1u << slot)))
-            nullVertexSlot = slot;
-        }
-        if (nullVertexSlot == UINT32_MAX)
-          break;
-        missingInputNames.push_back(input.name);
-        D3D12_INPUT_ELEMENT_DESC element = {};
-        element.SemanticName = missingInputNames.back().c_str();
-        element.SemanticIndex = input.semanticIndex;
-        element.Format = input.componentType == 1 ? DXGI_FORMAT_R32_UINT
-                       : input.componentType == 2 ? DXGI_FORMAT_R32_SINT
-                       : DXGI_FORMAT_R32_FLOAT;
-        element.InputSlot = nullVertexSlot;
-        element.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-        inputElements.push_back(element);
-      }
-    }
-    if (!inputElements.empty()) {
-      psoDesc.InputLayout.pInputElementDescs = inputElements.data();
-      psoDesc.InputLayout.NumElements        = static_cast<UINT>(inputElements.size());
-    }
+      ps = { desc.psBytecode, desc.psBytecodeSize };
 
     // D3D11 hands interpolants to the pixel shader by register: an input
     // reads what the stage before wrote to its register, whatever the
@@ -4697,43 +4612,211 @@ namespace dxup::d3d12 {
         changed = false;
       if (changed && dxbc::replaceChunk(desc.psBytecode, desc.psBytecodeSize, linked.chunk,
                                         dxbc::writeSignature(linked), linkedPs)) {
-        psoDesc.PS = { linkedPs.data(), linkedPs.size() };
+        ps = { linkedPs.data(), linkedPs.size() };
         if (!linkedVs.empty())
-          psoDesc.VS = { linkedVs.data(), linkedVs.size() };
+          vs = { linkedVs.data(), linkedVs.size() };
+      } else {
+        linkedPs.clear();
+        linkedVs.clear();
       }
     }
 
     // Supersampling: the pixel shader interpolates at and runs for each
     // sample. Shaders with nothing interpolated stay as they are.
-    std::vector<uint8_t> sampleFrequencyPs;
-    if (desc.sampleShading && psoDesc.PS.pShaderBytecode
-     && dxbc::makeSampleFrequency(psoDesc.PS.pShaderBytecode, psoDesc.PS.BytecodeLength, sampleFrequencyPs))
-      psoDesc.PS = { sampleFrequencyPs.data(), sampleFrequencyPs.size() };
+    if (desc.sampleShading && ps.pShaderBytecode
+     && dxbc::makeSampleFrequency(ps.pShaderBytecode, ps.BytecodeLength, patched->sampleFrequencyPs))
+      ps = { patched->sampleFrequencyPs.data(), patched->sampleFrequencyPs.size() };
+    else
+      patched->sampleFrequencyPs.clear();
+
+    // What no target takes leaves the pixel shader (d3d12.pixelOutputMasks,
+    // see dxbc::maskOutputWrites).
+    if (outputMasks && ps.pShaderBytecode
+     && dxbc::maskOutputWrites(ps.pShaderBytecode, ps.BytecodeLength, outputMasks, 8, patched->maskedPs))
+      ps = { patched->maskedPs.data(), patched->maskedPs.size() };
+    else
+      patched->maskedPs.clear();
+    // Likewise vertex shader outputs the pixel shader does not read (all but
+    // the system values without one: shadow passes), when the vertex shader
+    // feeds the rasterizer and nothing streams out.
+    uint8_t vertexMasks[32] = {};
+    if (UserOverrides::get().pixelOutputMasks && vs.pShaderBytecode && !desc.gsBytecode && !desc.hsBytecode
+     && !desc.dsBytecode && !desc.numSOEntries
+     && dxbc::vertexOutputMasks(vs.pShaderBytecode, vs.BytecodeLength, ps.pShaderBytecode, ps.BytecodeLength, vertexMasks)
+     && dxbc::maskOutputWrites(vs.pShaderBytecode, vs.BytecodeLength, vertexMasks, 32, patched->maskedVs))
+      vs = { patched->maskedVs.data(), patched->maskedVs.size() };
+    else
+      patched->maskedVs.clear();
+    return patched;
+  }
+
+  std::shared_ptr<const D3D12BackendDevice::PatchedStages> D3D12BackendDevice::patchedStages(const GraphicsPipelineDesc& desc) {
+    // Everything the rewrites read: the shaders (their hashes, which name
+    // the pipeline too), which stages there are, the rasterized stream, per
+    // sample shading and the output masks of the targets and blend state.
+    auto stageId = [](const void* code, size_t size, uint64_t hash) -> uint64_t {
+      return !code || !size ? 0 : hash ? hash : dxbc::contentHash(code, size);
+    };
+    PatchKey key = {};
+    key.vs = stageId(desc.vsBytecode, desc.vsBytecodeSize, desc.vsBytecodeHash);
+    key.ps = stageId(desc.psBytecode, desc.psBytecodeSize, desc.psBytecodeHash);
+    key.gs = stageId(desc.gsBytecode, desc.gsBytecodeSize, desc.gsBytecodeHash);
+    key.ds = stageId(desc.dsBytecode, desc.dsBytecodeSize, desc.dsBytecodeHash);
+    key.vsSize = desc.vsBytecode ? uint32_t(desc.vsBytecodeSize) : 0;
+    key.psSize = desc.psBytecode ? uint32_t(desc.psBytecodeSize) : 0;
+    key.gsSize = desc.gsBytecode ? uint32_t(desc.gsBytecodeSize) : 0;
+    key.dsSize = desc.dsBytecode ? uint32_t(desc.dsBytecodeSize) : 0;
+    key.stream = desc.gsBytecode ? desc.rasterizedStream : 0;
+    const bool masks = UserOverrides::get().pixelOutputMasks;
+    key.flags = (desc.sampleShading ? 1u : 0u) | (desc.hsBytecode ? 2u : 0u) | (desc.numSOEntries ? 4u : 0u)
+              | (masks ? 8u : 0u);
+    if (masks && desc.psBytecode && pixelOutputMasks(desc, key.outputMasks))
+      key.flags |= 16u;
+    else
+      std::memset(key.outputMasks, 0, sizeof(key.outputMasks));
+    {
+      std::lock_guard<std::mutex> lock(m_patchMutex);
+      auto it = m_patchedStages.find(key);
+      if (it != m_patchedStages.end())
+        return it->second;
+    }
+    std::shared_ptr<const PatchedStages> patched = patchStages(desc, (key.flags & 16u) ? key.outputMasks : nullptr);
+    const size_t bytes = patched->linkedVs.size() + patched->linkedPs.size() + patched->sampleFrequencyPs.size()
+                       + patched->maskedPs.size() + patched->maskedVs.size() + sizeof(PatchedStages) + sizeof(PatchKey);
+    std::lock_guard<std::mutex> lock(m_patchMutex);
+    // Kept for the device's life up to a budget: past it, new combinations
+    // are rewritten for every pipeline as before.
+    if (m_patchedStageBytes + bytes <= kPatchedStageBudget) {
+      auto [it, added] = m_patchedStages.emplace(key, patched);
+      if (added)
+        m_patchedStageBytes += bytes;
+      else
+        patched = it->second;
+    }
+    return patched;
+  }
+
+  Rc<IBackendPipeline> D3D12BackendDevice::buildGraphicsPipeline(const GraphicsPipelineDesc& desc, const PsoCacheKey& cacheKey,
+                                                                 bool masksLater, uint32_t* knownStages) {
+    // Compiler threads count too.
+    static std::atomic<int> gfxPipeCreateLogCount{0};
+    if (gfxPipeCreateLogCount < 128) {
+      size_t cacheSize = 0;
+      {
+        std::lock_guard<std::mutex> lock(m_psoCacheMutex);
+        cacheSize = m_psoCache.size();
+      }
+      logMessage(LogLevel::Info,
+        "createGfxPipeline: CACHE MISS rootSig=%p vs=%p(%zu) ps=%p(%zu) numRT=%u dsvFmt=%u topo=%u sample=%u cacheSize=%zu",
+        m_graphicsRootSignature.Get(),
+        desc.vsBytecode, desc.vsBytecodeSize,
+        desc.psBytecode, desc.psBytecodeSize,
+        desc.numRenderTargets,
+        static_cast<uint32_t>(desc.dsvFormat),
+        static_cast<uint32_t>(desc.topology),
+        desc.sampleCount,
+        cacheSize);
+      gfxPipeCreateLogCount++;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
+    psoDesc.pRootSignature = m_graphicsRootSignature.Get();
+
+    // Shaders - DXBC directly usable
+    if (desc.vsBytecode)
+      psoDesc.VS = { desc.vsBytecode, desc.vsBytecodeSize };
+    if (desc.psBytecode)
+      psoDesc.PS = { desc.psBytecode, desc.psBytecodeSize };
+    if (desc.gsBytecode)
+      psoDesc.GS = { desc.gsBytecode, desc.gsBytecodeSize };
+    if (desc.hsBytecode)
+      psoDesc.HS = { desc.hsBytecode, desc.hsBytecodeSize };
+    if (desc.dsBytecode)
+      psoDesc.DS = { desc.dsBytecode, desc.dsBytecodeSize };
+
+    // Input Layout
+    std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
+    std::deque<std::string> missingInputNames;
+    uint32_t nullVertexSlot = UINT32_MAX;
+    if (desc.inputLayout.elements && desc.inputLayout.numElements > 0) {
+      inputElements.resize(desc.inputLayout.numElements);
+      for (uint32_t i = 0; i < desc.inputLayout.numElements; i++) {
+        auto& src = desc.inputLayout.elements[i];
+        auto& dst = inputElements[i];
+        dst.SemanticName         = src.semanticName;
+        dst.SemanticIndex        = src.semanticIndex;
+        dst.Format               = src.format;
+        dst.InputSlot            = src.inputSlot;
+        dst.AlignedByteOffset    = src.byteOffset;
+        dst.InputSlotClass       = (src.inputClass == InputClassification::PerVertex)
+          ? D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
+          : D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+        dst.InstanceDataStepRate = src.instanceDataStepRate;
+      }
+    }
+
+    // Vertex shader inputs the input layout lacks read (0, 0, 0, 1) in
+    // D3D11; D3D12 refuses such pipelines. They read a vertex buffer slot
+    // the layout leaves free, which the context keeps unbound for them.
+    dxbc::Signature vsInputs;
+    if (desc.vsBytecode && dxbc::readSignature(desc.vsBytecode, desc.vsBytecodeSize, false, vsInputs)) {
+      uint32_t usedSlots = 0;
+      for (const auto& element : inputElements)
+        usedSlots |= 1u << (element.InputSlot & 31);
+      for (const auto& input : vsInputs.elements) {
+        if (input.systemValue != 0)
+          continue;
+        bool provided = false;
+        for (const auto& element : inputElements) {
+          provided |= element.SemanticIndex == input.semanticIndex
+                   && element.SemanticName && _stricmp(element.SemanticName, input.name.c_str()) == 0;
+        }
+        if (provided)
+          continue;
+        for (uint32_t slot = 32; nullVertexSlot == UINT32_MAX && slot-- > 0;) {
+          if (!(usedSlots & (1u << slot)))
+            nullVertexSlot = slot;
+        }
+        if (nullVertexSlot == UINT32_MAX)
+          break;
+        missingInputNames.push_back(input.name);
+        D3D12_INPUT_ELEMENT_DESC element = {};
+        element.SemanticName = missingInputNames.back().c_str();
+        element.SemanticIndex = input.semanticIndex;
+        element.Format = input.componentType == 1 ? DXGI_FORMAT_R32_UINT
+                       : input.componentType == 2 ? DXGI_FORMAT_R32_SINT
+                       : DXGI_FORMAT_R32_FLOAT;
+        element.InputSlot = nullVertexSlot;
+        element.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+        inputElements.push_back(element);
+      }
+    }
+    if (!inputElements.empty()) {
+      psoDesc.InputLayout.pInputElementDescs = inputElements.data();
+      psoDesc.InputLayout.NumElements        = static_cast<UINT>(inputElements.size());
+    }
+
+    // The stages linked, per sample and masked as this pipeline needs them
+    // (cached per shaders and state, see patchedStages).
+    const std::shared_ptr<const PatchedStages> patched = patchedStages(desc);
+    if (!patched->linkedPs.empty()) {
+      psoDesc.PS = { patched->linkedPs.data(), patched->linkedPs.size() };
+      if (!patched->linkedVs.empty())
+        psoDesc.VS = { patched->linkedVs.data(), patched->linkedVs.size() };
+    }
+    if (!patched->sampleFrequencyPs.empty())
+      psoDesc.PS = { patched->sampleFrequencyPs.data(), patched->sampleFrequencyPs.size() };
 
     // The stages without masked outputs: what warm-ups compiled.
     const D3D12_SHADER_BYTECODE unmaskedVs = psoDesc.VS, unmaskedPs = psoDesc.PS;
 
-    // What no target takes leaves the pixel shader (d3d12.pixelOutputMasks,
-    // see dxbc::maskOutputWrites).
-    std::vector<uint8_t> maskedPs;
     bool outputsMasked = false;
-    uint8_t outputMasks[8] = {};
-    if (UserOverrides::get().pixelOutputMasks && psoDesc.PS.pShaderBytecode && pixelOutputMasks(desc, outputMasks)
-     && dxbc::maskOutputWrites(psoDesc.PS.pShaderBytecode, psoDesc.PS.BytecodeLength, outputMasks, 8, maskedPs)) {
-      psoDesc.PS = { maskedPs.data(), maskedPs.size() };
+    if (!patched->maskedPs.empty()) {
+      psoDesc.PS = { patched->maskedPs.data(), patched->maskedPs.size() };
       outputsMasked = true;
     }
-    // Likewise vertex shader outputs the pixel shader does not read (all but
-    // the system values without one: shadow passes), when the vertex shader
-    // feeds the rasterizer and nothing streams out.
-    std::vector<uint8_t> maskedVs;
-    uint8_t vertexMasks[32] = {};
-    if (UserOverrides::get().pixelOutputMasks && psoDesc.VS.pShaderBytecode && !desc.gsBytecode && !desc.hsBytecode
-     && !desc.dsBytecode && !desc.numSOEntries
-     && dxbc::vertexOutputMasks(psoDesc.VS.pShaderBytecode, psoDesc.VS.BytecodeLength, psoDesc.PS.pShaderBytecode,
-                                psoDesc.PS.BytecodeLength, vertexMasks)
-     && dxbc::maskOutputWrites(psoDesc.VS.pShaderBytecode, psoDesc.VS.BytecodeLength, vertexMasks, 32, maskedVs)) {
-      psoDesc.VS = { maskedVs.data(), maskedVs.size() };
+    if (!patched->maskedVs.empty()) {
+      psoDesc.VS = { patched->maskedVs.data(), patched->maskedVs.size() };
       outputsMasked = true;
     }
 
@@ -4968,8 +5051,15 @@ namespace dxup::d3d12 {
       }
       logMessage(LogLevel::Error, "  layout:%s", layoutText.c_str());
       logMessage(LogLevel::Error, "  vs inputs:%s", describe(vsInputs).c_str());
+      dxbc::Signature psInputs, lastOutputs;
+      const void* lastStageCode = desc.gsBytecode ? desc.gsBytecode : desc.dsBytecode ? desc.dsBytecode : desc.vsBytecode;
+      const size_t lastStageSize = desc.gsBytecode ? desc.gsBytecodeSize : desc.dsBytecode ? desc.dsBytecodeSize : desc.vsBytecodeSize;
+      if (lastStageCode)
+        dxbc::readSignature(lastStageCode, lastStageSize, true, lastOutputs);
+      if (desc.psBytecode)
+        dxbc::readSignature(desc.psBytecode, desc.psBytecodeSize, false, psInputs);
       logMessage(LogLevel::Error, "  last stage outputs:%s", describe(lastOutputs).c_str());
-      logMessage(LogLevel::Error, "  ps inputs:%s (linked %d)", describe(psInputs).c_str(), linkedPs.empty() ? 0 : 1);
+      logMessage(LogLevel::Error, "  ps inputs:%s (linked %d)", describe(psInputs).c_str(), patched->linkedPs.empty() ? 0 : 1);
       logMessage(LogLevel::Error, "  rt %u fmt0 %u dsv %u samples %u gs %d hs %d ds %d", desc.numRenderTargets,
         static_cast<uint32_t>(desc.rtvFormats[0]), static_cast<uint32_t>(desc.dsvFormat), desc.sampleCount,
         desc.gsBytecode ? 1 : 0, desc.hsBytecode ? 1 : 0, desc.dsBytecode ? 1 : 0);
@@ -4996,15 +5086,15 @@ namespace dxup::d3d12 {
       unusedStageLimits.known = true;
       resourceLimits.fill(unusedStageLimits);
       if (desc.vsBytecode)
-        resourceLimits[static_cast<uint32_t>(ShaderStage::Vertex)] = reflectShaderResourceLimits(desc.vsBytecode, desc.vsBytecodeSize);
+        resourceLimits[static_cast<uint32_t>(ShaderStage::Vertex)] = reflectShaderResourceLimits(desc.vsBytecode, desc.vsBytecodeSize, desc.vsBytecodeHash);
       if (desc.hsBytecode)
-        resourceLimits[static_cast<uint32_t>(ShaderStage::Hull)] = reflectShaderResourceLimits(desc.hsBytecode, desc.hsBytecodeSize);
+        resourceLimits[static_cast<uint32_t>(ShaderStage::Hull)] = reflectShaderResourceLimits(desc.hsBytecode, desc.hsBytecodeSize, desc.hsBytecodeHash);
       if (desc.dsBytecode)
-        resourceLimits[static_cast<uint32_t>(ShaderStage::Domain)] = reflectShaderResourceLimits(desc.dsBytecode, desc.dsBytecodeSize);
+        resourceLimits[static_cast<uint32_t>(ShaderStage::Domain)] = reflectShaderResourceLimits(desc.dsBytecode, desc.dsBytecodeSize, desc.dsBytecodeHash);
       if (desc.gsBytecode)
-        resourceLimits[static_cast<uint32_t>(ShaderStage::Geometry)] = reflectShaderResourceLimits(desc.gsBytecode, desc.gsBytecodeSize);
+        resourceLimits[static_cast<uint32_t>(ShaderStage::Geometry)] = reflectShaderResourceLimits(desc.gsBytecode, desc.gsBytecodeSize, desc.gsBytecodeHash);
       if (desc.psBytecode)
-        resourceLimits[static_cast<uint32_t>(ShaderStage::Pixel)] = reflectShaderResourceLimits(desc.psBytecode, desc.psBytecodeSize);
+        resourceLimits[static_cast<uint32_t>(ShaderStage::Pixel)] = reflectShaderResourceLimits(desc.psBytecode, desc.psBytecodeSize, desc.psBytecodeHash);
     }
     attachIcb(resourceLimits[static_cast<uint32_t>(ShaderStage::Vertex)], desc.vsBytecode, desc.vsBytecodeSize, desc.vsBytecodeHash);
     attachIcb(resourceLimits[static_cast<uint32_t>(ShaderStage::Hull)], desc.hsBytecode, desc.hsBytecodeSize, desc.hsBytecodeHash);
@@ -5255,7 +5345,7 @@ namespace dxup::d3d12 {
 
     ShaderResourceLimits resourceLimits = {};
     if (shaderDescriptorLimitsEnabled())
-      resourceLimits = reflectShaderResourceLimits(desc.csBytecode, desc.csBytecodeSize);
+      resourceLimits = reflectShaderResourceLimits(desc.csBytecode, desc.csBytecodeSize, desc.csBytecodeHash);
     attachIcb(resourceLimits, desc.csBytecode, desc.csBytecodeSize, desc.csBytecodeHash);
     auto pipeline = std::make_shared<D3D12BackendComputePipeline>(
       std::move(pso), m_computeRootSignature.Get(), resourceLimits);
@@ -5315,12 +5405,10 @@ namespace dxup::d3d12 {
     return us;
   }
 
+  // Up to ten times per new pipeline (warm-up checks, masks later, the
+  // compiled stages): the container's checksum, not a pass over the code.
   uint64_t D3D12BackendDevice::stageHash(const void* bytecode, size_t size) {
-    const auto* bytes = static_cast<const uint8_t*>(bytecode);
-    uint64_t hash = 1469598103934665603ull;
-    for (size_t i = 0; i < size; i++)
-      hash = fnv64Multiply(hash ^ bytes[i]);
-    return hash;
+    return dxbc::contentHash(bytecode, size);
   }
 
   void D3D12BackendDevice::noteDriverStages(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) {

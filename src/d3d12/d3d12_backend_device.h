@@ -1555,6 +1555,45 @@ namespace dxup::d3d12 {
                                                bool masksLater = true, uint32_t* knownStages = nullptr);
     void queueMaskedPipeline(const GraphicsPipelineDesc& desc, const PsoCacheKey& key,
                              const std::shared_ptr<D3D12BackendGraphicsPipeline>& pipeline);
+    // A pipeline's vertex and pixel shader as DXUP rewrites them: linked by
+    // register to the stage before, per sample (supersampling), outputs no
+    // target takes masked. Empty: that step changed nothing.
+    struct PatchedStages {
+      std::vector<uint8_t> linkedVs, linkedPs, sampleFrequencyPs, maskedPs, maskedVs;
+    };
+    struct PatchKey {
+      uint64_t vs, ps, gs, ds;
+      uint32_t vsSize, psSize, gsSize, dsSize;
+      uint32_t stream;
+      uint32_t flags;
+      uint8_t  outputMasks[8];
+      bool operator==(const PatchKey& o) const {
+        return vs == o.vs && ps == o.ps && gs == o.gs && ds == o.ds && vsSize == o.vsSize && psSize == o.psSize
+            && gsSize == o.gsSize && dsSize == o.dsSize && stream == o.stream && flags == o.flags
+            && std::memcmp(outputMasks, o.outputMasks, sizeof(outputMasks)) == 0;
+      }
+    };
+    struct PatchKeyHash {
+      size_t operator()(const PatchKey& k) const {
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        auto mix = [&h](uint64_t value) {
+          h = (h ^ value) * 0xff51afd7ed558ccdull;
+          h ^= h >> 32;
+        };
+        uint64_t masks;
+        std::memcpy(&masks, k.outputMasks, sizeof(masks));
+        mix(k.vs); mix(k.ps); mix(k.gs); mix(k.ds);
+        mix((uint64_t(k.vsSize) << 32) | k.psSize); mix((uint64_t(k.gsSize) << 32) | k.dsSize);
+        mix((uint64_t(k.stream) << 32) | k.flags); mix(masks);
+        return static_cast<size_t>(h);
+      }
+    };
+    std::shared_ptr<const PatchedStages> patchedStages(const GraphicsPipelineDesc& desc);
+    std::shared_ptr<const PatchedStages> patchStages(const GraphicsPipelineDesc& desc, const uint8_t* outputMasks);
+    static constexpr size_t kPatchedStageBudget = kSmallAddressSpace ? (8u << 20) : (64u << 20);
+    std::mutex m_patchMutex;
+    std::unordered_map<PatchKey, std::shared_ptr<const PatchedStages>, PatchKeyHash> m_patchedStages;
+    size_t m_patchedStageBytes = 0;   // under m_patchMutex
     Rc<IBackendPipeline> buildComputePipeline(const ComputePipelineDesc& desc, const ComputePsoCacheKey& key);
 
     // Background compiler threads (d3d11.asyncShaders, precompiled pipelines).
