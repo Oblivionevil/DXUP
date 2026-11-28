@@ -243,6 +243,9 @@ namespace dxup {
   , m_device(device)
   , m_retireQueue(std::move(retireQueue)) {
     m_workerState.ctx = static_cast<d3d12::D3D12BackendContext*>(m_real.get());
+    // Early submissions come sooner while nothing is queued behind the
+    // worker's commands (submitIfGpuIdle reads the count as it goes).
+    m_workerState.ctx->setQueuedChunkCounter(&m_queuedChunks);
     m_chunk = allocCsChunk();
     if (m_retireQueue)
       m_retireQueue->setDeferred(true);
@@ -272,6 +275,8 @@ namespace dxup {
     m_queueCv.notify_one();
     if (m_worker.joinable())
       m_worker.join();
+    // The real context may outlive this one (references elsewhere).
+    m_workerState.ctx->setQueuedChunkCounter(nullptr);
 
     // Nothing is queued any more; later releases can destroy right away,
     // once the GPU is through as well: the real context keeps no
@@ -354,8 +359,6 @@ namespace dxup {
       }
 
       try {
-        static_cast<d3d12::D3D12BackendContext*>(m_real.get())->setWorkerCaughtUp(
-          !m_queuedChunks.load(std::memory_order_relaxed));
         chunk->executeAll(m_workerState);
         // The GPU may still use what these commands referenced.
         if (!chunk->retired.empty())
