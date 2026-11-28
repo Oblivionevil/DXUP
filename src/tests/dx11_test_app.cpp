@@ -598,13 +598,13 @@ void main(uint2 id : SV_DispatchThreadID) {
 
       auto runSuite = [&](const char* suiteName, const TestEntry* tests, size_t testCount) {
         std::printf("%s\n", suiteName);
-        // DXUP_TEST_FILTER=text runs only the tests whose name contains it,
-        // DXUP_TEST_EXCLUDE=a,b none whose name contains a or b (the GPU
+        // DXUP_TEST_FILTER=a,b runs only the tests whose name contains a or
+        // b, DXUP_TEST_EXCLUDE=a,b none whose name contains a or b (the GPU
         // benchmarks take minutes on WARP: DXUP_TEST_EXCLUDE=gpu,throughput).
         const char* filter = std::getenv("DXUP_TEST_FILTER");
         const char* exclude = std::getenv("DXUP_TEST_EXCLUDE");
-        auto excluded = [exclude](const char* name) {
-          for (const char* part = exclude; part && *part;) {
+        auto matches = [](const char* list, const char* name) {
+          for (const char* part = list; part && *part;) {
             const char* end = std::strchr(part, ',');
             const std::string word(part, end ? size_t(end - part) : std::strlen(part));
             if (!word.empty() && std::strstr(name, word.c_str()))
@@ -615,7 +615,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         };
         for (size_t index = 0; index < testCount; index++) {
           const auto& test = tests[index];
-          if ((filter && *filter && !std::strstr(test.name, filter)) || excluded(test.name))
+          if ((filter && *filter && !matches(filter, test.name)) || matches(exclude, test.name))
             continue;
           pumpMessages();
           resetContextState();
