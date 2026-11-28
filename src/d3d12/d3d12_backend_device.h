@@ -4,6 +4,7 @@
 #include "../util/util_types.h"
 #include "../util/util_thread.h"
 #include "d3d12_dxbc.h"
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <array>
@@ -158,6 +159,9 @@ namespace dxup::d3d12 {
       uint32_t               written = 0;
       // State of the block, for default blocks.
       D3D12_RESOURCE_STATES* state = nullptr;
+      // GPU address of the slice (the block's plus offset): a rename needs
+      // no call into the driver for it.
+      uint64_t               gpuAddress = 0;
     };
 
     bool allocate(ID3D12Device* device, uint64_t size, Slice& slice);
@@ -285,7 +289,7 @@ namespace dxup::d3d12 {
       m_slice = slice;
       m_resource = slice.resource;
       m_offset = slice.offset;
-      m_gpuAddress = slice.resource->GetGPUVirtualAddress() + slice.offset;
+      m_gpuAddress = slice.gpuAddress;
       m_persistentMappedData = slice.mapped;
       return previous;
     }
@@ -558,10 +562,13 @@ namespace dxup::d3d12 {
       m_currentState = state;
       m_isUniformState = true;
       m_uniformKnown = true;
-      for (auto& subresourceState : m_subresourceStates)
-        subresourceState = state;
+      // The list is written again only when a subresource leaves the state
+      // (a mipped array has hundreds; whole-image transitions are the most).
+      m_subresourceStatesStale = true;
     }
     bool hasUniformState() const {
+      if (m_subresourceStatesStale)
+        return true;
       if (!m_uniformKnown) {
         m_isUniformState = true;
         for (auto subresourceState : m_subresourceStates) {
@@ -588,7 +595,7 @@ namespace dxup::d3d12 {
         + planeSlice * getMipLevelCount() * getArraySubresourceCount();
     }
     D3D12_RESOURCE_STATES getSubresourceState(uint32_t subresource) const {
-      return subresource < m_subresourceStates.size()
+      return subresource < m_subresourceStates.size() && !m_subresourceStatesStale
         ? m_subresourceStates[subresource]
         : m_currentState;
     }
@@ -599,6 +606,10 @@ namespace dxup::d3d12 {
       }
       if (m_uniformKnown && m_isUniformState && state == m_currentState)
         return;
+      if (m_subresourceStatesStale) {
+        std::fill(m_subresourceStates.begin(), m_subresourceStates.end(), m_currentState);
+        m_subresourceStatesStale = false;
+      }
       m_subresourceStates[subresource] = state;
       if (subresource == 0)
         m_currentState = state;
@@ -640,6 +651,9 @@ namespace dxup::d3d12 {
     uint32_t                  m_planeCount = 1;
     mutable bool              m_isUniformState = true;
     mutable bool              m_uniformKnown = true;     // m_isUniformState is current
+    // Every subresource is in m_currentState and m_subresourceStates was
+    // not written since (setCurrentState).
+    bool                      m_subresourceStatesStale = false;
     bool                      m_simultaneousAccess = false;
     bool                      m_retargetable = false;
     std::shared_ptr<D3D12SharedSync> m_sharedSync;
@@ -1167,6 +1181,14 @@ namespace dxup::d3d12 {
   IDXGIAdapter1* getAdapter() const { return m_adapter.Get(); }
     void* getNativeCommandQueue() override { return m_commandQueue.Get(); }
     HRESULT lostReason() const override { return m_submitQueue.lostReason(); }
+    // The device's removal as far as known without asking the driver: a
+    // failed call found it (queryRemovedReason), or the submit thread did.
+    HRESULT knownRemovedReason() const {
+      const HRESULT removed = m_removedReason.load(std::memory_order_relaxed);
+      return FAILED(removed) ? removed : m_submitQueue.lostReason();
+    }
+    // Asks the driver (after a call failed) and remembers a removal.
+    HRESULT queryRemovedReason();
     std::shared_ptr<BackendRetireQueue> getRetireQueue() const override { return m_retireQueue; }
     ID3D12RootSignature* getCommonRootSignature() const { return m_graphicsRootSignature.Get(); }
     ID3D12RootSignature* getGraphicsRootSignature() const { return m_graphicsRootSignature.Get(); }
@@ -1210,6 +1232,12 @@ namespace dxup::d3d12 {
     uint64_t                     m_fenceValue = 0;
     // Stopped before the queue and the fences go.
     SubmitQueue                  m_submitQueue;
+    // What GetDeviceRemovedReason gave after a failed call, once it failed.
+    std::atomic<HRESULT>         m_removedReason{S_OK};
+    // Pipeline creation unless the device is known to be removed; a failure
+    // asks the driver why.
+    HRESULT createGraphicsPso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** pso);
+    HRESULT createComputePso(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** pso);
 
     ComPtr<ID3D12RootSignature>  m_graphicsRootSignature;
     ComPtr<ID3D12Resource>       m_zeroConstantBuffer;
@@ -1553,6 +1581,14 @@ namespace dxup::d3d12 {
     D3D12_CPU_DESCRIPTOR_HANDLE m_nullUavs[13] = {};
     D3D12_CPU_DESCRIPTOR_HANDLE m_defaultSampler = {};
     void createNullDescriptors();
+    // The null descriptor image views of this kind stand in with (a slot
+    // whose view cannot be bound reads zero): one per dimension, format,
+    // plane and component mapping, kept as long as the device, instead of
+    // one per view.
+    D3D12_CPU_DESCRIPTOR_HANDLE internNullSrv(const D3D12_SHADER_RESOURCE_VIEW_DESC& viewDesc);
+    D3D12_CPU_DESCRIPTOR_HANDLE internNullUav(const D3D12_UNORDERED_ACCESS_VIEW_DESC& viewDesc);
+    std::mutex m_nullViewMutex;
+    std::unordered_map<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE> m_nullViews;
     // Started with the device; the list does not change afterwards.
     void startCompileThreads();
     void runCompileThread(bool burst);

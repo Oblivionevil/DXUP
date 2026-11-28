@@ -707,7 +707,7 @@ namespace dxup::d3d12 {
   , m_sizeClass(slice.sizeClass)
   , m_persistentlyMapped(allocator->isMapped())
   , m_desc(desc) {
-    m_gpuAddress = slice.resource->GetGPUVirtualAddress() + slice.offset;
+    m_gpuAddress = slice.gpuAddress;
   }
 
   void D3D12BackendDevice::freeSlices(const std::vector<D3D12UploadSuballocator::Slice>& slices) {
@@ -783,11 +783,13 @@ namespace dxup::d3d12 {
         state = m_chunkStates.back().get();
       }
       const uint64_t count = kChunkSize / sliceSize;
+      const uint64_t chunkAddress = chunk->GetGPUVirtualAddress();
       freeSlices.reserve(freeSlices.size() + size_t(count));
       for (uint64_t i = count; i > 0; i--) {
         Slice entry;
         entry.resource = chunk.Get();
         entry.offset = (i - 1) * sliceSize;
+        entry.gpuAddress = chunkAddress + entry.offset;
         entry.mapped = mapped ? static_cast<uint8_t*>(mapped) + entry.offset : nullptr;
         entry.sizeClass = sizeClass;
         entry.state = state;
@@ -812,10 +814,19 @@ namespace dxup::d3d12 {
   void D3D12UploadSuballocator::free(const std::vector<Slice>& slices) {
     if (slices.empty())
       return;
-    std::lock_guard<std::mutex> lock(m_returnedMutex);
-    for (const auto& slice : slices) {
-      m_returned[slice.sizeClass].push_back(slice);
-      m_used[slice.sizeClass].fetch_sub(1, std::memory_order_relaxed);
+    // One locked subtraction per size class, not per slice (the CS worker
+    // hands back a batch of renamed slices each submission).
+    std::array<int64_t, kMaxClassCount> counts = {};
+    {
+      std::lock_guard<std::mutex> lock(m_returnedMutex);
+      for (const auto& slice : slices) {
+        m_returned[slice.sizeClass].push_back(slice);
+        counts[slice.sizeClass]++;
+      }
+    }
+    for (uint32_t c = 0; c < kMaxClassCount; c++) {
+      if (counts[c])
+        m_used[c].fetch_sub(counts[c], std::memory_order_relaxed);
     }
   }
 
@@ -843,50 +854,97 @@ namespace dxup::d3d12 {
      || !m_lastTrim.compare_exchange_strong(last, now, std::memory_order_relaxed))
       return;
     std::lock_guard<std::mutex> lock(m_mutex);
-    std::lock_guard<std::mutex> returnedLock(m_returnedMutex);
+    // The returned slices move over first; frees wait only for that, not
+    // for the counting and ordering below.
+    std::array<bool, kMaxClassCount> considered = {};
+    std::array<int64_t, kMaxClassCount> peaks = {};
+    {
+      std::lock_guard<std::mutex> returnedLock(m_returnedMutex);
+      for (uint32_t c = 0; c < kMaxClassCount; c++) {
+        const int64_t used = m_used[c].load(std::memory_order_relaxed);
+        const int64_t peak = (std::max)({ m_peak[c], m_earlierPeaks[c][0], m_earlierPeaks[c][1], used });
+        m_earlierPeaks[c][1] = m_earlierPeaks[c][0];
+        m_earlierPeaks[c][0] = m_peak[c];
+        m_peak[c] = used;
+        peaks[c] = peak;
+        const int64_t perChunk = int64_t(kChunkSize / sliceSize(c));
+        const int64_t total = int64_t(m_chunkCount[c]) * perChunk;
+        auto& freeSlices = m_free[c];
+        if (total - perChunk < peak + perChunk || freeSlices.size() + m_returned[c].size() < size_t(perChunk))
+          continue;
+        freeSlices.insert(freeSlices.end(), m_returned[c].begin(), m_returned[c].end());
+        m_returned[c].clear();
+        considered[c] = true;
+      }
+    }
     std::vector<ID3D12Resource*> released;
     for (uint32_t c = 0; c < kMaxClassCount; c++) {
-      const int64_t used = m_used[c].load(std::memory_order_relaxed);
-      const int64_t peak = (std::max)({ m_peak[c], m_earlierPeaks[c][0], m_earlierPeaks[c][1], used });
-      m_earlierPeaks[c][1] = m_earlierPeaks[c][0];
-      m_earlierPeaks[c][0] = m_peak[c];
-      m_peak[c] = used;
+      if (!considered[c])
+        continue;
+      const int64_t peak = peaks[c];
       const int64_t perChunk = int64_t(kChunkSize / sliceSize(c));
       int64_t total = int64_t(m_chunkCount[c]) * perChunk;
       auto& freeSlices = m_free[c];
-      if (total - perChunk < peak + perChunk || freeSlices.size() + m_returned[c].size() < size_t(perChunk))
-        continue;
-      freeSlices.insert(freeSlices.end(), m_returned[c].begin(), m_returned[c].end());
-      m_returned[c].clear();
+      // The free slices of each block, counted with one lookup per run of
+      // slices of the same block (they mostly come back in runs).
+      struct BlockCount {
+        ID3D12Resource* resource;
+        int64_t         count;
+        size_t          position;   // where its slices start once ordered
+      };
+      std::vector<BlockCount> blocks;
+      std::unordered_map<ID3D12Resource*, uint32_t> blockIndex;
+      std::vector<uint32_t> sliceBlock(freeSlices.size());
+      ID3D12Resource* lastResource = nullptr;
+      uint32_t lastBlock = 0;
+      for (size_t i = 0; i < freeSlices.size(); i++) {
+        ID3D12Resource* resource = freeSlices[i].resource;
+        if (resource != lastResource || blocks.empty()) {
+          auto [entry, added] = blockIndex.try_emplace(resource, uint32_t(blocks.size()));
+          if (added)
+            blocks.push_back({ resource, 0, 0 });
+          lastResource = resource;
+          lastBlock = entry->second;
+        }
+        blocks[lastBlock].count++;
+        sliceBlock[i] = lastBlock;
+      }
       // The blocks all of whose slices are free.
-      std::unordered_map<ID3D12Resource*, int64_t> freeCounts;
-      for (const auto& slice : freeSlices)
-        freeCounts[slice.resource]++;
-      const size_t first = released.size();
-      for (const auto& entry : freeCounts) {
+      std::vector<bool> gone(blocks.size(), false);
+      for (size_t b = 0; b < blocks.size(); b++) {
         if (total - perChunk < peak + perChunk)
           break;
-        if (entry.second != perChunk)
+        if (blocks[b].count != perChunk)
           continue;
-        released.push_back(entry.first);
+        released.push_back(blocks[b].resource);
+        gone[b] = true;
         total -= perChunk;
         m_chunkCount[c]--;
       }
-      std::unordered_set<ID3D12Resource*> gone(released.begin() + first, released.end());
-      if (!gone.empty()) {
-        freeSlices.erase(std::remove_if(freeSlices.begin(), freeSlices.end(),
-          [&](const Slice& slice) { return gone.count(slice.resource) != 0; }), freeSlices.end());
-      }
       // The slices of the fullest blocks are handed out first (from the
-      // back): the others empty, and the next trim can give them back.
-      std::vector<std::pair<int64_t, Slice>> keyed;
-      keyed.reserve(freeSlices.size());
-      for (const auto& slice : freeSlices)
-        keyed.emplace_back(freeCounts[slice.resource], slice);
-      std::stable_sort(keyed.begin(), keyed.end(),
-        [](const auto& a, const auto& b) { return a.first > b.first; });
-      for (size_t i = 0; i < keyed.size(); i++)
-        freeSlices[i] = keyed[i].second;
+      // back): the others empty, and the next trim can give them back. The
+      // blocks are ordered (a few dozen), then each slice goes to its block's
+      // place in one pass; a block's slices stay in their order.
+      std::vector<uint32_t> order;
+      order.reserve(blocks.size());
+      for (uint32_t b = 0; b < blocks.size(); b++) {
+        if (!gone[b])
+          order.push_back(b);
+      }
+      std::stable_sort(order.begin(), order.end(),
+        [&](uint32_t a, uint32_t b) { return blocks[a].count > blocks[b].count; });
+      size_t position = 0;
+      for (uint32_t b : order) {
+        blocks[b].position = position;
+        position += size_t(blocks[b].count);
+      }
+      std::vector<Slice> ordered(position);
+      for (size_t i = 0; i < freeSlices.size(); i++) {
+        BlockCount& block = blocks[sliceBlock[i]];
+        if (!gone[sliceBlock[i]])
+          ordered[block.position++] = freeSlices[i];
+      }
+      freeSlices.swap(ordered);
     }
     if (released.empty())
       return;
@@ -1338,12 +1396,12 @@ namespace dxup::d3d12 {
       views.erase(std::remove(views.begin(), views.end(), this), views.end());
     }
     if (m_heapMgr) {
+      // The null descriptors are the device's, shared by the views alike
+      // (D3D12BackendDevice::internNullSrv).
       if (m_handle.ptr)     m_heapMgr->freeCbvSrvUav(m_handle);
-      if (m_nullHandle.ptr) m_heapMgr->freeCbvSrvUav(m_nullHandle);
       if (m_rtvHandle.ptr)  m_heapMgr->freeRtv(m_rtvHandle);
       if (m_dsvHandle.ptr)  m_heapMgr->freeDsv(m_dsvHandle);
       if (m_uavHandle.ptr)  m_heapMgr->freeCbvSrvUav(m_uavHandle);
-      if (m_nullUavHandle.ptr) m_heapMgr->freeCbvSrvUav(m_nullUavHandle);
     }
 #endif
   }
@@ -2367,6 +2425,76 @@ namespace dxup::d3d12 {
     m_device->CreateSampler(&sampler, m_defaultSampler);
   }
 
+  namespace {
+    // What tells null descriptors of image views apart: they read zero
+    // whatever mips or layers the view names.
+    uint64_t nullViewKey(bool uav, uint32_t dimension, DXGI_FORMAT format, uint32_t mapping, uint32_t plane) {
+      return (uint64_t(uint32_t(format)) << 32) | (uint64_t(mapping & 0xffffu) << 16)
+           | (uint64_t(dimension & 0xffu) << 8) | (uint64_t(plane & 0xfu) << 1) | (uav ? 1u : 0u);
+    }
+  }
+
+  D3D12_CPU_DESCRIPTOR_HANDLE D3D12BackendDevice::internNullSrv(const D3D12_SHADER_RESOURCE_VIEW_DESC& viewDesc) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
+    desc.Format = viewDesc.Format;
+    desc.ViewDimension = viewDesc.ViewDimension;
+    desc.Shader4ComponentMapping = viewDesc.Shader4ComponentMapping;
+    uint32_t plane = 0;
+    switch (viewDesc.ViewDimension) {
+      case D3D12_SRV_DIMENSION_TEXTURE1D:        desc.Texture1D.MipLevels = 1; break;
+      case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:   desc.Texture1DArray.MipLevels = 1; desc.Texture1DArray.ArraySize = 1; break;
+      case D3D12_SRV_DIMENSION_TEXTURE2D:
+        desc.Texture2D.MipLevels = 1;
+        desc.Texture2D.PlaneSlice = plane = viewDesc.Texture2D.PlaneSlice;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        desc.Texture2DArray.MipLevels = 1;
+        desc.Texture2DArray.ArraySize = 1;
+        desc.Texture2DArray.PlaneSlice = plane = viewDesc.Texture2DArray.PlaneSlice;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DMS:      break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: desc.Texture2DMSArray.ArraySize = 1; break;
+      case D3D12_SRV_DIMENSION_TEXTURE3D:        desc.Texture3D.MipLevels = 1; break;
+      case D3D12_SRV_DIMENSION_TEXTURECUBE:      desc.TextureCube.MipLevels = 1; break;
+      case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: desc.TextureCubeArray.MipLevels = 1; desc.TextureCubeArray.NumCubes = 1; break;
+      default:                                   desc = viewDesc; break;
+    }
+    const uint64_t key = nullViewKey(false, desc.ViewDimension, desc.Format, desc.Shader4ComponentMapping, plane);
+    std::lock_guard<std::mutex> lock(m_nullViewMutex);
+    auto [entry, added] = m_nullViews.try_emplace(key);
+    if (added) {
+      entry->second = m_descriptorHeapManager.allocateCbvSrvUav();
+      m_device->CreateShaderResourceView(nullptr, &desc, entry->second);
+    }
+    return entry->second;
+  }
+
+  D3D12_CPU_DESCRIPTOR_HANDLE D3D12BackendDevice::internNullUav(const D3D12_UNORDERED_ACCESS_VIEW_DESC& viewDesc) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {};
+    desc.Format = viewDesc.Format;
+    desc.ViewDimension = viewDesc.ViewDimension;
+    uint32_t plane = 0;
+    switch (viewDesc.ViewDimension) {
+      case D3D12_UAV_DIMENSION_TEXTURE1D:      break;
+      case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.ArraySize = 1; break;
+      case D3D12_UAV_DIMENSION_TEXTURE2D:      desc.Texture2D.PlaneSlice = plane = viewDesc.Texture2D.PlaneSlice; break;
+      case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+        desc.Texture2DArray.ArraySize = 1;
+        desc.Texture2DArray.PlaneSlice = plane = viewDesc.Texture2DArray.PlaneSlice;
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE3D:      desc.Texture3D.WSize = 1; break;
+      default:                                 desc = viewDesc; break;
+    }
+    const uint64_t key = nullViewKey(true, desc.ViewDimension, desc.Format, 0, plane);
+    std::lock_guard<std::mutex> lock(m_nullViewMutex);
+    auto [entry, added] = m_nullViews.try_emplace(key);
+    if (added) {
+      entry->second = m_descriptorHeapManager.allocateCbvSrvUav();
+      m_device->CreateUnorderedAccessView(nullptr, nullptr, &desc, entry->second);
+    }
+    return entry->second;
+  }
+
   void D3D12BackendDevice::createCommonRootSignature() {
     {
       D3D12_HEAP_PROPERTIES heapProps = {};
@@ -3036,7 +3164,7 @@ namespace dxup::d3d12 {
     }
 
     if (FAILED(hr)) {
-      HRESULT removedReason = m_device->GetDeviceRemovedReason();
+      HRESULT removedReason = queryRemovedReason();
       logMessage(LogLevel::Error,
         "D3D12BackendDevice::createBuffer failed hr=0x%08X reason=0x%08X size=%llu bind=0x%x",
         hr,
@@ -3233,9 +3361,10 @@ namespace dxup::d3d12 {
     if (desc.usage == ResourceUsage::Staging && !(desc.miscFlags & kResourceMiscTiled))
       return createStagingImage(desc, resourceDesc);
 
-    // Pre-check: is device already removed?
+    // A removed device creates nothing (known from a failed call before:
+    // asking the driver for every image costs each creation).
     {
-      HRESULT preHr = m_device->GetDeviceRemovedReason();
+      HRESULT preHr = knownRemovedReason();
       if (FAILED(preHr)) {
         logMessage(LogLevel::Error, "D3D12BackendDevice::createImage - device already removed BEFORE creation! reason=0x%08X, %ux%u, origFormat=%d, resFormat=%d",
           preHr, desc.width, desc.height, desc.format, resourceDesc.Format);
@@ -3278,7 +3407,7 @@ namespace dxup::d3d12 {
     }
 
     if (FAILED(hr)) {
-      HRESULT removedReason = m_device->GetDeviceRemovedReason();
+      HRESULT removedReason = queryRemovedReason();
       logMessage(LogLevel::Error, "D3D12BackendDevice::createImage failed: %ux%u, origFormat=%d, resFormat=%d, Flags=0x%x, isTypeless=%d, isDepthSRV=%d, hr=0x%08X, removedReason=0x%08X",
         desc.width, desc.height, desc.format, resourceDesc.Format, resourceDesc.Flags, isTypeless, isDepthSRV, hr, removedReason);
       return nullptr;
@@ -3354,7 +3483,7 @@ namespace dxup::d3d12 {
     // to catch async hangs with precise timing.
     static std::atomic<uint32_t> s_imageCount{ 0 };
     const uint32_t imageId = ++s_imageCount;
-    {
+    if (m_gpuSyncValidationEnabled) {
       HRESULT postHr = m_device->GetDeviceRemovedReason();
       if (FAILED(postHr)) {
         logMessage(LogLevel::Error, "createImage #%u - device removed AFTER creation! reason=0x%08X, %ux%u, Format=%d, resFormat=%d, Flags=0x%x",
@@ -3549,10 +3678,8 @@ namespace dxup::d3d12 {
       srvDesc.Format = getValidatedViewFormat(srvDesc.Format, d3d12Image->getResource());
       setSrvMinLodClamp(srvDesc, image->minLod.load(std::memory_order_relaxed));
       m_device->CreateShaderResourceView(d3d12Image->getResource(), &srvDesc, srvHandle);
-      nullSrvHandle = m_descriptorHeapManager.allocateCbvSrvUav();
-      const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvDesc = nullViewDesc(srvDesc, imageDesc.format);
-      m_device->CreateShaderResourceView(nullptr, &nullSrvDesc, nullSrvHandle);
-      {
+      nullSrvHandle = internNullSrv(nullViewDesc(srvDesc, imageDesc.format));
+      if (m_gpuSyncValidationEnabled) {
         HRESULT chk = m_device->GetDeviceRemovedReason();
         if (FAILED(chk))
           logMessage(LogLevel::Error, "Device removed after CreateSRV! reason=0x%08X, imgFmt=%d, viewFmt=%d", chk, imageDesc.format, srvDesc.Format);
@@ -3577,7 +3704,7 @@ namespace dxup::d3d12 {
       view->setRtvHandle(rtvHandle);
       if (retargetable)
         view->trackRetarget(m_device.Get(), &rtvDesc);
-      {
+      if (m_gpuSyncValidationEnabled) {
         HRESULT chk = m_device->GetDeviceRemovedReason();
         if (FAILED(chk))
           logMessage(LogLevel::Error, "Device removed after CreateRTV! reason=0x%08X, imgFmt=%d, viewFmt=%d", chk, imageDesc.format, rtvDesc.Format);
@@ -3591,7 +3718,7 @@ namespace dxup::d3d12 {
       dsvDesc.Format = getValidatedViewFormat(dsvDesc.Format, d3d12Image->getResource());
       m_device->CreateDepthStencilView(d3d12Image->getResource(), &dsvDesc, dsvHandle);
       view->setDsvHandle(dsvHandle);
-      {
+      if (m_gpuSyncValidationEnabled) {
         HRESULT chk = m_device->GetDeviceRemovedReason();
         if (FAILED(chk))
           logMessage(LogLevel::Error, "Device removed after CreateDSV! reason=0x%08X, imgFmt=%d, viewFmt=%d", chk, imageDesc.format, dsvDesc.Format);
@@ -3614,14 +3741,12 @@ namespace dxup::d3d12 {
         } else {
           // Taken only for a view that is made: the view frees what it holds.
           const D3D12_CPU_DESCRIPTOR_HANDLE uavHandle = m_descriptorHeapManager.allocateCbvSrvUav();
-          const D3D12_CPU_DESCRIPTOR_HANDLE nullUavHandle = m_descriptorHeapManager.allocateCbvSrvUav();
           uavDesc.Format = getValidatedViewFormat(uavDesc.Format, d3d12Image->getResource());
           m_device->CreateUnorderedAccessView(d3d12Image->getResource(), nullptr, &uavDesc, uavHandle);
-          const D3D12_UNORDERED_ACCESS_VIEW_DESC nullUavDesc = nullViewDesc(uavDesc, imageDesc.format);
-          m_device->CreateUnorderedAccessView(nullptr, nullptr, &nullUavDesc, nullUavHandle);
+          const D3D12_CPU_DESCRIPTOR_HANDLE nullUavHandle = internNullUav(nullViewDesc(uavDesc, imageDesc.format));
           view->setUavHandle(uavHandle);
           view->setNullUavHandle(nullUavHandle);
-          {
+          if (m_gpuSyncValidationEnabled) {
             HRESULT chk = m_device->GetDeviceRemovedReason();
             if (FAILED(chk))
               logMessage(LogLevel::Error, "Device removed after CreateUAV! reason=0x%08X, imgFmt=%d, viewFmt=%d", chk, imageDesc.format, uavDesc.Format);
@@ -3746,13 +3871,6 @@ namespace dxup::d3d12 {
       ID3D12Device* device,
       const D3D12_GRAPHICS_PIPELINE_STATE_DESC* psoDesc,
       ID3D12PipelineState** ppPSO) {
-    // Check device health first — if removed, calling CreateGraphicsPipelineState crashes the driver
-    HRESULT removeReason = device->GetDeviceRemovedReason();
-    if (FAILED(removeReason)) {
-      logMessage(LogLevel::Error, "safeCreateGraphicsPSO: device already removed (0x%08X), skipping PSO creation", removeReason);
-      *ppPSO = nullptr;
-      return removeReason;
-    }
     logMessage(LogLevel::Debug, "safeCreateGraphicsPSO: ENTERING tid=%lu device=%p numRT=%u",
       static_cast<unsigned long>(GetCurrentThreadId()), device, psoDesc->NumRenderTargets);
     HRESULT hr = E_FAIL;
@@ -3775,11 +3893,6 @@ namespace dxup::d3d12 {
       const D3D12_COMPUTE_PIPELINE_STATE_DESC* psoDesc,
       ID3D12PipelineState** ppPSO) {
     *ppPSO = nullptr;
-    HRESULT removeReason = device->GetDeviceRemovedReason();
-    if (FAILED(removeReason)) {
-      logMessage(LogLevel::Error, "safeCreateComputePSO: device already removed (0x%08X), skipping PSO creation", removeReason);
-      return removeReason;
-    }
     HRESULT hr = E_FAIL;
     __try {
       hr = device->CreateComputePipelineState(psoDesc, IID_PPV_ARGS(ppPSO));
@@ -3788,6 +3901,44 @@ namespace dxup::d3d12 {
       *ppPSO = nullptr;
       hr = E_FAIL;
     }
+    return hr;
+  }
+#endif
+
+#ifdef _WIN32
+  HRESULT D3D12BackendDevice::queryRemovedReason() {
+    const HRESULT reason = m_device ? m_device->GetDeviceRemovedReason() : S_OK;
+    if (FAILED(reason)) {
+      HRESULT expected = S_OK;
+      m_removedReason.compare_exchange_strong(expected, reason, std::memory_order_relaxed);
+    }
+    return reason;
+  }
+
+  // A removed device may crash the driver in a pipeline creation: none is
+  // tried once the removal is known. The driver is asked only after a
+  // creation failed, not before each one.
+  HRESULT D3D12BackendDevice::createGraphicsPso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** pso) {
+    *pso = nullptr;
+    if (const HRESULT removed = knownRemovedReason(); FAILED(removed)) {
+      logMessage(LogLevel::Error, "createGraphicsPso: device already removed (0x%08X), skipping PSO creation", removed);
+      return removed;
+    }
+    const HRESULT hr = safeCreateGraphicsPSO(m_device.Get(), desc, pso);
+    if (FAILED(hr))
+      queryRemovedReason();
+    return hr;
+  }
+
+  HRESULT D3D12BackendDevice::createComputePso(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** pso) {
+    *pso = nullptr;
+    if (const HRESULT removed = knownRemovedReason(); FAILED(removed)) {
+      logMessage(LogLevel::Error, "createComputePso: device already removed (0x%08X), skipping PSO creation", removed);
+      return removed;
+    }
+    const HRESULT hr = safeCreateComputePSO(m_device.Get(), desc, pso);
+    if (FAILED(hr))
+      queryRemovedReason();
     return hr;
   }
 #endif
@@ -3873,7 +4024,7 @@ namespace dxup::d3d12 {
 
   void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const std::vector<uint8_t>& bytecode,
                                              uint32_t pixelShaderTraits, bool perPixel, bool perSample) {
-    if (m_stopCompileThreads || FAILED(m_device->GetDeviceRemovedReason()))
+    if (m_stopCompileThreads || FAILED(knownRemovedReason()))
       return;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
     desc.pRootSignature = m_graphicsRootSignature.Get();
@@ -3958,7 +4109,7 @@ namespace dxup::d3d12 {
     }
 
     ComPtr<ID3D12PipelineState> pso;
-    if (perPixel && FAILED(safeCreateGraphicsPSO(m_device.Get(), &desc, pso.GetAddressOf())))
+    if (perPixel && FAILED(createGraphicsPso(&desc, pso.GetAddressOf())))
       return;
     if (perPixel)
       noteDriverStages(stage == ShaderStage::Vertex ? desc.VS : D3D12_SHADER_BYTECODE{},
@@ -3973,7 +4124,7 @@ namespace dxup::d3d12 {
      && dxbc::makeSampleFrequency(bytecode.data(), bytecode.size(), sampleFrequency)) {
       desc.PS = { sampleFrequency.data(), sampleFrequency.size() };
       desc.SampleDesc.Count = overrides.msaaSamples;
-      if (SUCCEEDED(safeCreateGraphicsPSO(m_device.Get(), &desc, pso.ReleaseAndGetAddressOf())))
+      if (SUCCEEDED(createGraphicsPso(&desc, pso.ReleaseAndGetAddressOf())))
         noteDriverStages({}, desc.PS);
     }
     m_psoStats.warmed.fetch_add(1, std::memory_order_relaxed);
@@ -4777,7 +4928,7 @@ namespace dxup::d3d12 {
       *knownStages = (driverHasStages(psoDesc.VS, {}) ? 1u : 0u) | (driverHasStages({}, psoDesc.PS) ? 2u : 0u);
 
     ID3D12PipelineState* rawPso = nullptr;
-    HRESULT hr = safeCreateGraphicsPSO(m_device.Get(), &psoDesc, &rawPso);
+    HRESULT hr = createGraphicsPso(&psoDesc, &rawPso);
 
     // If cached blob was stale (driver update etc.), retry without it
     if (FAILED(hr) && hadDiskCache) {
@@ -4785,7 +4936,7 @@ namespace dxup::d3d12 {
         static_cast<unsigned long long>(psoKeyHash));
       psoDesc.CachedPSO = {};
       rawPso = nullptr;
-      hr = safeCreateGraphicsPSO(m_device.Get(), &psoDesc, &rawPso);
+      hr = createGraphicsPso(&psoDesc, &rawPso);
       DeleteFileW(psoDiskPath(psoKeyHash).c_str());
       hadDiskCache = false;
     }
@@ -5085,13 +5236,13 @@ namespace dxup::d3d12 {
     }
 
     ComPtr<ID3D12PipelineState> pso;
-    HRESULT hr = safeCreateComputePSO(m_device.Get(), &psoDesc, pso.ReleaseAndGetAddressOf());
+    HRESULT hr = createComputePso(&psoDesc, pso.ReleaseAndGetAddressOf());
     if (FAILED(hr) && hadDiskCache) {
       logMessage(LogLevel::Warn,
         "Compute PSO disk cache: cached blob failed, retrying without cache hash=%llx",
         static_cast<unsigned long long>(psoKeyHash));
       psoDesc.CachedPSO = {};
-      hr = safeCreateComputePSO(m_device.Get(), &psoDesc, pso.ReleaseAndGetAddressOf());
+      hr = createComputePso(&psoDesc, pso.ReleaseAndGetAddressOf());
 
       DeleteFileW(psoDiskPath(psoKeyHash).c_str());
       hadDiskCache = false;
@@ -5477,19 +5628,24 @@ namespace dxup::d3d12 {
   }
 
   static bool readPsoFile(const std::wstring& path, std::vector<uint8_t>& blob) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f)
+    // One open and one read: a stream adds its locale, buffer and seeks to
+    // every blob, read when its pipeline compiles. The writer replaces files
+    // by renaming, which sharing for deletion lets go on meanwhile.
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
       return false;
-    auto sz = f.tellg();
-    if (sz <= 0)
-      return false;
-    f.seekg(0);
-    blob.resize(static_cast<size_t>(sz));
-    f.read(reinterpret_cast<char*>(blob.data()), sz);
-    if (f.gcount() == static_cast<std::streamsize>(sz))
-      return true;
-    blob.clear();
-    return false;
+    LARGE_INTEGER size = {};
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (LONGLONG(1) << 30);
+    if (ok) {
+      blob.resize(size_t(size.QuadPart));
+      DWORD read = 0;
+      ok = ReadFile(file, blob.data(), DWORD(blob.size()), &read, nullptr) && read == blob.size();
+    }
+    CloseHandle(file);
+    if (!ok)
+      blob.clear();
+    return ok;
   }
 
   std::wstring D3D12BackendDevice::psoDiskPath(uint64_t keyHash) const {
