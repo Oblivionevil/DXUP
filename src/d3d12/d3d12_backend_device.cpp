@@ -5449,7 +5449,18 @@ namespace dxup::d3d12 {
     }
 
     m_deferredPsoDiskWriteKeys.reserve(256);
-    dropPsoBlobsOfOtherDrivers();
+    if (onVkd3dProton()) {
+      // vkd3d-proton (Direct3D 12 on Vulkan, Wine and Proton) keeps every
+      // pipeline in its own disk cache, and its blobs only point into it: a
+      // blob of a pipeline it had not stored yet fails and compiles again (11
+      // of 14 on the second start of hots_frame_sim), and with or without
+      // blobs the pipelines take the same 5-8 ms. No blobs then, and those of
+      // the Windows driver stay (a game folder on a disk both systems use).
+      m_psoBlobsOff = true;
+      logMessage(LogLevel::Info, "PSO disk cache: vkd3d-proton keeps the pipelines, no blobs");
+    } else {
+      dropPsoBlobsOfOtherDrivers();
+    }
     if (!m_psoBlobsOff)
       loadPsoDiskCache();
     loadPipelineStateCache();
@@ -5513,7 +5524,7 @@ namespace dxup::d3d12 {
 
   void D3D12BackendDevice::deferPsoBlobWrite(uint64_t keyHash, ID3D12PipelineState* pso) {
 #ifdef _WIN32
-    if (m_psoDiskCacheDir.empty() || !pso)
+    if (m_psoDiskCacheDir.empty() || !pso || m_psoBlobsOff)
       return;
 
     if (!m_psoDiskWriter.joinable())
@@ -5582,6 +5593,15 @@ namespace dxup::d3d12 {
     if (m_psoDiskWriter.joinable())
       m_psoDiskWriter.join();
 #endif
+  }
+
+  bool D3D12BackendDevice::onVkd3dProton() const {
+    // ID3D12DXVKInteropDevice, which only vkd3d-proton's device has.
+    static const GUID kDxvkInteropDevice = { 0x39da4e09, 0xbd1c, 0x4198,
+                                             { 0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd } };
+    ComPtr<IUnknown> interop;
+    return m_device && SUCCEEDED(m_device->QueryInterface(kDxvkInteropDevice,
+                                                          reinterpret_cast<void**>(interop.GetAddressOf())));
   }
 
   void D3D12BackendDevice::dropPsoBlobsOfOtherDrivers() {

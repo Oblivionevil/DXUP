@@ -1661,6 +1661,7 @@ namespace dxup::d3d12 {
     std::mutex m_psoDiskBlobMutex;
     // A software adapter (WARP) keeps no blobs: they would replace those of
     // the GPU that games of this folder use (dropPsoBlobsOfOtherDrivers).
+    // Neither does vkd3d-proton, which caches the pipelines itself.
     bool m_psoBlobsOff = false;
 
     std::shared_ptr<BackendRetireQueue> m_retireQueue;
@@ -1685,6 +1686,7 @@ namespace dxup::d3d12 {
     // cache names the adapter and driver the blobs came from; software
     // adapters keep none (m_psoBlobsOff).
     void dropPsoBlobsOfOtherDrivers();
+    bool onVkd3dProton() const;
     // Blobs from before driver.txt, which a swapped GPU left behind: whether
     // one is another GPU's (by its header, so that no creation tries it), and
     // all of them once per cache (gpu_checked.txt) on the writer thread.
