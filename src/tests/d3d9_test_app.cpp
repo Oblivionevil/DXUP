@@ -4046,7 +4046,8 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
   }
 
   // Bench parts (DXUP_BENCH_MASK): 1 constants, 2 textures, 4 blend state,
-  // 8 a dynamic vertex buffer locked per draw.
+  // 8 a dynamic vertex buffer locked per draw, 64 a partial clear every 50
+  // draws (the draw after it binds again what the clear's quad changed).
   int benchMask() {
     char value[16] = {};
     return GetEnvironmentVariableA("DXUP_BENCH_MASK", value, sizeof(value)) ? std::atoi(value) : 7;
@@ -4138,6 +4139,10 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
         D3DMATRIX m = translation(float(i % 17) * 0.1f - 0.8f, float(i % 13) * 0.1f - 0.6f, 0.0f);
         // Typical per-draw work: constants, a texture, a state.
         D3DMATRIX t = { m._11, m._21, m._31, m._41, m._12, m._22, m._32, m._42, m._13, m._23, m._33, m._43, m._14, m._24, m._34, m._44 };
+        if ((mask & 64) && i % 50 == 25) {
+          const D3DRECT corner = { 0, 0, 4, 4 };
+          d->Clear(1, &corner, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+        }
         if (mask & 16) {
           if (i % 16 == 0) {
             const int pair = (i / 16) & 3;
