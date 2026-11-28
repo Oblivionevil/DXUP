@@ -34,6 +34,9 @@ namespace dxup {
   }
 
   namespace {
+    // A deferred context was created in this process (noteBufferRenamed).
+    std::atomic<bool>      g_deferredContextCreated{false};
+
     std::mutex             g_chunkPoolMutex;
     std::vector<CsChunk*>  g_freeChunks;
     // Enough for a few frames of commands; more are freed.
@@ -230,6 +233,9 @@ namespace dxup {
   : m_device(device)
   , m_retireQueue(std::move(retireQueue))
   , m_recording(true) {
+    // Buffer renames are joined from now on (noteBufferRenamed): command
+    // lists may record a buffer that is renamed before they run.
+    g_deferredContextCreated.store(true, std::memory_order_seq_cst);
     m_chunk = allocCsChunk();
     // Never 0, which objects not kept yet carry.
     nextRecording();
@@ -1051,6 +1057,14 @@ namespace dxup {
   void CsThreadContext::noteBufferRenamed(const Rc<IBackendBuffer>& previous, const Rc<IBackendBuffer>& current) {
     if (m_recording || !previous || !current)
       return;
+    // Identities only serve command lists replayed later: none can have
+    // recorded a buffer before a deferred context existed. A buffer renamed
+    // without its identity joined gets one at its next rename. The fence
+    // pairs with the store of the flag: either this rename sees it, or a
+    // deferred context created meanwhile reads the new buffer.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!g_deferredContextCreated.load(std::memory_order_relaxed))
+      return;
     emit([previous, current](CsWorkerState&) { joinBufferIdentity(previous.get(), current); });
   }
 
@@ -1249,6 +1263,11 @@ namespace dxup {
     // the commands.
     auto kept = std::make_shared<std::vector<std::shared_ptr<void>>>(std::move(objects));
     objects.clear();
+    if (!m_recording) {
+      // Run once: the context takes them over.
+      emit([kept](CsWorkerState& s) { s.ctx->retireAfterGpu(*kept); });
+      return;
+    }
     emit([kept](CsWorkerState& s) {
       std::vector<std::shared_ptr<void>> retired = *kept;
       s.ctx->retireAfterGpu(retired);
@@ -1512,8 +1531,11 @@ namespace dxup {
         QueryPerformanceCounter(&done);
         m_presentDone[slot] = done.QuadPart;
       }
-      m_framesExecuted.fetch_add(1, std::memory_order_release);
-      SetEvent(m_frameEvent);
+      // Only a waiting application thread is woken (waitForFrames); it
+      // checks the count again after it announced itself.
+      m_framesExecuted.fetch_add(1, std::memory_order_seq_cst);
+      if (m_frameWaiters.load(std::memory_order_seq_cst))
+        SetEvent(m_frameEvent);
     });
     submitChunk();
     m_presents++;
@@ -1533,9 +1555,11 @@ namespace dxup {
       YieldProcessor();
     }
     // The worker presents, and a present can wait for the window's thread,
-    // which may be this one.
-    while (m_framesExecuted.load(std::memory_order_acquire) < frames && !processExiting())
+    // which may be this one. It sets the event only for a waiter it sees.
+    m_frameWaiters.fetch_add(1, std::memory_order_seq_cst);
+    while (m_framesExecuted.load(std::memory_order_seq_cst) < frames && !processExiting())
       waitTakingSentMessages(m_frameEvent, 100);
+    m_frameWaiters.fetch_sub(1, std::memory_order_relaxed);
   }
 
   void CsThreadContext::waitForFrameLatency(uint32_t maxLatency) {
