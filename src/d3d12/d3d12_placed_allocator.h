@@ -171,11 +171,17 @@ namespace dxup::d3d12 {
       bool operator==(const DescKey& other) const { return std::memcmp(&desc, &other.desc, sizeof(desc)) == 0; }
     };
     struct DescKeyHash {
+      // Eight bytes a step (every placed resource looks its description up).
       size_t operator()(const DescKey& key) const {
+        static_assert(sizeof(key.desc) % 8 == 0, "D3D12_RESOURCE_DESC in 64-bit words");
         const auto* bytes = reinterpret_cast<const uint8_t*>(&key.desc);
-        uint64_t hash = 1469598103934665603ull;
-        for (size_t i = 0; i < sizeof(key.desc); i++)
-          hash = fnv64Multiply(hash ^ bytes[i]);
+        uint64_t hash = 0x9e3779b97f4a7c15ull;
+        for (size_t i = 0; i < sizeof(key.desc); i += 8) {
+          uint64_t word;
+          std::memcpy(&word, bytes + i, 8);
+          hash = (hash ^ word) * 0xff51afd7ed558ccdull;
+          hash ^= hash >> 32;
+        }
         return size_t(hash);
       }
     };
