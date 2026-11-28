@@ -909,6 +909,10 @@ namespace dxup::d3d9 {
     Held<VertexDeclaration>         m_declaration;
     DWORD                           m_fvf = 0;
     std::map<DWORD, VertexDeclaration*> m_fvfDeclarations;
+    // The last format SetFVF looked up (Direct3D 8's SetVertexShader names
+    // its format before each draw).
+    DWORD                           m_lastFvf = 0;
+    VertexDeclaration*              m_lastFvfDeclaration = nullptr;
     Held<VertexShader>              m_vertexShader;
     Held<PixelShader>               m_pixelShader;
     // Private references to what draws bound (textures, buffers, shaders,

@@ -245,7 +245,58 @@ namespace {
     return SUCCEEDED(hr) && desc.Size == 16 * 16 * 4;
   }
 
+  // Flexible vertex formats as vertex shader handles: the same handle set
+  // again, a state block putting another one back, one recorded while set.
+  bool sceneFvfHandles(IDirect3DDevice8* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    struct TLSpecular { float x, y, z, rhw; DWORD diffuse, specular; };
+    const DWORD diffuseFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+    const DWORD specularFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR;
+    auto tri = [&](float x, float y, DWORD color) {
+      const TLVertex v[3] = { { x, y, 0.5f, 1.0f, color }, { x + 12.0f, y, 0.5f, 1.0f, color }, { x, y + 12.0f, 0.5f, 1.0f, color } };
+      d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, v, sizeof(TLVertex));
+    };
+    auto triSpecular = [&](float x, float y, DWORD color, DWORD specular) {
+      const TLSpecular v[3] = { { x, y, 0.5f, 1.0f, color, specular }, { x + 12.0f, y, 0.5f, 1.0f, color, specular },
+                                { x, y + 12.0f, 0.5f, 1.0f, color, specular } };
+      d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, v, sizeof(TLSpecular));
+    };
+    d->SetRenderState(D3DRS_SPECULARENABLE, TRUE);
+    d->SetVertexShader(diffuseFvf);
+    tri(2.0f, 2.0f, 0xffff0000u);
+    d->SetVertexShader(diffuseFvf);
+    tri(18.0f, 2.0f, 0xff00ff00u);
+    DWORD saved = 0;
+    d->CreateStateBlock(D3DSBT_VERTEXSTATE, &saved);
+    d->SetVertexShader(specularFvf);
+    triSpecular(34.0f, 2.0f, 0xff000080u, 0xff400000u);
+    d->ApplyStateBlock(saved);
+    d->SetVertexShader(diffuseFvf);
+    tri(50.0f, 2.0f, 0xff0000ffu);
+    // Recorded while the same handle is set: applied over another one.
+    d->BeginStateBlock();
+    d->SetVertexShader(diffuseFvf);
+    DWORD recorded = 0;
+    d->EndStateBlock(&recorded);
+    d->SetVertexShader(specularFvf);
+    triSpecular(2.0f, 20.0f, 0xff008000u, 0xff000040u);
+    d->ApplyStateBlock(recorded);
+    DWORD handle = 0;
+    d->GetVertexShader(&handle);
+    tri(18.0f, 20.0f, handle == diffuseFvf ? 0xffffff00u : 0xffff00ffu);
+    d->SetVertexShader(specularFvf);
+    d->SetVertexShader(specularFvf);
+    triSpecular(34.0f, 20.0f, 0xff404040u, 0xff004000u);
+    d->DeleteStateBlock(saved);
+    d->DeleteStateBlock(recorded);
+    d->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
+    d->SetVertexShader(diffuseFvf);
+    return handle == diffuseFvf;
+  }
+
   const Scene kScenes[] = {
+    { "fvf_handles", sceneFvfHandles },
     { "clear_triangle", sceneClearAndTriangle },
     { "textured_states", sceneTexturedStates },
     { "shaders", sceneShaders },

@@ -363,6 +363,7 @@ namespace dxup::d3d9 {
     for (auto& entry : m_fvfDeclarations)
       entry.second->releasePrivate();
     m_fvfDeclarations.clear();
+    m_lastFvfDeclaration = nullptr;
     if (m_autoDepthStencil)
       delete m_autoDepthStencil;
     for (Surface* surface : m_retiredSurfaces)
@@ -1993,15 +1994,24 @@ namespace dxup::d3d9 {
       m_fvf = 0;
       return D3D_OK;
     }
-    VertexDeclaration*& decl = m_fvfDeclarations[fvf];
+    VertexDeclaration* decl = m_lastFvf == fvf ? m_lastFvfDeclaration : nullptr;
     if (!decl) {
-      const auto elements = legacy::VertexDecl::elementsOf(fvf);
-      std::vector<D3DVERTEXELEMENT9> d3dElements(elements.size() + 1);
-      std::memcpy(d3dElements.data(), elements.data(), elements.size() * sizeof(D3DVERTEXELEMENT9));
-      d3dElements.back() = D3DDECL_END();
-      decl = new VertexDeclaration(this, d3dElements.data(), fvf, true);
-      decl->addRefPrivate();
+      VertexDeclaration*& entry = m_fvfDeclarations[fvf];
+      if (!entry) {
+        const auto elements = legacy::VertexDecl::elementsOf(fvf);
+        std::vector<D3DVERTEXELEMENT9> d3dElements(elements.size() + 1);
+        std::memcpy(d3dElements.data(), elements.data(), elements.size() * sizeof(D3DVERTEXELEMENT9));
+        d3dElements.back() = D3DDECL_END();
+        entry = new VertexDeclaration(this, d3dElements.data(), fvf, true);
+        entry->addRefPrivate();
+      }
+      decl = entry;
+      m_lastFvf = fvf;
+      m_lastFvfDeclaration = decl;
     }
+    // Set already (the core has it): nothing to record.
+    if (m_fvf == fvf && m_declaration.get() == decl)
+      return D3D_OK;
     if (m_declaration.set(decl) && decl)
       hold(decl);
     m_fvf = fvf;
