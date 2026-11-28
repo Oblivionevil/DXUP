@@ -41,9 +41,10 @@ namespace dxup::d3d12 {
   constexpr uint32_t kInitialCbvSrvUavHeapSize = 3 * 65536;
   constexpr uint32_t kShaderVisibleSamplerHeapSize = 2048;
   // The CBV/SRV/UAV descriptors left before ensureDescriptorHeapSpace moves
-  // on: a draw's tables at most (CBV 70 + SRV 640 + UAV 320 = 1030).
+  // on: a draw's tables at most (CBV 70 + SRV 640 + UAV 320 = 1030), each
+  // of the 15 tables aligned and padded to whole cache lines (at most two
+  // more descriptors each, see m_descriptorsPerLine).
   constexpr uint32_t kCbvSrvUavDescriptorReserve = 1100;
-  constexpr size_t kMaxCachedCbvDescriptors = 16384;
 
   // Flush after this many draw/dispatch ops to bound command list size.
   // Higher = fewer flushes = less GPU sync overhead, but larger command lists.
@@ -662,6 +663,21 @@ namespace dxup::d3d12 {
     uint32_t                          m_cbvSrvUavHeapBaseOffset = 0;
     uint32_t                          m_cbvSrvUavDescSize   = 0;
     uint32_t                          m_samplerDescSize     = 0;
+    // The heaps' starts and the current partition's limits, kept by
+    // resetDescriptorHeapPartition (the heap or partition changed) and
+    // initSamplerTables: every table commit used them, through two calls
+    // into the driver and a division each time.
+    D3D12_CPU_DESCRIPTOR_HANDLE       m_cbvSrvUavCpuStart = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE       m_cbvSrvUavGpuStart = {};
+    D3D12_CPU_DESCRIPTOR_HANDLE       m_samplerCpuStart = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE       m_samplerGpuStart = {};
+    // Copy contexts have no heap and keep these.
+    uint32_t                          m_cbvSrvUavPartitionEndCached = kShaderVisibleCbvSrvUavHeapSize;
+    // ensureDescriptorHeapSpace moves on once the offset reaches this.
+    uint32_t                          m_cbvSrvUavSpaceLimit = kShaderVisibleCbvSrvUavHeapSize - kCbvSrvUavDescriptorReserve;
+    void noteDescriptorHeapLayout();
+    // Descriptors per 64-byte cache line (1: tables are not aligned).
+    uint32_t                          m_descriptorsPerLine = 1;
 
     // Pending resource barriers
     std::vector<D3D12_RESOURCE_BARRIER> m_pendingBarriers;
@@ -916,6 +932,8 @@ namespace dxup::d3d12 {
     // Upper bound of the SRV slots bound since the last clear, per stage.
     std::array<uint32_t, kShaderStages> m_srvBindingEnd = {};
     std::array<uint32_t, kShaderStages> m_uavBindingEnd = {};
+    // The stages whose m_uavBindingEnd is not 0.
+    uint32_t m_uavBindingStages = 0;
     std::array<std::array<DescriptorSlot, kMaxUAVs>, kShaderStages> m_uavBindings = {};
     std::array<std::array<DescriptorSlot, kMaxSamplers>, kShaderStages> m_samplerBindings = {};
     std::array<uint32_t, kShaderStages> m_samplerBindingEnd = {};
@@ -953,9 +971,17 @@ namespace dxup::d3d12 {
       std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxSamplers> handles = {};
       std::array<uint64_t, kMaxSamplers> versions = {};
     };
+    struct DescriptorFingerprintHash {
+      size_t operator()(uint64_t fingerprint) const noexcept {
+        // Descriptor-table fingerprints are already well distributed. MSVC's
+        // default integer hash runs another byte-wise FNV pass, which is pure
+        // overhead on every cache lookup.
+        return static_cast<size_t>(fingerprint);
+      }
+    };
     std::vector<SamplerTable>            m_samplerTables;
     std::vector<uint32_t>                m_freeSamplerTableIds;
-    std::unordered_map<uint64_t, uint32_t> m_samplerTableIds;
+    std::unordered_map<uint64_t, uint32_t, DescriptorFingerprintHash> m_samplerTableIds;
     std::map<uint32_t, uint32_t>         m_freeSamplerRanges;
     uint32_t                             m_freeSamplerCount = 0;
     // Samplers of the tables the open command list uses.
@@ -966,39 +992,6 @@ namespace dxup::d3d12 {
     bool allocateSamplerRange(uint32_t count, uint32_t& offset);
     void freeSamplerTable(uint32_t id);
     bool evictSamplerTables(uint32_t count);
-    struct CbvDescriptorKey {
-      D3D12_GPU_VIRTUAL_ADDRESS gpuAddress = 0;
-      UINT sizeInBytes = 0;
-
-      bool operator==(const CbvDescriptorKey& other) const {
-        return gpuAddress == other.gpuAddress && sizeInBytes == other.sizeInBytes;
-      }
-    };
-    struct CbvDescriptorKeyHash {
-      size_t operator()(const CbvDescriptorKey& key) const {
-#if defined(_M_IX86)
-        uint32_t mixed = uint32_t(key.gpuAddress) ^ uint32_t(key.gpuAddress >> 32) * 0x9e3779b9u ^ key.sizeInBytes * 0x85ebca6bu;
-        mixed ^= mixed >> 16;
-        mixed *= 0xc2b2ae35u;
-        mixed ^= mixed >> 13;
-        return mixed;
-#else
-        uint64_t mixed = static_cast<uint64_t>(key.gpuAddress) ^ (static_cast<uint64_t>(key.sizeInBytes) << 32);
-        mixed ^= mixed >> 33;
-        mixed *= 0xff51afd7ed558ccdULL;
-        mixed ^= mixed >> 33;
-        return static_cast<size_t>(mixed);
-#endif
-      }
-    };
-    struct DescriptorFingerprintHash {
-      size_t operator()(uint64_t fingerprint) const noexcept {
-        // Descriptor-table fingerprints are already well distributed. MSVC's
-        // default integer hash runs another byte-wise FNV pass, which is pure
-        // overhead on every cache lookup.
-        return static_cast<size_t>(fingerprint);
-      }
-    };
     std::array<std::vector<CbvTableCacheEntry>, kShaderStages> m_cbvTableCache;
     std::array<std::vector<SrvTableCacheEntry>, kShaderStages> m_srvTableCache;
     std::array<std::vector<UavTableCacheEntry>, kShaderStages> m_uavTableCache;
@@ -1007,57 +1000,73 @@ namespace dxup::d3d12 {
     // Fingerprint-to-entry indices keep descriptor-table lookup O(1) while
     // retaining the full equality check for collision safety.
     // The caches are rebuilt for every descriptor heap partition, i.e. every
-    // frame, so a node-based map allocated once per cached table. This
-    // direct-mapped index never allocates and clears in O(1) by bumping a
-    // generation. A collision only evicts an index slot; callers still
-    // compare the full entry before reusing a table.
+    // frame, so a node-based map allocated once per cached table. This index
+    // never allocates and clears in O(1) by bumping a generation. Four ways
+    // per bucket share one cache line: a direct-mapped index lost a table
+    // whenever two of the frame's fingerprints met in a slot (a false miss
+    // and a duplicate table), and kept fingerprints and generations in two
+    // arrays (two cache lines per probe). Callers still compare the full
+    // entry before reusing a table.
     class DescriptorTableIndex {
     public:
-      struct Slot {
-        uint64_t first = 0;
-        size_t   second = 0;
-      };
-
-      const Slot* find(uint64_t fingerprint) const {
-        const size_t index = slotIndex(fingerprint);
-        return m_generations[index] == m_generation && m_slots[index].first == fingerprint
-          ? &m_slots[index]
-          : nullptr;
+      // The cache entry of a fingerprint, UINT32_MAX without one.
+      uint32_t find(uint64_t fingerprint) const {
+        const Bucket& bucket = m_buckets[bucketIndex(fingerprint)];
+        for (const Way& way : bucket.ways) {
+          if (way.generation == m_generation && way.fingerprint == fingerprint)
+            return way.index;
+        }
+        return UINT32_MAX;
       }
 
-      const Slot* end() const { return nullptr; }
-
-      size_t& operator[](uint64_t fingerprint) {
-        const size_t index = slotIndex(fingerprint);
-        m_generations[index] = m_generation;
-        m_slots[index].first = fingerprint;
-        return m_slots[index].second;
+      void insert(uint64_t fingerprint, uint32_t index) {
+        Bucket& bucket = m_buckets[bucketIndex(fingerprint)];
+        // The ways in use are a prefix, newest first: the fingerprint's own
+        // way or the first free one is replaced, else the oldest.
+        uint32_t target = kWays - 1;
+        for (uint32_t way = 0; way < kWays; way++) {
+          if (bucket.ways[way].generation != m_generation || bucket.ways[way].fingerprint == fingerprint) {
+            target = way;
+            break;
+          }
+        }
+        for (uint32_t way = target; way > 0; way--)
+          bucket.ways[way] = bucket.ways[way - 1];
+        bucket.ways[0] = Way{ fingerprint, index, m_generation };
       }
 
       void clear() {
         if (++m_generation == 0) {
-          m_generations.fill(0);
+          for (Bucket& bucket : m_buckets)
+            bucket = {};
           m_generation = 1;
         }
       }
 
-      void reserve(size_t) { }
-
     private:
-      static constexpr size_t kSlots = 1024;
+      static constexpr uint32_t kWays = 4;
+      static constexpr size_t kBuckets = 256;
 
-      static size_t slotIndex(uint64_t fingerprint) {
-        return static_cast<size_t>(fingerprint ^ (fingerprint >> 32)) & (kSlots - 1);
+      struct Way {
+        uint64_t fingerprint = 0;
+        uint32_t index = 0;
+        uint32_t generation = 0;
+      };
+      struct alignas(64) Bucket {
+        std::array<Way, kWays> ways = {};
+      };
+      static_assert(sizeof(Bucket) == 64, "one cache line per bucket");
+
+      static size_t bucketIndex(uint64_t fingerprint) {
+        return static_cast<size_t>(fingerprint ^ (fingerprint >> 32)) & (kBuckets - 1);
       }
 
-      std::array<Slot, kSlots>     m_slots = {};
-      std::array<uint32_t, kSlots> m_generations = {};
+      std::array<Bucket, kBuckets> m_buckets = {};
       uint32_t                     m_generation = 1;
     };
     std::array<DescriptorTableIndex, kShaderStages> m_cbvTableCacheLookup;
     std::array<DescriptorTableIndex, kShaderStages> m_srvTableCacheLookup;
     std::array<DescriptorTableIndex, kShaderStages> m_uavTableCacheLookup;
-    std::unordered_map<CbvDescriptorKey, D3D12_CPU_DESCRIPTOR_HANDLE, CbvDescriptorKeyHash> m_cbvDescriptorCache;
     std::array<std::array<ID3D12Resource*, kMaxShaderResources>, kShaderStages> m_currentSrvResources = {};
     std::array<std::array<DXGI_FORMAT, kMaxShaderResources>, kShaderStages> m_currentSrvFormats = {};
     std::array<std::array<ID3D12Resource*, kMaxUAVs>, kShaderStages> m_currentUavResources = {};
@@ -1065,15 +1074,39 @@ namespace dxup::d3d12 {
     std::array<ID3D12Resource*, kMaxRenderTargets> m_currentRenderTargetResources = {};
     uint32_t m_currentRenderTargetCount = 0;
     ID3D12Resource* m_currentDepthStencilResource = nullptr;
-    bool m_cbvDirty = false;
-    bool m_srvDirty = false;
-    bool m_uavDirty = false;
-    bool m_samplerDirty = false;
-    std::array<bool, kShaderStages> m_cbvStageDirty = {};
-    std::array<bool, kShaderStages> m_srvStageDirty = {};
-    std::array<bool, kShaderStages> m_uavStageDirty = {};
-    std::array<bool, kShaderStages> m_samplerStageDirty = {};
+    // Stages whose descriptors need committing, a bit per stage and type.
+    // m_cbvTableDirtyStages (a subset of m_cbvDirtyStages) has the stages
+    // whose CBV table may differ: a change of a root CBV slot alone needs
+    // no table fingerprint or lookup. m_descriptorDirtyStageMask has every
+    // stage with any of them (the draw fast path's test).
+    uint32_t m_cbvDirtyStages = 0;
+    uint32_t m_cbvTableDirtyStages = 0;
+    uint32_t m_srvDirtyStages = 0;
+    uint32_t m_uavDirtyStages = 0;
+    uint32_t m_samplerDirtyStages = 0;
     uint32_t m_descriptorDirtyStageMask = 0;
+    void markCbvSlotDirty(uint32_t stage, uint32_t slot) {
+      const uint32_t bit = 1u << stage;
+      m_cbvDirtyStages |= bit;
+      if (slot >= kRootCbvSlots[stage])
+        m_cbvTableDirtyStages |= bit;
+      m_descriptorDirtyStageMask |= bit;
+    }
+    void markSrvStageDirty(uint32_t stage) {
+      m_srvDirtyStages |= 1u << stage;
+      m_descriptorDirtyStageMask |= 1u << stage;
+    }
+    void markSamplerStageDirty(uint32_t stage) {
+      m_samplerDirtyStages |= 1u << stage;
+      m_descriptorDirtyStageMask |= 1u << stage;
+    }
+    // The stages whose tables the bound pipeline uses.
+    uint32_t activeDescriptorStageMask() const {
+      return m_isComputePipeline ? 1u << static_cast<uint32_t>(ShaderStage::Compute) : m_currentGraphicsStageMask;
+    }
+    // A pipeline of the stage replaced one with other limits: the types of
+    // descriptors whose tables no longer fit get committed again.
+    void markChangedLimitsDirty(uint32_t stage, const ShaderResourceLimits& before, const ShaderResourceLimits& after);
     bool m_psoDirtyAfterFlush = false;
     std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 20> m_currentGraphicsRootTables = {};
     // Addresses in the root CBVs, 0 while unknown (after a root signature set).
@@ -1100,7 +1133,6 @@ namespace dxup::d3d12 {
     bool computeRootTableNeedsSet(uint32_t rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle) const;
     void noteGraphicsRootTable(uint32_t rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle);
     void noteComputeRootTable(uint32_t rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle);
-    D3D12_CPU_DESCRIPTOR_HANDLE getOrCreateCachedCbvDescriptor(D3D12_GPU_VIRTUAL_ADDRESS gpuAddress, UINT sizeInBytes);
     uint32_t clampDescriptorCountToShader(uint32_t stageIdx, uint32_t descriptorCount, uint32_t ShaderResourceLimits::*member) const;
 
     // Query heaps
@@ -1172,7 +1204,22 @@ namespace dxup::d3d12 {
                                ID3D12Resource** resource, uint64_t* offset, void** ptr);
 
     D3D12_CPU_DESCRIPTOR_HANDLE allocateShaderVisibleCbvSrvUav();
-    void ensureDescriptorHeapSpace();
+    // count descriptors in a row; offset receives the heap offset of the
+    // first.
+    D3D12_CPU_DESCRIPTOR_HANDLE allocateShaderVisibleRange(uint32_t count, uint32_t& offset);
+    // A descriptor table of count descriptors starting on a cache line;
+    // returns the count with the padding to whole lines, which the caller
+    // fills too (see m_descriptorsPerLine).
+    uint32_t allocateShaderVisibleTable(uint32_t count, D3D12_CPU_DESCRIPTOR_HANDLE& cpuStart,
+                                        D3D12_GPU_DESCRIPTOR_HANDLE& gpuStart);
+    // Called for most draws: the usual case is two comparisons here.
+    void ensureDescriptorHeapSpace() {
+      if (m_samplerDescriptorsInBatch <= kShaderVisibleSamplerHeapSize / 2
+       && m_cbvSrvUavHeapOffset < m_cbvSrvUavSpaceLimit)
+        return;
+      makeDescriptorHeapSpace();
+    }
+    void makeDescriptorHeapSpace();
     uint32_t cbvSrvUavPartitionSize() const;
     uint32_t cbvSrvUavPartitionEnd() const;
     void resetDescriptorHeapPartition();

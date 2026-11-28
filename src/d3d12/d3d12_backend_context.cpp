@@ -94,6 +94,13 @@ namespace dxup::d3d12 {
       return enabled;
     }
 
+    // The lowest stage of a non-empty stage mask.
+    inline uint32_t lowestStage(uint32_t stages) {
+      unsigned long index = 0;
+      _BitScanForward(&index, stages);
+      return static_cast<uint32_t>(index);
+    }
+
     inline uint64_t mixDescriptorTableFingerprint(uint64_t fingerprint, uint64_t value) {
       return fnv64Multiply(fingerprint ^ value);
     }
@@ -907,7 +914,6 @@ namespace dxup::d3d12 {
     // Get descriptor sizes
     m_cbvSrvUavDescSize = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     m_samplerDescSize   = d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    m_cbvDescriptorCache.reserve(kMaxCachedCbvDescriptors);
     m_pendingBarriers.reserve(64);
     m_emittedBarriers.reserve(256);
     m_commonDecaySubresources.reserve(64);
@@ -917,11 +923,6 @@ namespace dxup::d3d12 {
     m_batchResourceRefOccupiedSlots.reserve(1024);
     m_pendingUploads.reserve(64);
     m_inFlightUploads.reserve(128);
-    for (uint32_t stage = 0; stage < kShaderStages; stage++) {
-      m_cbvTableCacheLookup[stage].reserve(128);
-      m_srvTableCacheLookup[stage].reserve(128);
-      m_uavTableCacheLookup[stage].reserve(64);
-    }
 
     if (!copyOnly) {
       // Create shader-visible CBV/SRV/UAV heap: small while partitions
@@ -938,6 +939,7 @@ namespace dxup::d3d12 {
       if (!m_shaderVisibleCbvSrvUavHeap || !m_shaderVisibleSamplerHeap)
         throw std::runtime_error("Failed to create shader-visible descriptor heaps");
       initSamplerTables();
+      noteDescriptorHeapLayout();
 
       // Set descriptor heaps
       ID3D12DescriptorHeap* heaps[] = {
@@ -1183,9 +1185,7 @@ namespace dxup::d3d12 {
       binding.sizeInBytes = 0;
       binding.bound = false;
     }
-    m_cbvDirty = true;
-    m_cbvStageDirty[stageIdx] = true;
-    m_descriptorDirtyStageMask |= 1u << stageIdx;
+    markCbvSlotDirty(stageIdx, slot);
 #endif
   }
 
@@ -1243,9 +1243,7 @@ namespace dxup::d3d12 {
       binding.sizeInBytes = 0;
       binding.bound = false;
     }
-    m_cbvDirty = true;
-    m_cbvStageDirty[stageIdx] = true;
-    m_descriptorDirtyStageMask |= 1u << stageIdx;
+    markCbvSlotDirty(stageIdx, slot);
 #endif
   }
 
@@ -1369,64 +1367,20 @@ namespace dxup::d3d12 {
 #endif
   }
 
-  D3D12_CPU_DESCRIPTOR_HANDLE D3D12BackendContext::getOrCreateCachedCbvDescriptor(
-      D3D12_GPU_VIRTUAL_ADDRESS gpuAddress,
-      UINT sizeInBytes) {
-#ifdef _WIN32
-    CbvDescriptorKey key = {};
-    key.gpuAddress = gpuAddress;
-    key.sizeInBytes = sizeInBytes;
-
-    auto cached = m_cbvDescriptorCache.find(key);
-    if (cached != m_cbvDescriptorCache.end()) {
-      if (perfStatsEnabled() && !m_copyOnly)
-        m_perfIntervalDescriptorCacheHits++;
-      return cached->second;
-    }
-
-    if (m_cbvDescriptorCache.size() >= kMaxCachedCbvDescriptors)
-      return {};
-
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = m_device->getDescriptorHeapManager().allocateCbvSrvUav();
-    if (!cpuHandle.ptr)
-      return {};
-
-    D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-    cbvDesc.BufferLocation = gpuAddress;
-    cbvDesc.SizeInBytes = sizeInBytes;
-    m_device->getDevice()->CreateConstantBufferView(&cbvDesc, cpuHandle);
-
-    if (perfStatsEnabled() && !m_copyOnly)
-      m_perfIntervalCbvCreates++;
-
-    m_cbvDescriptorCache.emplace(key, cpuHandle);
-    return cpuHandle;
-#else
-    (void)gpuAddress;
-    (void)sizeInBytes;
-    return {};
-#endif
-  }
-
   void D3D12BackendContext::commitCbvBindings() {
 #ifdef _WIN32
-    auto hasActiveDirty = [&]() {
-      if (m_isComputePipeline)
-        return m_cbvStageDirty[static_cast<uint32_t>(ShaderStage::Compute)];
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if ((m_currentGraphicsStageMask & (1u << stage)) && m_cbvStageDirty[stage])
-          return true;
-      return false;
-    };
-    if (!hasActiveDirty()) return;
+    const uint32_t pendingStages = m_cbvDirtyStages & activeDescriptorStageMask();
+    if (!pendingStages) return;
 
     auto* d3d12Device = m_device->getDevice();
+    const bool countStats = m_perfStatsEnabled && !m_copyOnly;
     static int cbvCommitLogCount = 0;
 
     auto commitStage = [&](uint32_t stageIdx, uint32_t rootIndex, bool compute) {
-      if (!m_cbvStageDirty[stageIdx])
-        return;
-      m_cbvStageDirty[stageIdx] = false;
+      const uint32_t stageBit = 1u << stageIdx;
+      const bool tableDirty = (m_cbvTableDirtyStages & stageBit) != 0;
+      m_cbvDirtyStages &= ~stageBit;
+      m_cbvTableDirtyStages &= ~stageBit;
 
       // Unbound slots read zeros, as in D3D11.
       const D3D12_GPU_VIRTUAL_ADDRESS zeroAddress = m_device->getZeroConstantBufferAddress();
@@ -1461,6 +1415,11 @@ namespace dxup::d3d12 {
           m_cmdList->SetGraphicsRootConstantBufferView(index, address);
         }
       }
+
+      // Only root slots changed: the table set last still holds the same
+      // views (whatever else changes it marks the table dirty as well).
+      if (!tableDirty)
+        return;
 
       // As many as the shader declares (clampDescriptorCountToShader), else
       // up to the last bound.
@@ -1522,14 +1481,14 @@ namespace dxup::d3d12 {
         if (compute) {
           if (!computeRootTableNeedsSet(rootIndex, gpuHandle))
             return;
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalRootTableSets++;
           m_cmdList->SetComputeRootDescriptorTable(rootIndex, gpuHandle);
           noteComputeRootTable(rootIndex, gpuHandle);
         } else {
           if (!graphicsRootTableNeedsSet(rootIndex, gpuHandle))
             return;
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalRootTableSets++;
           m_cmdList->SetGraphicsRootDescriptorTable(rootIndex, gpuHandle);
           noteGraphicsRootTable(rootIndex, gpuHandle);
@@ -1538,61 +1497,39 @@ namespace dxup::d3d12 {
 
       auto& cache = m_cbvTableCache[stageIdx];
       auto& cacheLookup = m_cbvTableCacheLookup[stageIdx];
-      auto cachedIndex = cacheLookup.find(fingerprint);
-      if (cachedIndex != cacheLookup.end() && cachedIndex->second < cache.size()) {
-        const auto& entry = cache[cachedIndex->second];
-        bool match = true;
-        if (entry.descriptorCount != descriptorCount || entry.fingerprint != fingerprint) {
-          match = false;
-        } else {
-          for (uint32_t slot = 0; slot < descriptorCount; slot++) {
-            if (entry.gpuAddresses[slot] != cbvGpuAddresses[slot]
-             || entry.sizes[slot] != cbvSizes[slot]) {
-              match = false;
-              break;
-            }
-          }
-        }
-
+      const uint32_t cachedIndex = cacheLookup.find(fingerprint);
+      if (cachedIndex < cache.size()) {
+        const auto& entry = cache[cachedIndex];
+        bool match = entry.descriptorCount == descriptorCount && entry.fingerprint == fingerprint;
+        for (uint32_t slot = 0; match && slot < descriptorCount; slot++)
+          match = entry.gpuAddresses[slot] == cbvGpuAddresses[slot] && entry.sizes[slot] == cbvSizes[slot];
         if (match) {
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalDescriptorCacheHits++;
           bindGpuHandle(entry.gpuHandle);
           return;
         }
       }
 
-      D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = allocateShaderVisibleCbvSrvUav();
-      uint32_t startOffset = m_cbvSrvUavHeapOffset - 1;
-      for (uint32_t i = 1; i < descriptorCount; i++)
-        allocateShaderVisibleCbvSrvUav();
-
-      for (uint32_t slot = 0; slot < descriptorCount; slot++) {
-        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle;
-        cpuHandle.ptr = cpuStart.ptr + slot * m_cbvSrvUavDescSize;
-
-        D3D12_CPU_DESCRIPTOR_HANDLE cachedCbv = getOrCreateCachedCbvDescriptor(
-          cbvGpuAddresses[slot],
-          cbvSizes[slot]);
-
-        if (cachedCbv.ptr) {
-          d3d12Device->CopyDescriptorsSimple(1, cpuHandle, cachedCbv,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-          if (perfStatsEnabled() && !m_copyOnly)
-            m_perfIntervalDescriptorCopies++;
-        } else {
-          D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-          cbvDesc.BufferLocation = cbvGpuAddresses[slot];
-          cbvDesc.SizeInBytes = cbvSizes[slot];
-          d3d12Device->CreateConstantBufferView(&cbvDesc, cpuHandle);
-          if (perfStatsEnabled() && !m_copyOnly)
-            m_perfIntervalCbvCreates++;
-        }
-      }
-
+      // The views go straight into the table: a CPU-side copy of each view
+      // to copy from was no cheaper to make than the view itself, and its
+      // cache filled up with the addresses of renamed buffers that never
+      // came back.
+      D3D12_CPU_DESCRIPTOR_HANDLE cpuStart;
       D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
-      gpuHandle.ptr = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr +
-                      startOffset * m_cbvSrvUavDescSize;
+      const uint32_t tableSize = allocateShaderVisibleTable(descriptorCount, cpuStart, gpuHandle);
+      D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
+      for (uint32_t slot = 0; slot < tableSize; slot++) {
+        // The padding to a whole cache line repeats the last view.
+        const uint32_t source = (std::min)(slot, descriptorCount - 1);
+        cbvDesc.BufferLocation = cbvGpuAddresses[source];
+        cbvDesc.SizeInBytes = cbvSizes[source];
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle;
+        cpuHandle.ptr = cpuStart.ptr + SIZE_T(slot) * m_cbvSrvUavDescSize;
+        d3d12Device->CreateConstantBufferView(&cbvDesc, cpuHandle);
+      }
+      if (countStats)
+        m_perfIntervalCbvCreates += descriptorCount;
 
       // Perf: cap table cache to bound long-session growth and keep lookup O(1).
       // Clearing is semantics-preserving (miss just recomputes descriptors).
@@ -1607,7 +1544,7 @@ namespace dxup::d3d12 {
       std::copy_n(cbvSizes.begin(), descriptorCount, entry.sizes.begin());
       entry.gpuHandle = gpuHandle;
       cache.push_back(entry);
-      cacheLookup[fingerprint] = cache.size() - 1;
+      cacheLookup.insert(fingerprint, static_cast<uint32_t>(cache.size() - 1));
 
       bindGpuHandle(gpuHandle);
     };
@@ -1615,34 +1552,27 @@ namespace dxup::d3d12 {
     if (m_isComputePipeline) {
       commitStage(static_cast<uint32_t>(ShaderStage::Compute), 0, true);
     } else {
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if (m_currentGraphicsStageMask & (1u << stage))
-          commitStage(stage, stage, false);
+      for (uint32_t stages = pendingStages; stages; stages &= stages - 1) {
+        const uint32_t stage = lowestStage(stages);
+        commitStage(stage, stage, false);
+      }
     }
-    m_cbvDirty = std::any_of(m_cbvStageDirty.begin(), m_cbvStageDirty.end(), [](bool dirty) { return dirty; });
 #endif
   }
 
   void D3D12BackendContext::commitSrvBindings() {
 #ifdef _WIN32
-    auto hasActiveDirty = [&]() {
-      if (m_isComputePipeline)
-        return m_srvStageDirty[static_cast<uint32_t>(ShaderStage::Compute)];
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if ((m_currentGraphicsStageMask & (1u << stage)) && m_srvStageDirty[stage])
-          return true;
-      return false;
-    };
-    if (!hasActiveDirty()) return;
+    const uint32_t pendingStages = m_srvDirtyStages & activeDescriptorStageMask();
+    if (!pendingStages) return;
 
     auto* d3d12Device = m_device->getDevice();
+    const bool countStats = m_perfStatsEnabled && !m_copyOnly;
 
     auto commitStage = [&](uint32_t stageIdx, uint32_t rootIndex, bool compute) {
-      if (!m_srvStageDirty[stageIdx])
-        return;
-      m_srvStageDirty[stageIdx] = false;
+      m_srvDirtyStages &= ~(1u << stageIdx);
 
-      std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxShaderResources> srcHandles;
+      // Room for the padding to a whole cache line.
+      std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxShaderResources + 1> srcHandles;
       std::array<uint64_t, kMaxShaderResources> srcVersions;
       uint32_t descriptorCount = 0;
 
@@ -1683,14 +1613,14 @@ namespace dxup::d3d12 {
         if (compute) {
           if (!computeRootTableNeedsSet(rootIndex, gpuHandle))
             return;
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalRootTableSets++;
           m_cmdList->SetComputeRootDescriptorTable(rootIndex, gpuHandle);
           noteComputeRootTable(rootIndex, gpuHandle);
         } else {
           if (!graphicsRootTableNeedsSet(rootIndex, gpuHandle))
             return;
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalRootTableSets++;
           m_cmdList->SetGraphicsRootDescriptorTable(rootIndex, gpuHandle);
           noteGraphicsRootTable(rootIndex, gpuHandle);
@@ -1700,52 +1630,39 @@ namespace dxup::d3d12 {
       auto& cache = m_srvTableCache[stageIdx];
       auto& sources = m_srvTableSources[stageIdx];
       auto& cacheLookup = m_srvTableCacheLookup[stageIdx];
-      auto cachedIndex = cacheLookup.find(fingerprint);
-      if (cachedIndex != cacheLookup.end() && cachedIndex->second < cache.size()) {
-        const auto& entry = cache[cachedIndex->second];
-        bool match = true;
-        if (entry.descriptorCount != descriptorCount || entry.fingerprint != fingerprint) {
-          match = false;
-        } else {
-          const TableSource* cached = sources.data() + entry.first;
-          for (uint32_t slot = 0; slot < descriptorCount; slot++) {
-            if (cached[slot].handle != srcHandles[slot].ptr
-             || cached[slot].version != srcVersions[slot]) {
-              match = false;
-              break;
-            }
-          }
-        }
-
+      const uint32_t cachedIndex = cacheLookup.find(fingerprint);
+      if (cachedIndex < cache.size()) {
+        const auto& entry = cache[cachedIndex];
+        bool match = entry.descriptorCount == descriptorCount && entry.fingerprint == fingerprint;
+        const TableSource* cached = sources.data() + entry.first;
+        for (uint32_t slot = 0; match && slot < descriptorCount; slot++)
+          match = cached[slot].handle == srcHandles[slot].ptr && cached[slot].version == srcVersions[slot];
         if (match) {
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalDescriptorCacheHits++;
           bindGpuHandle(entry.gpuHandle);
           return;
         }
       }
 
-      D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = allocateShaderVisibleCbvSrvUav();
-      uint32_t startOffset = m_cbvSrvUavHeapOffset - 1;
-      for (uint32_t i = 1; i < descriptorCount; i++)
-        allocateShaderVisibleCbvSrvUav();
+      D3D12_CPU_DESCRIPTOR_HANDLE cpuStart;
+      D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
+      const uint32_t tableSize = allocateShaderVisibleTable(descriptorCount, cpuStart, gpuHandle);
+      for (uint32_t slot = descriptorCount; slot < tableSize; slot++)
+        srcHandles[slot] = m_device->getNullSrv(0);
 
       // One call gathers the scattered source descriptors into the table.
-      static const std::array<UINT, kMaxShaderResources> kSingleDescriptorRanges = [] {
-        std::array<UINT, kMaxShaderResources> ranges;
+      static const std::array<UINT, kMaxShaderResources + 1> kSingleDescriptorRanges = [] {
+        std::array<UINT, kMaxShaderResources + 1> ranges;
         ranges.fill(1u);
         return ranges;
       }();
-      const UINT tableSize = descriptorCount;
-      d3d12Device->CopyDescriptors(1, &cpuStart, &tableSize,
-        descriptorCount, srcHandles.data(), kSingleDescriptorRanges.data(),
+      const UINT destinationSize = tableSize;
+      d3d12Device->CopyDescriptors(1, &cpuStart, &destinationSize,
+        tableSize, srcHandles.data(), kSingleDescriptorRanges.data(),
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-      if (perfStatsEnabled() && !m_copyOnly)
+      if (countStats)
         m_perfIntervalDescriptorCopies += descriptorCount;
-
-      D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
-      gpuHandle.ptr = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr +
-                      startOffset * m_cbvSrvUavDescSize;
 
       // Perf: cap table cache to bound long-session growth and keep lookup O(1).
       // Clearing is semantics-preserving (miss just recomputes descriptors).
@@ -1762,7 +1679,7 @@ namespace dxup::d3d12 {
       for (uint32_t slot = 0; slot < descriptorCount; slot++)
         sources.push_back(TableSource{ srcHandles[slot].ptr, srcVersions[slot] });
       cache.push_back(entry);
-      cacheLookup[fingerprint] = cache.size() - 1;
+      cacheLookup.insert(fingerprint, static_cast<uint32_t>(cache.size() - 1));
 
       bindGpuHandle(gpuHandle);
     };
@@ -1770,35 +1687,28 @@ namespace dxup::d3d12 {
     if (m_isComputePipeline) {
       commitStage(static_cast<uint32_t>(ShaderStage::Compute), 1, true);
     } else {
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if (m_currentGraphicsStageMask & (1u << stage))
-          commitStage(stage, 5 + stage, false);
+      for (uint32_t stages = pendingStages; stages; stages &= stages - 1) {
+        const uint32_t stage = lowestStage(stages);
+        commitStage(stage, 5 + stage, false);
+      }
     }
-    m_srvDirty = std::any_of(m_srvStageDirty.begin(), m_srvStageDirty.end(), [](bool dirty) { return dirty; });
 #endif
   }
 
   void D3D12BackendContext::commitUavBindings() {
 #ifdef _WIN32
-    auto hasActiveDirty = [&]() {
-      if (m_isComputePipeline)
-        return m_uavStageDirty[static_cast<uint32_t>(ShaderStage::Compute)];
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if ((m_currentGraphicsStageMask & (1u << stage)) && m_uavStageDirty[stage])
-          return true;
-      return false;
-    };
-    if (!hasActiveDirty()) return;
+    const uint32_t pendingStages = m_uavDirtyStages & activeDescriptorStageMask();
+    if (!pendingStages) return;
 
     auto* d3d12Device = m_device->getDevice();
+    const bool countStats = m_perfStatsEnabled && !m_copyOnly;
     static int uavCommitLogCount = 0;
 
     auto commitStage = [&](uint32_t stageIdx, uint32_t rootIndex, bool compute) {
-      if (!m_uavStageDirty[stageIdx])
-        return;
-      m_uavStageDirty[stageIdx] = false;
+      m_uavDirtyStages &= ~(1u << stageIdx);
 
-      std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxUAVs> srcHandles;
+      // Room for the padding to a whole cache line.
+      std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxUAVs + 1> srcHandles;
       std::array<uint64_t, kMaxUAVs> srcVersions;
       uint32_t descriptorCount = 0;
 
@@ -1838,7 +1748,7 @@ namespace dxup::d3d12 {
         if (compute) {
           if (!computeRootTableNeedsSet(rootIndex, gpuHandle))
             return;
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalRootTableSets++;
           if (!safeSetComputeRootDescriptorTable(&m_cmdList, rootIndex, gpuHandle)) {
             logMessage(LogLevel::Error,
@@ -1852,7 +1762,7 @@ namespace dxup::d3d12 {
         } else {
           if (!graphicsRootTableNeedsSet(rootIndex, gpuHandle))
             return;
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalRootTableSets++;
           if (!safeSetGraphicsRootDescriptorTable(&m_cmdList, rootIndex, gpuHandle)) {
             logMessage(LogLevel::Error,
@@ -1869,25 +1779,15 @@ namespace dxup::d3d12 {
       auto& cache = m_uavTableCache[stageIdx];
       auto& sources = m_uavTableSources[stageIdx];
       auto& cacheLookup = m_uavTableCacheLookup[stageIdx];
-      auto cachedIndex = cacheLookup.find(fingerprint);
-      if (cachedIndex != cacheLookup.end() && cachedIndex->second < cache.size()) {
-        const auto& entry = cache[cachedIndex->second];
-        bool match = true;
-        if (entry.descriptorCount != descriptorCount || entry.fingerprint != fingerprint) {
-          match = false;
-        } else {
-          const TableSource* cached = sources.data() + entry.first;
-          for (uint32_t slot = 0; slot < descriptorCount; slot++) {
-            if (cached[slot].handle != srcHandles[slot].ptr
-             || cached[slot].version != srcVersions[slot]) {
-              match = false;
-              break;
-            }
-          }
-        }
-
+      const uint32_t cachedIndex = cacheLookup.find(fingerprint);
+      if (cachedIndex < cache.size()) {
+        const auto& entry = cache[cachedIndex];
+        bool match = entry.descriptorCount == descriptorCount && entry.fingerprint == fingerprint;
+        const TableSource* cached = sources.data() + entry.first;
+        for (uint32_t slot = 0; match && slot < descriptorCount; slot++)
+          match = cached[slot].handle == srcHandles[slot].ptr && cached[slot].version == srcVersions[slot];
         if (match) {
-          if (perfStatsEnabled() && !m_copyOnly)
+          if (countStats)
             m_perfIntervalDescriptorCacheHits++;
           bindGpuHandle(entry.gpuHandle);
           return;
@@ -1905,16 +1805,17 @@ namespace dxup::d3d12 {
       }
       uavCommitLogCount++;
 
-      D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = allocateShaderVisibleCbvSrvUav();
-      uint32_t startOffset = m_cbvSrvUavHeapOffset - 1;
-      for (uint32_t i = 1; i < descriptorCount; i++)
-        allocateShaderVisibleCbvSrvUav();
+      D3D12_CPU_DESCRIPTOR_HANDLE cpuStart;
+      D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
+      const uint32_t tableSize = allocateShaderVisibleTable(descriptorCount, cpuStart, gpuHandle);
+      for (uint32_t slot = descriptorCount; slot < tableSize; slot++)
+        srcHandles[slot] = m_device->getNullUav(11);
 
-      for (uint32_t slot = 0; slot < descriptorCount; slot++) {
+      for (uint32_t slot = 0; slot < tableSize; slot++) {
         D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle;
-        cpuHandle.ptr = cpuStart.ptr + slot * m_cbvSrvUavDescSize;
+        cpuHandle.ptr = cpuStart.ptr + SIZE_T(slot) * m_cbvSrvUavDescSize;
 
-        if (logCommit && slot < 16) {
+        if (logCommit && slot < 16 && slot < descriptorCount) {
           logMessage(LogLevel::Info,
             "commitUavBindings: stage=%u slot=%u bound=%u handle=%p null=%p src=%p",
             stageIdx,
@@ -1926,31 +1827,27 @@ namespace dxup::d3d12 {
         }
 
         if (!safeCopyCbvSrvUavDescriptor(d3d12Device, cpuHandle, srcHandles[slot])) {
+          const DescriptorSlot& binding = bindings[(std::min)(slot, descriptorCount - 1)];
           logMessage(LogLevel::Error,
             "commitUavBindings: descriptor copy fault at stage=%u slot=%u root=%u bound=%u handle=%p null=%p src=%p",
             stageIdx,
             slot,
             rootIndex,
-            bindings[slot].bound ? 1u : 0u,
-            reinterpret_cast<void*>(bindings[slot].handle.ptr),
-            reinterpret_cast<void*>(bindings[slot].nullHandle.ptr),
+            binding.bound ? 1u : 0u,
+            reinterpret_cast<void*>(binding.handle.ptr),
+            reinterpret_cast<void*>(binding.nullHandle.ptr),
             reinterpret_cast<void*>(srcHandles[slot].ptr));
           return;
         }
       }
-      if (perfStatsEnabled() && !m_copyOnly)
+      if (countStats)
         m_perfIntervalDescriptorCopies += descriptorCount;
-
-      D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
-      gpuHandle.ptr = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr +
-                      startOffset * m_cbvSrvUavDescSize;
 
       if (logCommit) {
         logMessage(LogLevel::Info,
-          "commitUavBindings: stage=%u setRoot gpu=%p heapOffset=%u",
+          "commitUavBindings: stage=%u setRoot gpu=%p",
           stageIdx,
-          reinterpret_cast<void*>(gpuHandle.ptr),
-          startOffset);
+          reinterpret_cast<void*>(gpuHandle.ptr));
       }
 
       // Perf: cap table cache to bound long-session growth and keep lookup O(1).
@@ -1968,7 +1865,7 @@ namespace dxup::d3d12 {
       for (uint32_t slot = 0; slot < descriptorCount; slot++)
         sources.push_back(TableSource{ srcHandles[slot].ptr, srcVersions[slot] });
       cache.push_back(entry);
-      cacheLookup[fingerprint] = cache.size() - 1;
+      cacheLookup.insert(fingerprint, static_cast<uint32_t>(cache.size() - 1));
 
       bindGpuHandle(gpuHandle);
     };
@@ -1976,37 +1873,31 @@ namespace dxup::d3d12 {
     if (m_isComputePipeline) {
       commitStage(static_cast<uint32_t>(ShaderStage::Compute), 3, true);
     } else {
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if (m_currentGraphicsStageMask & (1u << stage))
-          commitStage(stage, 15 + stage, false);
+      for (uint32_t stages = pendingStages; stages; stages &= stages - 1) {
+        const uint32_t stage = lowestStage(stages);
+        commitStage(stage, 15 + stage, false);
+      }
     }
-    m_uavDirty = std::any_of(m_uavStageDirty.begin(), m_uavStageDirty.end(), [](bool dirty) { return dirty; });
 #endif
   }
 
   void D3D12BackendContext::commitSamplerBindings() {
 #ifdef _WIN32
-    auto hasActiveDirty = [&]() {
-      if (m_isComputePipeline)
-        return m_samplerStageDirty[static_cast<uint32_t>(ShaderStage::Compute)];
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if ((m_currentGraphicsStageMask & (1u << stage)) && m_samplerStageDirty[stage])
-          return true;
-      return false;
-    };
-    if (!hasActiveDirty()) return;
+    const uint32_t pendingStages = m_samplerDirtyStages & activeDescriptorStageMask();
+    if (!pendingStages) return;
+
+    const bool countStats = m_perfStatsEnabled && !m_copyOnly;
 
     auto commitStage = [&](uint32_t stageIdx, uint32_t rootIndex, bool compute) {
-      if (!m_samplerStageDirty[stageIdx])
-        return;
-      m_samplerStageDirty[stageIdx] = false;
+      m_samplerDirtyStages &= ~(1u << stageIdx);
 
       // Unbound samplers sample like D3D11's default sampler state.
       const D3D12_CPU_DESCRIPTOR_HANDLE fallback = m_device->getDefaultSampler();
       std::array<D3D12_CPU_DESCRIPTOR_HANDLE, kMaxSamplers> srcHandles;
       uint32_t descriptorCount = 0;
 
-      for (uint32_t slot = 0; slot < kMaxSamplers; slot++) {
+      const uint32_t bindingEnd = m_samplerBindingEnd[stageIdx];
+      for (uint32_t slot = 0; slot < bindingEnd; slot++) {
         const auto& binding = m_samplerBindings[stageIdx][slot];
         if (binding.handle.ptr)
           descriptorCount = slot + 1;
@@ -2028,51 +1919,43 @@ namespace dxup::d3d12 {
         fingerprint = mixDescriptorTableFingerprint(fingerprint, srcVersions[slot]);
       }
 
-      auto bindGpuHandle = [&](D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle) {
-        if (compute) {
-          if (!computeRootTableNeedsSet(rootIndex, gpuHandle))
-            return;
-          if (perfStatsEnabled() && !m_copyOnly)
-            m_perfIntervalRootTableSets++;
-          m_cmdList->SetComputeRootDescriptorTable(rootIndex, gpuHandle);
-          noteComputeRootTable(rootIndex, gpuHandle);
-        } else {
-          if (!graphicsRootTableNeedsSet(rootIndex, gpuHandle))
-            return;
-          if (perfStatsEnabled() && !m_copyOnly)
-            m_perfIntervalRootTableSets++;
-          m_cmdList->SetGraphicsRootDescriptorTable(rootIndex, gpuHandle);
-          noteGraphicsRootTable(rootIndex, gpuHandle);
-        }
-      };
-
       const uint32_t offset = acquireSamplerTable(fingerprint, descriptorCount, srcHandles.data(), srcVersions.data());
       D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle;
-      gpuHandle.ptr = m_shaderVisibleSamplerHeap->GetGPUDescriptorHandleForHeapStart().ptr + uint64_t(offset) * m_samplerDescSize;
-      bindGpuHandle(gpuHandle);
+      gpuHandle.ptr = m_samplerGpuStart.ptr + uint64_t(offset) * m_samplerDescSize;
+      if (compute) {
+        if (!computeRootTableNeedsSet(rootIndex, gpuHandle))
+          return;
+        if (countStats)
+          m_perfIntervalRootTableSets++;
+        m_cmdList->SetComputeRootDescriptorTable(rootIndex, gpuHandle);
+        noteComputeRootTable(rootIndex, gpuHandle);
+      } else {
+        if (!graphicsRootTableNeedsSet(rootIndex, gpuHandle))
+          return;
+        if (countStats)
+          m_perfIntervalRootTableSets++;
+        m_cmdList->SetGraphicsRootDescriptorTable(rootIndex, gpuHandle);
+        noteGraphicsRootTable(rootIndex, gpuHandle);
+      }
     };
 
     if (m_isComputePipeline) {
       commitStage(static_cast<uint32_t>(ShaderStage::Compute), 2, true);
     } else {
-      for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++)
-        if (m_currentGraphicsStageMask & (1u << stage))
-          commitStage(stage, 10 + stage, false);
+      for (uint32_t stages = pendingStages; stages; stages &= stages - 1) {
+        const uint32_t stage = lowestStage(stages);
+        commitStage(stage, 10 + stage, false);
+      }
     }
-    m_samplerDirty = std::any_of(m_samplerStageDirty.begin(), m_samplerStageDirty.end(), [](bool dirty) { return dirty; });
 #endif
   }
 
   void D3D12BackendContext::commitDescriptorBindings() {
 #ifdef _WIN32
-    const uint32_t activeStageMask = m_isComputePipeline
-      ? (1u << static_cast<uint32_t>(ShaderStage::Compute))
-      : m_currentGraphicsStageMask;
-
     // The common multi-draw path has neither a command-list reset nor changed
     // descriptors. A maintained stage mask makes this a pair of integer tests
     // instead of scanning four dirty arrays for every draw.
-    if (!m_psoDirtyAfterFlush && !(m_descriptorDirtyStageMask & activeStageMask))
+    if (!m_psoDirtyAfterFlush && !(m_descriptorDirtyStageMask & activeDescriptorStageMask()))
       return;
 
     const bool collectTiming = m_perfTimingEnabled && !m_copyOnly;
@@ -2128,16 +2011,8 @@ namespace dxup::d3d12 {
       m_perfIntervalDescriptorCommitMs += qpcElapsedMs(totalStart, totalEnd, m_perfCounterFrequency);
     }
 
-    uint32_t remainingDirtyStageMask = 0;
-    for (uint32_t stage = 0; stage < kShaderStages; stage++) {
-      if (m_cbvStageDirty[stage]
-       || m_srvStageDirty[stage]
-       || m_uavStageDirty[stage]
-       || m_samplerStageDirty[stage]) {
-        remainingDirtyStageMask |= 1u << stage;
-      }
-    }
-    m_descriptorDirtyStageMask = remainingDirtyStageMask;
+    // The stages of the other pipeline kind (and inactive ones) stay dirty.
+    m_descriptorDirtyStageMask = m_cbvDirtyStages | m_srvDirtyStages | m_uavDirtyStages | m_samplerDirtyStages;
 #endif
   }
 #endif
@@ -2169,9 +2044,7 @@ namespace dxup::d3d12 {
       m_srvImageViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVImage %s[%u]=null", shaderStageName(stage), slot);
-      m_srvDirty = true;
-      m_srvStageDirty[stageIdx] = true;
-      m_descriptorDirtyStageMask |= 1u << stageIdx;
+      markSrvStageDirty(stageIdx);
       return;
     }
 
@@ -2189,9 +2062,7 @@ namespace dxup::d3d12 {
       m_srvImageViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVImage %s[%u]=nullHandle", shaderStageName(stage), slot);
-      m_srvDirty = true;
-      m_srvStageDirty[stageIdx] = true;
-      m_descriptorDirtyStageMask |= 1u << stageIdx;
+      markSrvStageDirty(stageIdx);
       return;
     }
 
@@ -2261,9 +2132,7 @@ namespace dxup::d3d12 {
         reinterpret_cast<void*>(nullHandle.ptr));
       srvBindImageLogCount++;
     }
-    m_srvDirty = true;
-    m_srvStageDirty[stageIdx] = true;
-    m_descriptorDirtyStageMask |= 1u << stageIdx;
+    markSrvStageDirty(stageIdx);
 #endif
   }
 
@@ -2294,9 +2163,7 @@ namespace dxup::d3d12 {
       m_srvImageViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVBuffer %s[%u]=null", shaderStageName(stage), slot);
-      m_srvDirty = true;
-      m_srvStageDirty[stageIdx] = true;
-      m_descriptorDirtyStageMask |= 1u << stageIdx;
+      markSrvStageDirty(stageIdx);
       return;
     }
 
@@ -2314,9 +2181,7 @@ namespace dxup::d3d12 {
       m_srvImageViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVBuffer %s[%u]=nullHandle", shaderStageName(stage), slot);
-      m_srvDirty = true;
-      m_srvStageDirty[stageIdx] = true;
-      m_descriptorDirtyStageMask |= 1u << stageIdx;
+      markSrvStageDirty(stageIdx);
       return;
     }
 
@@ -2371,9 +2236,7 @@ namespace dxup::d3d12 {
         reinterpret_cast<void*>(nullHandle.ptr));
       srvBindBufferLogCount++;
     }
-    m_srvDirty = true;
-    m_srvStageDirty[stageIdx] = true;
-    m_descriptorDirtyStageMask |= 1u << stageIdx;
+    markSrvStageDirty(stageIdx);
 #endif
   }
 
@@ -2388,8 +2251,10 @@ namespace dxup::d3d12 {
     static int uavBindImageLogCount = 0;
 
     auto& binding = m_uavBindings[stageIdx][slot];
-    if (slot >= m_uavBindingEnd[stageIdx])
+    if (slot >= m_uavBindingEnd[stageIdx]) {
       m_uavBindingEnd[stageIdx] = slot + 1;
+      m_uavBindingStages |= 1u << stageIdx;
+    }
 
     if (!view) {
       if (!binding.bound && !binding.handle.ptr)
@@ -2500,8 +2365,10 @@ namespace dxup::d3d12 {
     static int uavBindBufferLogCount = 0;
 
     auto& binding = m_uavBindings[stageIdx][slot];
-    if (slot >= m_uavBindingEnd[stageIdx])
+    if (slot >= m_uavBindingEnd[stageIdx]) {
       m_uavBindingEnd[stageIdx] = slot + 1;
+      m_uavBindingStages |= 1u << stageIdx;
+    }
 
     if (!view) {
       if (!binding.bound && !binding.handle.ptr)
@@ -2622,9 +2489,7 @@ namespace dxup::d3d12 {
 
       binding.handle = {};
       binding.bound = false;
-      m_samplerDirty = true;
-      m_samplerStageDirty[stageIdx] = true;
-      m_descriptorDirtyStageMask |= 1u << stageIdx;
+      markSamplerStageDirty(stageIdx);
       return;
     }
 
@@ -2635,9 +2500,7 @@ namespace dxup::d3d12 {
 
       binding.handle = {};
       binding.bound = false;
-      m_samplerDirty = true;
-      m_samplerStageDirty[stageIdx] = true;
-      m_descriptorDirtyStageMask |= 1u << stageIdx;
+      markSamplerStageDirty(stageIdx);
       return;
     }
 
@@ -2649,9 +2512,7 @@ namespace dxup::d3d12 {
     binding.handle = handle;
     binding.descriptorVersion = version;
     binding.bound = true;
-    m_samplerDirty = true;
-    m_samplerStageDirty[stageIdx] = true;
-    m_descriptorDirtyStageMask |= 1u << stageIdx;
+    markSamplerStageDirty(stageIdx);
 #endif
   }
 
@@ -2992,9 +2853,9 @@ namespace dxup::d3d12 {
     // nothing is bound: right after a submission nothing has set them yet, and
     // a shader reading a constant buffer the application never bound hung the
     // GPU on AMD.
-    m_cbvDirty = true;
-    m_cbvStageDirty.fill(true);
-    m_descriptorDirtyStageMask = (1u << kShaderStages) - 1u;
+    m_cbvDirtyStages = (1u << kShaderStages) - 1u;
+    m_cbvTableDirtyStages = m_cbvDirtyStages;
+    m_descriptorDirtyStageMask |= m_cbvDirtyStages;
 #endif
   }
 
@@ -3071,17 +2932,15 @@ namespace dxup::d3d12 {
     }
     m_srvBindingEnd = {};
     m_uavBindingEnd = {};
+    m_uavBindingStages = 0;
     m_samplerBindingEnd = {};
 
     m_currentPSO = nullptr;
-    m_cbvDirty = false;
-    m_srvDirty = false;
-    m_uavDirty = false;
-    m_samplerDirty = false;
-    m_cbvStageDirty.fill(false);
-    m_srvStageDirty.fill(false);
-    m_uavStageDirty.fill(false);
-    m_samplerStageDirty.fill(false);
+    m_cbvDirtyStages = 0;
+    m_cbvTableDirtyStages = 0;
+    m_srvDirtyStages = 0;
+    m_uavDirtyStages = 0;
+    m_samplerDirtyStages = 0;
     m_descriptorDirtyStageMask = 0;
     m_psoDirtyAfterFlush = true;
 #endif
@@ -3225,7 +3084,7 @@ namespace dxup::d3d12 {
       return;
     }
 
-    const auto newResourceLimits = gfxPipeline->getResourceLimits();
+    const PipelineResourceLimits& newResourceLimits = gfxPipeline->getResourceLimits();
     const uint32_t newStageMask = gfxPipeline->getActiveStageMask();
 
     // Descriptor tables are sized to the active shader's reflected limits.
@@ -3233,9 +3092,10 @@ namespace dxup::d3d12 {
     // bindings themselves did not change. Rebuild only the affected stages.
     for (uint32_t stage = 0; stage < kGraphicsShaderStages; stage++) {
       const bool activityChanged = ((m_currentGraphicsStageMask ^ newStageMask) & (1u << stage)) != 0;
-      if (activityChanged
-       || !sameShaderResourceLimits(m_currentGraphicsResourceLimits[stage], newResourceLimits[stage]))
+      if (activityChanged)
         markDescriptorStageDirty(stage);
+      else if (!sameShaderResourceLimits(m_currentGraphicsResourceLimits[stage], newResourceLimits[stage]))
+        markChangedLimitsDirty(stage, m_currentGraphicsResourceLimits[stage], newResourceLimits[stage]);
     }
     m_currentGraphicsResourceLimits = newResourceLimits;
     m_currentGraphicsStageMask = newStageMask;
@@ -3293,9 +3153,9 @@ namespace dxup::d3d12 {
     }
 
     m_computeShaderHash = compPipeline->getShaderHash();
-    const auto newResourceLimits = compPipeline->getResourceLimits();
+    const ShaderResourceLimits& newResourceLimits = compPipeline->getResourceLimits();
     if (!sameShaderResourceLimits(m_currentComputeResourceLimits, newResourceLimits))
-      markDescriptorStageDirty(static_cast<uint32_t>(ShaderStage::Compute));
+      markChangedLimitsDirty(static_cast<uint32_t>(ShaderStage::Compute), m_currentComputeResourceLimits, newResourceLimits);
     m_currentComputeResourceLimits = newResourceLimits;
 
     // Force dirty flags when switching between graphics and compute modes
@@ -3385,7 +3245,6 @@ namespace dxup::d3d12 {
         return;
       }
     }
-    ensureDescriptorHeapSpace();
     commitDescriptorBindings();
     flushCommandBarriers();
     if (g_gpuOpLimit >= 0) {
@@ -3468,7 +3327,6 @@ namespace dxup::d3d12 {
         return;
       }
     }
-    ensureDescriptorHeapSpace();
     commitDescriptorBindings();
     flushCommandBarriers();
     if (g_gpuOpLimit >= 0) {
@@ -3520,7 +3378,6 @@ namespace dxup::d3d12 {
         return;
       }
     }
-    ensureDescriptorHeapSpace();
     commitDescriptorBindings();
     flushCommandBarriers();
 
@@ -3566,7 +3423,6 @@ namespace dxup::d3d12 {
     holdBatchResource(d3d12Buffer->getResource());
     // As draws: nothing to commit or flush in the steady state.
     if (m_psoDirtyAfterFlush || (m_descriptorDirtyStageMask & m_currentGraphicsStageMask) || !m_pendingBarriers.empty()) {
-      ensureDescriptorHeapSpace();
       commitDescriptorBindings();
       flushCommandBarriers();
     }
@@ -3601,7 +3457,6 @@ namespace dxup::d3d12 {
     holdBatchResource(d3d12Buffer->getResource());
     // As draws: nothing to commit or flush in the steady state.
     if (m_psoDirtyAfterFlush || (m_descriptorDirtyStageMask & m_currentGraphicsStageMask) || !m_pendingBarriers.empty()) {
-      ensureDescriptorHeapSpace();
       commitDescriptorBindings();
       flushCommandBarriers();
     }
@@ -3739,7 +3594,6 @@ namespace dxup::d3d12 {
     // As dispatches: nothing to commit or flush in the steady state.
     constexpr uint32_t computeStageBit = 1u << static_cast<uint32_t>(ShaderStage::Compute);
     if (m_psoDirtyAfterFlush || (m_descriptorDirtyStageMask & computeStageBit) || !m_pendingBarriers.empty()) {
-      ensureDescriptorHeapSpace();
       commitDescriptorBindings();
       flushCommandBarriers();
     }
@@ -4409,10 +4263,8 @@ namespace dxup::d3d12 {
     const uint32_t firstStage = compute ? computeStage : 0u;
     const uint32_t lastStage = compute ? computeStage + 1 : computeStage;
     // No UAV bound (most draws): nothing to order.
-    bool anyBound = false;
-    for (uint32_t stage = firstStage; stage < lastStage && !anyBound; stage++)
-      anyBound = m_uavBindingEnd[stage] != 0;
-    if (!anyBound)
+    const uint32_t stageBits = ((1u << lastStage) - 1u) & ~((1u << firstStage) - 1u);
+    if (!(m_uavBindingStages & stageBits))
       return;
     // A shader cannot write a UAV it does not declare: UAVs left bound need
     // no barrier for draws and dispatches that do not use them. Graphics
@@ -5853,28 +5705,65 @@ namespace dxup::d3d12 {
     if (stage >= kShaderStages)
       return;
 
-    m_cbvDirty = true;
-    m_srvDirty = true;
-    m_uavDirty = true;
-    m_samplerDirty = true;
-    m_cbvStageDirty[stage] = true;
-    m_srvStageDirty[stage] = true;
-    m_uavStageDirty[stage] = true;
-    m_samplerStageDirty[stage] = true;
-    m_descriptorDirtyStageMask |= 1u << stage;
+    const uint32_t bit = 1u << stage;
+    m_cbvDirtyStages |= bit;
+    m_cbvTableDirtyStages |= bit;
+    m_srvDirtyStages |= bit;
+    m_uavDirtyStages |= bit;
+    m_samplerDirtyStages |= bit;
+    m_descriptorDirtyStageMask |= bit;
 #else
     (void)stage;
 #endif
   }
 
+  void D3D12BackendContext::markChangedLimitsDirty(uint32_t stage, const ShaderResourceLimits& before,
+                                                   const ShaderResourceLimits& after) {
+#ifdef _WIN32
+    // Without reflection the tables follow the bindings instead.
+    if (!before.known || !after.known) {
+      markDescriptorStageDirty(stage);
+      return;
+    }
+    // A table longer than the shader declares serves it as well: only more
+    // registers, or null views of other dimensions for the unbound ones,
+    // need a new table. The immediate constant buffer has a slot of its
+    // own (a root CBV or a table entry).
+    const uint32_t bit = 1u << stage;
+    uint32_t dirty = 0;
+    if (after.cbvCount > before.cbvCount || after.icbAddress != before.icbAddress || after.icbSlot != before.icbSlot
+     || after.icbSize != before.icbSize) {
+      m_cbvDirtyStages |= bit;
+      m_cbvTableDirtyStages |= bit;
+      dirty = bit;
+    }
+    const bool otherDimensions = after.dimensions != before.dimensions;
+    if (after.srvCount > before.srvCount || (otherDimensions && after.srvCount)) {
+      m_srvDirtyStages |= bit;
+      dirty = bit;
+    }
+    if (after.uavCount > before.uavCount || (otherDimensions && after.uavCount)) {
+      m_uavDirtyStages |= bit;
+      dirty = bit;
+    }
+    if (after.samplerCount > before.samplerCount) {
+      m_samplerDirtyStages |= bit;
+      dirty = bit;
+    }
+    m_descriptorDirtyStageMask |= dirty;
+#else
+    (void)stage;
+    (void)before;
+    (void)after;
+#endif
+  }
+
   void D3D12BackendContext::markUavBindingDirty(uint32_t stage) {
 #ifdef _WIN32
-    m_uavDirty = true;
-    const uint32_t first = stage == static_cast<uint32_t>(ShaderStage::Pixel) ? 0u : stage;
-    for (uint32_t dirty = first; dirty <= stage; dirty++) {
-      m_uavStageDirty[dirty] = true;
-      m_descriptorDirtyStageMask |= 1u << dirty;
-    }
+    // The pixel stage's bit and every one below it.
+    const uint32_t stages = stage == static_cast<uint32_t>(ShaderStage::Pixel) ? (2u << stage) - 1u : 1u << stage;
+    m_uavDirtyStages |= stages;
+    m_descriptorDirtyStageMask |= stages;
 #else
     (void)stage;
 #endif
@@ -5882,15 +5771,13 @@ namespace dxup::d3d12 {
 
   void D3D12BackendContext::markAllDescriptorStagesDirty() {
 #ifdef _WIN32
-    m_cbvDirty = true;
-    m_srvDirty = true;
-    m_uavDirty = true;
-    m_samplerDirty = true;
-    m_cbvStageDirty.fill(true);
-    m_srvStageDirty.fill(true);
-    m_uavStageDirty.fill(true);
-    m_samplerStageDirty.fill(true);
-    m_descriptorDirtyStageMask = (1u << kShaderStages) - 1u;
+    constexpr uint32_t allStages = (1u << kShaderStages) - 1u;
+    m_cbvDirtyStages = allStages;
+    m_cbvTableDirtyStages = allStages;
+    m_srvDirtyStages = allStages;
+    m_uavDirtyStages = allStages;
+    m_samplerDirtyStages = allStages;
+    m_descriptorDirtyStageMask = allStages;
 #endif
   }
 
@@ -6895,9 +6782,7 @@ namespace dxup::d3d12 {
           auto& binding = m_srvBindings[stage][slot];
           if (binding.bound && binding.handle.ptr == handle.ptr) {
             binding.descriptorVersion = view->getDescriptorVersion();
-            m_srvDirty = true;
-            m_srvStageDirty[stage] = true;
-            m_descriptorDirtyStageMask |= 1u << stage;
+            markSrvStageDirty(stage);
           }
         }
       }
@@ -7012,9 +6897,7 @@ namespace dxup::d3d12 {
               | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             holdBatchResource(current);
           }
-          m_srvDirty = true;
-          m_srvStageDirty[stage] = true;
-          m_descriptorDirtyStageMask |= 1u << stage;
+          markSrvStageDirty(stage);
         }
       }
     }
@@ -10294,6 +10177,35 @@ namespace dxup::d3d12 {
 #endif
   }
 
+  void D3D12BackendContext::noteDescriptorHeapLayout() {
+#ifdef _WIN32
+    if (m_shaderVisibleCbvSrvUavHeap) {
+      m_cbvSrvUavCpuStart = m_shaderVisibleCbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+      m_cbvSrvUavGpuStart = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+    }
+    m_cbvSrvUavPartitionEndCached = cbvSrvUavPartitionEnd();
+    m_cbvSrvUavSpaceLimit = m_cbvSrvUavPartitionEndCached > kCbvSrvUavDescriptorReserve
+      ? m_cbvSrvUavPartitionEndCached - kCbvSrvUavDescriptorReserve : 0;
+    // Tables start on a cache line and fill whole lines: the heap is written
+    // through write-combining, where a line written in part costs more than
+    // a whole one (constant buffer tails showed the same). Only for two
+    // descriptors a line: the reserve above has room for that padding.
+    // DXUP_DESCRIPTOR_LINES=0 turns it off for A/B measurements.
+    const uint32_t perLine = m_cbvSrvUavDescSize == 32 ? 2u : 1u;
+    static const bool lineAlignment = [] {
+      char value[8] = {};
+      return GetEnvironmentVariableA("DXUP_DESCRIPTOR_LINES", value, sizeof(value)) == 0 || value[0] != '0';
+    }();
+    m_descriptorsPerLine = lineAlignment ? perLine : 1u;
+    static bool logged = false;
+    if (!logged && m_shaderVisibleCbvSrvUavHeap) {
+      logged = true;
+      logMessage(LogLevel::Info, "descriptor heap: increment %u (sampler %u), start %p, %u per table line",
+        m_cbvSrvUavDescSize, m_samplerDescSize, reinterpret_cast<void*>(m_cbvSrvUavCpuStart.ptr), m_descriptorsPerLine);
+    }
+#endif
+  }
+
   void D3D12BackendContext::resetDescriptorHeapPartition() {
     const uint32_t partitionCount = descriptorPartitionCount();
     if (partitionCount > 1u)
@@ -10302,6 +10214,8 @@ namespace dxup::d3d12 {
       m_cbvSrvUavHeapBaseOffset = 0;
 
     m_cbvSrvUavHeapOffset = m_cbvSrvUavHeapBaseOffset;
+    // The heap or the partition changed.
+    noteDescriptorHeapLayout();
 
     for (auto& cache : m_cbvTableCache)
       cache.clear();
@@ -10322,14 +10236,38 @@ namespace dxup::d3d12 {
   }
 
   D3D12_CPU_DESCRIPTOR_HANDLE D3D12BackendContext::allocateShaderVisibleCbvSrvUav() {
-    if (m_cbvSrvUavHeapOffset >= cbvSrvUavPartitionEnd())
+    uint32_t offset;
+    return allocateShaderVisibleRange(1, offset);
+  }
+
+  D3D12_CPU_DESCRIPTOR_HANDLE D3D12BackendContext::allocateShaderVisibleRange(uint32_t count, uint32_t& offset) {
+    if (m_cbvSrvUavHeapOffset + count > m_cbvSrvUavPartitionEndCached)
       logMessage(LogLevel::Error, "Shader-visible CBV/SRV/UAV heap exhausted at %u descriptors", m_cbvSrvUavHeapOffset);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE handle = m_shaderVisibleCbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += m_cbvSrvUavHeapOffset * m_cbvSrvUavDescSize;
-    m_cbvSrvUavHeapOffset++;
-    m_descriptorsTaken++;
+    offset = m_cbvSrvUavHeapOffset;
+    D3D12_CPU_DESCRIPTOR_HANDLE handle;
+    handle.ptr = m_cbvSrvUavCpuStart.ptr + SIZE_T(offset) * m_cbvSrvUavDescSize;
+    m_cbvSrvUavHeapOffset += count;
+    m_descriptorsTaken += count;
     return handle;
+  }
+
+  uint32_t D3D12BackendContext::allocateShaderVisibleTable(uint32_t count, D3D12_CPU_DESCRIPTOR_HANDLE& cpuStart,
+                                                           D3D12_GPU_DESCRIPTOR_HANDLE& gpuStart) {
+    const uint32_t perLine = m_descriptorsPerLine;
+    if (perLine > 1) {
+      // Single descriptors taken elsewhere leave the offset within a line:
+      // the rest of that line stays unused.
+      const SIZE_T address = m_cbvSrvUavCpuStart.ptr + SIZE_T(m_cbvSrvUavHeapOffset) * m_cbvSrvUavDescSize;
+      const uint32_t skip = uint32_t((64 - (address & 63)) & 63) / m_cbvSrvUavDescSize;
+      m_cbvSrvUavHeapOffset += skip;
+      m_descriptorsTaken += skip;
+      count = (count + perLine - 1) / perLine * perLine;
+    }
+    uint32_t offset;
+    cpuStart = allocateShaderVisibleRange(count, offset);
+    gpuStart.ptr = m_cbvSrvUavGpuStart.ptr + uint64_t(offset) * m_cbvSrvUavDescSize;
+    return count;
   }
 
   void D3D12BackendContext::initSamplerTables() {
@@ -10340,7 +10278,9 @@ namespace dxup::d3d12 {
     nullDesc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     nullDesc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     nullDesc.MaxLOD = D3D12_FLOAT32_MAX;
-    m_device->getDevice()->CreateSampler(&nullDesc, m_shaderVisibleSamplerHeap->GetCPUDescriptorHandleForHeapStart());
+    m_samplerCpuStart = m_shaderVisibleSamplerHeap->GetCPUDescriptorHandleForHeapStart();
+    m_samplerGpuStart = m_shaderVisibleSamplerHeap->GetGPUDescriptorHandleForHeapStart();
+    m_device->getDevice()->CreateSampler(&nullDesc, m_samplerCpuStart);
     m_freeSamplerRanges.clear();
     m_freeSamplerRanges[1] = kShaderVisibleSamplerHeapSize - 1;
     m_freeSamplerCount = kShaderVisibleSamplerHeapSize - 1;
@@ -10370,7 +10310,7 @@ namespace dxup::d3d12 {
       for (uint32_t slot = 0; match && slot < count; slot++)
         match = table.handles[slot].ptr == handles[slot].ptr && table.versions[slot] == versions[slot];
       if (match) {
-        if (perfStatsEnabled() && !m_copyOnly)
+        if (m_perfStatsEnabled && !m_copyOnly)
           m_perfIntervalDescriptorCacheHits++;
         return use(table);
       }
@@ -10385,13 +10325,12 @@ namespace dxup::d3d12 {
     }
 
     auto* device = m_device->getDevice();
-    const D3D12_CPU_DESCRIPTOR_HANDLE start = m_shaderVisibleSamplerHeap->GetCPUDescriptorHandleForHeapStart();
     for (uint32_t slot = 0; slot < count; slot++) {
       D3D12_CPU_DESCRIPTOR_HANDLE dst;
-      dst.ptr = start.ptr + uint64_t(offset + slot) * m_samplerDescSize;
+      dst.ptr = m_samplerCpuStart.ptr + SIZE_T(offset + slot) * m_samplerDescSize;
       device->CopyDescriptorsSimple(1, dst, handles[slot], D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     }
-    if (perfStatsEnabled() && !m_copyOnly)
+    if (m_perfStatsEnabled && !m_copyOnly)
       m_perfIntervalDescriptorCopies += count;
 
     uint32_t id;
@@ -10500,21 +10439,18 @@ namespace dxup::d3d12 {
 #endif
   }
 
-  void D3D12BackendContext::ensureDescriptorHeapSpace() {
+  void D3D12BackendContext::makeDescriptorHeapSpace() {
     // Worst case per draw: CBV 70 + SRV 640 + UAV 320 = 1030, Sampler 80
     // Flush mid-frame if heaps are too full to avoid out-of-bounds descriptors.
-    constexpr uint32_t kCbvSrvUavReserve = kCbvSrvUavDescriptorReserve;
-    // Called for most draws: the usual case without a hitch scope (its
-    // check and destructor were 2 % of the worker in draw-heavy work).
-    if (m_samplerDescriptorsInBatch <= kShaderVisibleSamplerHeapSize / 2
-     && m_cbvSrvUavHeapOffset + kCbvSrvUavReserve < cbvSrvUavPartitionEnd())
-      return;
+    // The usual case returned in ensureDescriptorHeapSpace, without a hitch
+    // scope (its check and destructor were 2 % of the worker in draw-heavy
+    // work).
     HitchScope hitch("backend ensureDescriptorHeapSpace");
     // Sampler tables of the open command list stay until it completes:
     // submit it before they could fill the heap.
     if (m_samplerDescriptorsInBatch > kShaderVisibleSamplerHeapSize / 2)
       flush();
-    if (m_cbvSrvUavHeapOffset + kCbvSrvUavReserve >= cbvSrvUavPartitionEnd()) {
+    if (m_cbvSrvUavHeapOffset >= m_cbvSrvUavSpaceLimit) {
       if (m_perfStatsEnabled && !m_copyOnly)
         m_perfIntervalDescriptorFlushes++;
       // Moving on to the next partition is routine, many times a second in
