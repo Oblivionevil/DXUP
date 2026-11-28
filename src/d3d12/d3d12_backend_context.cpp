@@ -2676,10 +2676,17 @@ namespace dxup::d3d12 {
     // them completed. Kena waits for its queries every frame; at the end of
     // the frame's command list that took the GPU's whole frame and drained
     // the GPU meanwhile (101 -> 124 fps, frames 7-9 ms instead of 3/16 ms).
+    // Not at every pass change though: while the GPU still works on the
+    // lists before, a short list behind them gains little and costs a
+    // submission; the queries wait for a pass change with the GPU idle or
+    // kOcclusionSubmitMinDraws draws recorded (the counter stays until the
+    // next submission, so a later pass change checks again).
     const void* passTargetKey = effectiveCount && rtvs[0] ? static_cast<const void*>(rtvs[0]) : dsv;
     if (passTargetKey != m_passTargetKey) {
       m_passTargetKey = passTargetKey;
-      if (m_occlusionEndsSinceFlush && !m_copyOnly)
+      if (m_occlusionEndsSinceFlush && !m_copyOnly
+       && (m_drawOpsSinceFlush >= kOcclusionSubmitMinDraws
+        || !m_fence || m_fence->GetCompletedValue() >= m_lastSignaledFenceValue))
         flush();
     }
     if (m_gpuProfiler.enabled()) {
