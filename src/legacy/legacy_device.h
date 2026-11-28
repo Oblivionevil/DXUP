@@ -653,7 +653,9 @@ namespace dxup::legacy {
     HRESULT (WINAPI* m_createSampler)(IUnknown*, const D3D11_SAMPLER_DESC*, ID3D11SamplerState**) = nullptr;
     // DXUP's D3D11 (DXUPWriteBuffer): dynamic buffers written into their mapped memory.
     HRESULT (WINAPI* m_writeBuffer)(ID3D11DeviceContext*, ID3D11Buffer*, UINT, const void*, UINT) = nullptr;
-    // On the D3D12 backend itself: WRITE_DISCARD and the write in one call.
+    // DXUPWriteBufferDiscard (the D3D12 backend itself; DXUP's d3d11.dll
+    // once it exports it): WRITE_DISCARD and the write in one call. A null
+    // buffer answers S_OK (the probe).
     HRESULT (WINAPI* m_writeBufferDiscard)(ID3D11DeviceContext*, ID3D11Buffer*, UINT, const void*, UINT) = nullptr;
     // DXUPWriteBufferWith: DXUP's D3D11 worker thread keeps a copy of each stage's
     // float constants (WorkerConstants, its own after creation) and writes

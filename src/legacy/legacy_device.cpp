@@ -2277,6 +2277,12 @@ namespace dxup::legacy {
       if (m_writeBuffer && FAILED(m_writeBuffer(m_context.get(), nullptr, 0, nullptr, 0)))
         m_writeBuffer = nullptr;
       if (m_writeBuffer) {
+        // WRITE_DISCARD and the write in one call, where DXUP's D3D11 has it
+        // (else Map, Unmap and DXUPWriteBuffer).
+        m_writeBufferDiscard = reinterpret_cast<decltype(m_writeBufferDiscard)>(
+          GetProcAddress(m_d3d11Module, "DXUPWriteBufferDiscard"));
+        if (m_writeBufferDiscard && FAILED(m_writeBufferDiscard(m_context.get(), nullptr, 0, nullptr, 0)))
+          m_writeBufferDiscard = nullptr;
         m_writeBufferWith = reinterpret_cast<decltype(m_writeBufferWith)>(GetProcAddress(m_d3d11Module, "DXUPWriteBufferWith"));
         if (m_writeBufferWith)
           for (WorkerConstants*& constants : m_workerConstants)

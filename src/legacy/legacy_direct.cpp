@@ -3996,7 +3996,9 @@ namespace dxup::legacy {
 
   HRESULT WINAPI directWriteBufferDiscard(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, const void* data,
                                           UINT size) {
-    if (!buffer || !data)
+    if (!buffer)
+      return S_OK;
+    if (!data)
       return E_INVALIDARG;
     return static_cast<DirectContext*>(context)->writeBufferDiscard(static_cast<DirectBuffer*>(buffer), offset, data, size);
   }
