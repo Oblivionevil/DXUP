@@ -75,6 +75,7 @@ namespace Dxup.Tests
             game.Settings.UpscalerInject = true;
             game.Settings.SpatialUpscale = true;
             game.Settings.RenderScale = 75;
+            game.Settings.SdrGamma = 2.2f;
             game.Settings.Adapter = "intel(r) uhd graphics 770";
             game.Settings.SpoofVendor = "amd";
             game.Settings.SpatialSharpness = 0.5f;
@@ -107,7 +108,7 @@ namespace Dxup.Tests
                && !back.Settings.LowLatency && back.Settings.MaxFrameRate == 224.5f && back.Settings.FrameLimiterLatency
                && back.Settings.AsyncShaders && !back.Settings.ShaderPrecompile && back.Settings.Upscaler == "xess"
                && back.Settings.UpscalerAuto && back.Settings.UpscalerInject && back.Settings.SpatialUpscale
-               && back.Settings.RenderScale == 75 && back.Settings.Adapter == "intel(r) uhd graphics 770"
+               && back.Settings.RenderScale == 75 && back.Settings.SdrGamma == 2.2f && back.Settings.Adapter == "intel(r) uhd graphics 770"
                && back.Settings.SpoofVendor == "amd" && !back.Settings.SyncInterval.HasValue && !back.Settings.MsaaScopeAll,
                 "games.cfg keeps the settings");
             var more = back.Settings;
@@ -122,7 +123,7 @@ namespace Dxup.Tests
             Check(text.Contains("d3d11.sgssaa = alpha") && text.Contains("dxgi.maxFrameLatency = 1") && text.Contains("d3d11.asyncShaders = true")
                && text.Contains("dxgi.lowLatency = false") && text.Contains("dxgi.maxFrameRate = 224.5") && text.Contains("dxgi.frameLimiter = latency")
                && text.Contains("d3d11.upscaler = xess") && text.Contains("d3d11.upscalerAuto = true")
-               && text.Contains("dxgi.upscale = spatial") && text.Contains("dxgi.renderScale = 0.75")
+               && text.Contains("dxgi.upscale = spatial") && text.Contains("dxgi.renderScale = 0.75") && text.Contains("dxgi.sdrGamma = 2.2")
                && text.Contains("dxgi.spoofVendor = amd") && text.Contains("dxgi.upscaleSharpness = 0.5")
                && text.Contains("dxgi.customVendorId = 10de") && text.Contains("dxgi.customDeviceDesc = NVIDIA GeForce RTX 4090")
                && text.Contains("dxgi.directBackBuffer = false") && text.Contains("d3d9.floatEmulation = strict")
@@ -561,6 +562,8 @@ namespace Dxup.Tests
                && oddText.Contains("d3d11.samplerLodBias = -0.333"), "values beyond the lists are written as read: " + oddText);
             var scale = GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.renderScale = 0.8\n")[0].Settings;
             Check(scale.RenderScale == 80.0, "render scale 0.8 is 80 %");
+            Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sdrGamma = srgb\n")[0].Settings.SdrGamma == null
+               && GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sdrGamma = 2.4\n")[0].Settings.SdrGamma == 2.4f, "sdrGamma srgb is Windows' curve, 2.4 is 2.4");
 
             // Characters paths cannot hold: the entry stays, flagged.
             var bad = GamesConfig.Parse("[game]\ndir = C:\\Games\\\"Bad|<Name>\nexe = game.exe\nenabled = true\n");

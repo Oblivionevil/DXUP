@@ -102,6 +102,9 @@ namespace Dxup.Manager
             SetOptions(RenderScaleBox, value => ((double)value).ToString("0.##", CultureInfo.CurrentCulture) + " %",
                 new Option(Loc.T("OptOff"), null), new Option("90 %", 90.0), new Option("75 %", 75.0), new Option("67 %", 67.0),
                 new Option("50 %", 50.0));
+            SetOptions(SdrGammaBox, value => ((float)value).ToString("0.0#", CultureInfo.CurrentCulture),
+                new Option(Loc.T("OptSdrGammaWindows"), null), new Option("2.0", 2.0f), new Option("2.2", 2.2f), new Option("2.4", 2.4f),
+                new Option("2.6", 2.6f));
             AdapterBox.ItemsSource = AdapterOptions(null);
             SetOptions(SpoofBox, plain,
                 new Option(Loc.T("OptRealGpu"), null), new Option("NVIDIA", "nvidia"), new Option("AMD", "amd"),
@@ -300,6 +303,7 @@ namespace Dxup.Manager
             UpscalerInjectBox.IsChecked = settings.UpscalerInject;
             SpatialBox.IsChecked = settings.SpatialUpscale;
             Select(RenderScaleBox, settings.RenderScale);
+            Select(SdrGammaBox, settings.SdrGamma);
             if (!string.IsNullOrEmpty(settings.Adapter) && !((List<Option>)AdapterBox.ItemsSource).Exists(o => Equals(o.Value, settings.Adapter)))
                 AdapterBox.ItemsSource = AdapterOptions(settings.Adapter);
             Select(AdapterBox, settings.Adapter);
@@ -655,6 +659,7 @@ namespace Dxup.Manager
             settings.UpscalerInject = UpscalerInjectBox.IsChecked == true;
             settings.SpatialUpscale = SpatialBox.IsChecked == true;
             settings.RenderScale = (RenderScaleBox.SelectedItem as Option)?.Value as double?;
+            settings.SdrGamma = (SdrGammaBox.SelectedItem as Option)?.Value as float?;
             settings.Adapter = Value<string>(AdapterBox);
             settings.SpoofVendor = Value<string>(SpoofBox);
             // Ids DXUP cannot read are left out (the box shows what is kept).

@@ -351,6 +351,11 @@ namespace dxup::d3d12 {
     // dxup.conf dxgi.upscale: src (single-sampled) scaled up to fill dst,
     // then sharpened (sharpness 0-1, 0 off); dst ends in COPY_DEST.
     bool scaleImage(IBackendImage* dst, IBackendImage* src, float sharpness);
+    // dxup.conf dxgi.sdrGamma: src (single-sampled, the size of dst) drawn
+    // into dst of another format; with gamma above 0 its sRGB-encoded values
+    // are re-encoded so that the sRGB curve the system applies shows them
+    // with that gamma. dst ends in COPY_DEST.
+    bool convertImage(IBackendImage* dst, IBackendImage* src, float gamma);
 #endif
     void upsampleImage(IBackendImage* dst, IBackendImage* src, DXGI_FORMAT format, DXGI_FORMAT readFormat) override;
     void resolveSampleZero(IBackendImage* dst, IBackendImage* src, DXGI_FORMAT format, DXGI_FORMAT readFormat) override;
@@ -1237,8 +1242,9 @@ namespace dxup::d3d12 {
     bool ensureUpscaleTextures(uint32_t width, uint32_t height);
     // Everything a foreign library may have changed on the command list.
     void restoreAfterForeignCommands();
-    // scaleImage: pass 0 scales, pass 1 sharpens (d3d12_backend_scale.cpp).
-    ComPtr<ID3DBlob> m_scalePassPs[2];
+    // scaleImage: pass 0 scales, pass 1 sharpens; convertImage: pass 2
+    // (d3d12_backend_scale.cpp).
+    ComPtr<ID3DBlob> m_scalePassPs[3];
     std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> m_scalePsoCache;
     Rc<IBackendImage> m_scaleIntermediate;
     ID3D12PipelineState* getOrCreateScalePso(uint32_t pass, DXGI_FORMAT format);

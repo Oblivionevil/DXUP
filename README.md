@@ -63,6 +63,7 @@ dxgi.lowLatency = false        # default true: less input lag, the next frame wa
 dxgi.maxFrameRate = 225        # frames per second at most (a limit of DXUP's own, no RTSS needed)
 dxgi.frameLimiter = smooth     # smooth: even frame times, a frame more latency; latency: least input lag
 dxgi.renderScale = 0.75        # render at this share of the resolution, scaled up by DXUP
+dxgi.sdrGamma = 2.2            # with Windows HDR on, SDR games show with this gamma instead of the sRGB curve
 dxgi.upscale = spatial         # scale a back buffer smaller than the window with DXUP's filter
 dxgi.spoofVendor = nvidia      # the game sees an NVIDIA, AMD or Intel GPU; DXUP renders on the real one
 d3d9.shaderCompiler = fxc      # Direct3D 7-9 shaders through Microsoft's HLSL compiler, not DXUP's

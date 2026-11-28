@@ -402,7 +402,7 @@ float4 main(PSIn i) : SV_Target {
       MEMORY_BASIC_INFORMATION info = {};
       if (!VirtualQuery(base + offset, &info, sizeof(info)) || !info.RegionSize)
         break;
-      const size_t end = std::min(size, size_t(static_cast<const uint8_t*>(info.BaseAddress) - base) + info.RegionSize);
+      const size_t end = std::min(size, size_t(static_cast<const uint8_t*>(info.BaseAddress) - base) + size_t(info.RegionSize));
       if (info.State == MEM_COMMIT && (info.Protect & kReadable) && !(info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
         const uint8_t* a = base + offset;
         const uint8_t* b = base + end;

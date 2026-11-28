@@ -52,6 +52,11 @@ namespace dxup {
   //                                  and renders at that size; DXUP scales
   //                                  them up at Present (as dxgi.upscale)
   //   dxgi.syncInterval = 0          force VSync off (0) or on (1-4)
+  //   dxgi.sdrGamma = 2.2            with Windows HDR on, the picture of an SDR
+  //                                  game shows with this gamma instead of
+  //                                  the sRGB curve Windows assumes (darker
+  //                                  shadows, as on an SDR monitor); "srgb"
+  //                                  (default) leaves it to Windows
   //   dxgi.directBackBuffer = false  the application draws into a copy of
   //                                  the back buffer that DXUP copies at
   //                                  Present (default: into the real buffer)
@@ -176,6 +181,9 @@ namespace dxup {
     float    spatialSharpness = 0.2f;
     // The share of the asked size the application's back buffers get (1: all).
     float    renderScale      = 1.0f;
+    // dxgi.sdrGamma: the gamma an SDR game's picture is shown with while the
+    // monitor runs in HDR (0: the sRGB curve, as Windows maps it).
+    float    sdrGamma         = 0.0f;
     // Draws and dispatches of the same pipeline in a row write the same
     // unordered access views without barriers between them, as in NVIDIA's
     // and AMD's UAV overlap extensions that games use natively (d3d11.

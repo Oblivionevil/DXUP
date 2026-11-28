@@ -63,6 +63,9 @@
   <sys:String x:Key="SpoofVendor">Report GPU as</sys:String>
   <sys:String x:Key="SpoofVendorHint">The game sees a GPU of this maker (name, ids, driver version) while DXUP keeps rendering on the real one. For games that refuse a GPU or take other paths per maker.</sys:String>
   <sys:String x:Key="OptRealGpu">Real GPU</sys:String>
+  <sys:String x:Key="SdrGamma">Gamma with HDR</sys:String>
+  <sys:String x:Key="SdrGammaHint">With Windows HDR on, Windows shows SDR games through the sRGB curve: dark areas look brighter and flatter than on an SDR monitor. With 2.2 or 2.4, DXUP shows the picture with that gamma curve. Without HDR nothing changes.</sys:String>
+  <sys:String x:Key="OptSdrGammaWindows">Windows (sRGB)</sys:String>
   <sys:String x:Key="RenderScale">Render resolution</sys:String>
   <sys:String x:Key="RenderScaleHint">The game renders at this share of the resolution, DXUP scales up. Only for games that take their size from the swap chain.</sys:String>
   <sys:String x:Key="AppliesNextStart">Changes are saved right away and apply the next time the game starts.</sys:String>

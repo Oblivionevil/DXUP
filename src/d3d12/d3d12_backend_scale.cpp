@@ -76,6 +76,22 @@ namespace dxup::d3d12 {
       "  return float4(saturate(result), c.a);\n"
       "}\n";
 
+    // dxgi.sdrGamma: Windows shows an SDR picture on an HDR monitor through
+    // the piecewise sRGB curve; an SDR monitor (and what games are made on)
+    // follows a pure power curve, darker near black. The value v' whose sRGB
+    // decoding is v to the power gamma shows v as that monitor would.
+    const char kConvertShader[] =
+      "Texture2D<float4> src : register(t0);\n"
+      "cbuffer Constants : register(b0) { float gamma; };\n"
+      "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+      "  float4 c = src.Load(int3(int2(pos.xy), 0));\n"
+      "  if (gamma > 0.0f) {\n"
+      "    const float3 l = pow(saturate(c.rgb), gamma);\n"
+      "    c.rgb = l <= 0.0031308f ? l * 12.92f : 1.055f * pow(l, 1.0f / 2.4f) - 0.055f;\n"
+      "  }\n"
+      "  return c;\n"
+      "}\n";
+
     DXGI_FORMAT unormOf(DXGI_FORMAT format) {
       switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -99,9 +115,9 @@ namespace dxup::d3d12 {
     auto it = m_scalePsoCache.find(key);
     if (it != m_scalePsoCache.end())
       return it->second.Get();
-    ComPtr<ID3DBlob>& blob = m_scalePassPs[pass & 1];
+    ComPtr<ID3DBlob>& blob = m_scalePassPs[pass < 3 ? pass : 0];
     if (!blob) {
-      const char* source = pass ? kSharpenShader : kScaleShader;
+      const char* source = pass == 2 ? kConvertShader : pass ? kSharpenShader : kScaleShader;
       ComPtr<ID3DBlob> errors;
       const HRESULT hr = D3DCompile(source, strlen(source), "scale_pass_ps", nullptr, nullptr, "main", "ps_5_0",
         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob.ReleaseAndGetAddressOf(), errors.ReleaseAndGetAddressOf());
@@ -258,6 +274,39 @@ namespace dxup::d3d12 {
     return true;
 #else
     (void)dstImage; (void)srcImage; (void)sharpness;
+    return false;
+#endif
+  }
+
+  bool D3D12BackendContext::convertImage(IBackendImage* dstImage, IBackendImage* srcImage, float gamma) {
+#ifdef _WIN32
+    ContextLock ctxLock(*this);
+    auto* dst = static_cast<D3D12BackendImage*>(dstImage);
+    auto* src = static_cast<D3D12BackendImage*>(srcImage);
+    if (!dst || !src || m_deviceRemoved || src->getDesc().sampleCount > 1)
+      return false;
+    initMipGenResources();
+    if (!m_mipGenRootSignature)
+      return false;
+    // Values as stored: sRGB formats read through their UNORM views.
+    const DXGI_FORMAT dstFormat = unormOf(dst->getDesc().format);
+    const DXGI_FORMAT srcFormat = unormOf(src->getDesc().format);
+    ID3D12PipelineState* pso = getOrCreateScalePso(2, dstFormat);
+    if (!pso)
+      return false;
+    ensureDescriptorHeapSpace();
+    if (m_gpuProfiler.capturing())
+      m_gpuProfiler.onInternal(m_cmdList.raw(), "sdr gamma", dst->getResource(), dstFormat);
+    uint32_t bits;
+    std::memcpy(&bits, &gamma, sizeof(bits));
+    drawScalePass(pso, dst, dstFormat, src, srcFormat, bits);
+    transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    flushBarriers();
+    restoreAfterInternalPass();
+    m_copyOpsSinceFlush++;
+    return true;
+#else
+    (void)dstImage; (void)srcImage; (void)gamma;
     return false;
 #endif
   }

@@ -28,6 +28,7 @@ namespace Dxup.Shared
         public bool UpscalerInject;      // DXUP's own temporal anti-aliasing for games without TAA
         public bool SpatialUpscale;      // scale a back buffer smaller than the window up at Present
         public double? RenderScale;      // percent of the asked back buffer size (33-99.99), null = all
+        public float? SdrGamma;          // gamma of an SDR picture while Windows runs the monitor in HDR; null = Windows' sRGB curve
         public string Adapter;           // part of the GPU's name in lower case, "warp"; null = the game's choice
         public string SpoofVendor;       // nvidia, amd, intel: the GPU the game sees; null = the real one
         public float? SpatialSharpness;  // sharpening of DXUP's upscale at Present (0-1); null = DXUP's 0.2
@@ -138,6 +139,11 @@ namespace Dxup.Shared
                         default: LazyTargets = null; break;
                     }
                     return true;
+                case "dxgi.sdrgamma":
+                    float? gamma = ParseFloat(value);
+                    // As DXUP reads it: 1-3, anything else (srgb, off) is Windows' curve.
+                    SdrGamma = gamma.HasValue && gamma.Value >= 1.0f ? (float?)Math.Min(gamma.Value, 3.0f) : null;
+                    return true;
                 case "dxgi.renderscale":
                     float? scale = ParseFloat(value);
                     // As DXUP reads it (at least 0.33), to a hundredth of a percent.
@@ -170,6 +176,7 @@ namespace Dxup.Shared
             if (SpatialUpscale) yield return Entry("dxgi.upscale", "spatial");
             if (RenderScale.HasValue && RenderScale.Value < 100)
                 yield return Entry("dxgi.renderScale", (RenderScale.Value / 100.0).ToString("0.######", CultureInfo.InvariantCulture));
+            if (SdrGamma.HasValue) yield return Entry("dxgi.sdrGamma", SdrGamma.Value.ToString("0.0#", CultureInfo.InvariantCulture));
             if (!string.IsNullOrEmpty(Adapter)) yield return Entry("dxgi.adapter", Adapter);
             if (!string.IsNullOrEmpty(SpoofVendor)) yield return Entry("dxgi.spoofVendor", SpoofVendor);
             if (SpatialSharpness.HasValue)

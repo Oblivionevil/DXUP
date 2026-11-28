@@ -752,6 +752,20 @@ namespace dxup {
     }
   }
 
+  // The real swap chain's format for the application's. With dxgi.sdrGamma
+  // (an SDR picture shown with another gamma while the monitor runs in HDR)
+  // 8-bit buffers get 10-bit ones: DXUP draws the proxy into them at Present
+  // with the gamma re-encoding, which 8 bits would round to fewer distinct
+  // shades near black. Composed in HDR, Windows takes 10-bit buffers as it
+  // does 8-bit ones (gamma 2.2 encoded, BT.709 primaries).
+  inline DXGI_FORMAT realBufferFormat(DXGI_FORMAT format) {
+    const DXGI_FORMAT flip = flipModelFormat(format);
+    if (UserOverrides::get().sdrGamma > 0.0f
+     && (flip == DXGI_FORMAT_R8G8B8A8_UNORM || flip == DXGI_FORMAT_B8G8R8A8_UNORM))
+      return DXGI_FORMAT_R10G10B10A2_UNORM;
+    return flip;
+  }
+
   inline bool isSrgbFormat(DXGI_FORMAT format) {
     return format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   }
@@ -886,6 +900,7 @@ namespace dxup {
       releaseBackBufferReferences();
       m_proxyBackendImage = nullptr;
       m_resolveImage = nullptr;
+      m_gammaImage = nullptr;
       m_backBufferBackendImages.clear();
       m_proxyRenderTarget.Reset();
       m_backBufferTextures.clear();
@@ -1014,7 +1029,7 @@ namespace dxup {
         // Scaled up at Present, the real buffers have another size; drawn
         // into directly, buffer 0 is always the next one: every buffer the
         // application asks for is the one it draws into.
-        if ((Buffer == 0 || m_appWidth || m_direct) && m_proxyRenderTarget) {
+        if ((Buffer == 0 || m_appWidth || m_direct || promotedBuffers()) && m_proxyRenderTarget) {
           IUnknown* tex = m_proxyRenderTarget.Get();
           tex->AddRef();
           *ppSurface = tex;
@@ -1034,7 +1049,7 @@ namespace dxup {
       }
 
       // Other interfaces (IDXGISurface, IDXGIResource) of the same buffers.
-      if ((Buffer == 0 || m_appWidth || m_direct) && m_proxyRenderTarget)
+      if ((Buffer == 0 || m_appWidth || m_direct || promotedBuffers()) && m_proxyRenderTarget)
         return m_proxyRenderTarget->QueryInterface(riid, ppSurface);
       if (Buffer < m_backBufferTextures.size() && m_backBufferTextures[Buffer])
         return m_backBufferTextures[Buffer]->QueryInterface(riid, ppSurface);
@@ -1191,12 +1206,13 @@ namespace dxup {
       m_proxyRenderTarget.Reset();
       m_proxyBackendImage = nullptr;
       m_resolveImage = nullptr;
+      m_gammaImage = nullptr;
       releaseBackBufferReferences();
 
       const ApplicationBuffers previous = beginResize(NewFormat);
       chooseRealSize(Width, Height);
       HRESULT hr = m_realSwapChain->ResizeBuffers(
-        flipModelBufferCount(BufferCount), Width, Height, flipModelFormat(NewFormat), resizeFlags(SwapChainFlags));
+        flipModelBufferCount(BufferCount), Width, Height, realBufferFormat(NewFormat), resizeFlags(SwapChainFlags));
       endResize(hr, previous, BufferCount, SwapChainFlags);
       if (SUCCEEDED(hr)) {
         noteBackBufferSize();
@@ -1481,6 +1497,7 @@ namespace dxup {
       m_proxyRenderTarget.Reset();
       m_proxyBackendImage = nullptr;
       m_resolveImage = nullptr;
+      m_gammaImage = nullptr;
       releaseBackBufferReferences();
       const ApplicationBuffers previous = beginResize(Format);
       chooseRealSize(Width, Height);
@@ -1501,7 +1518,7 @@ namespace dxup {
         flipModelBufferCount(BufferCount),
         Width,
         Height,
-        flipModelFormat(Format),
+        realBufferFormat(Format),
         resizeFlags(SwapChainFlags),
         pCreationNodeMask,
         ppPresentQueue);
@@ -1560,6 +1577,15 @@ namespace dxup {
     uint32_t                     m_windowSizePresents = 0;
     IBackendImage*               m_proxyBackendImage = nullptr;
     Rc<IBackendImage>            m_resolveImage;
+    // dxgi.sdrGamma with dxgi.upscale: the scaled picture before its gamma
+    // re-encoding into the real buffer.
+    Rc<IBackendImage>            m_gammaImage;
+    // The gamma Present re-encodes with (0: none, the monitor runs in SDR),
+    // and what it is worked out from (noteHdrOutput).
+    std::atomic<float>           m_presentGamma{ 0.0f };
+    ComPtr<IDXGIFactory1>        m_hdrFactory;
+    HMONITOR                     m_hdrMonitor = nullptr;
+    bool                         m_hdrOutput = false;
     // Drawn into directly (dxgi.directBackBuffer): the proxy's image is the
     // real buffer Present shows next, one of these (createDirectBackBuffer).
     std::atomic<bool>            m_direct{ false };
@@ -1845,6 +1871,8 @@ namespace dxup {
         m_immediateContext->NoteFramePresented();
       if (!(++m_windowSizePresents & 127))
         noteWindowSize();
+      if ((m_windowSizePresents & 127) == 1)
+        noteHdrOutput();
       // Like a native driver thread, the worker copies, submits and
       // presents the frame while the application goes on with the next;
       // applyFrameLatency keeps it at most a frame ahead of the worker.
@@ -2039,6 +2067,71 @@ namespace dxup {
       m_glitches.detect(m_d3d11Device, backBuffer.Get(), present, m_immediateContext ? m_immediateContext->DrawHistoryOrNull() : nullptr);
     }
 
+    // The application's buffers are 8-bit, the real ones 10-bit (realBufferFormat).
+    bool promotedBuffers() const {
+      return m_appFormat != DXGI_FORMAT_UNKNOWN && realBufferFormat(m_appFormat) != flipModelFormat(m_appFormat);
+    }
+
+    // dxgi.sdrGamma: whether the monitor of the window runs in HDR, so that
+    // Windows shows the SDR picture through the sRGB curve. An output's
+    // color space is the one of when its factory was made: a new factory
+    // when the displays changed (HDR switched on or off).
+    void noteHdrOutput() {
+      const float gamma = UserOverrides::get().sdrGamma;
+      HWND window = nullptr;
+      if (gamma <= 0.0f || !m_realSwapChain || FAILED(m_realSwapChain->GetHwnd(&window)) || !window)
+        return;
+      if (m_hdrFactory && !m_hdrFactory->IsCurrent()) {
+        m_hdrFactory.Reset();
+        m_hdrMonitor = nullptr;
+      }
+      if (!m_hdrFactory) {
+        wchar_t path[MAX_PATH] = {};
+        if (GetSystemDirectoryW(path, MAX_PATH) && wcscat_s(path, L"\\dxgi.dll") == 0) {
+          using CreateFactory1 = HRESULT (WINAPI*)(REFIID, void**);
+          HMODULE dxgi = GetModuleHandleW(path);
+          auto create = dxgi ? reinterpret_cast<CreateFactory1>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+          if (create)
+            create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(m_hdrFactory.GetAddressOf()));
+        }
+        if (!m_hdrFactory)
+          return;
+      }
+      const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+      if (monitor != m_hdrMonitor) {
+        // Tests take any monitor as one in HDR (sdr_gamma).
+        static const bool forced = GetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr, 0) != 0;
+        bool hdr = forced;
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT a = 0; m_hdrFactory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf()) == S_OK; a++) {
+          ComPtr<IDXGIOutput> output;
+          for (UINT o = 0; adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf()) == S_OK; o++) {
+            ComPtr<IDXGIOutput6> output6;
+            DXGI_OUTPUT_DESC1 desc = {};
+            if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
+              hdr = forced || desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+          }
+        }
+        logMessage(LogLevel::Info, "dxgi.sdrGamma %.2f: monitor %s HDR, %s", double(gamma), hdr ? "in" : "not in",
+          hdr && promotedBuffers() ? "the picture is re-encoded" : "no re-encoding");
+        m_hdrMonitor = monitor;
+        m_hdrOutput = hdr;
+      }
+      m_presentGamma.store(m_hdrOutput ? gamma : 0.0f, std::memory_order_relaxed);
+    }
+
+    // The proxy (single-sampled now) drawn into the real buffer of another
+    // format, gamma re-encoded while the monitor runs in HDR.
+    void convertIntoBuffer(IBackendContext* backendContext, IBackendImage* presentImage, IBackendImage* source) {
+      auto* d3d12Context = static_cast<d3d12::D3D12BackendContext*>(backendContext);
+      if (!d3d12Context->convertImage(presentImage, source, m_presentGamma.load(std::memory_order_relaxed))) {
+        static bool warned = false;
+        if (!warned)
+          logMessage(LogLevel::Warn, "dxgi.sdrGamma: drawing the back buffer into the swap chain's failed");
+        warned = true;
+      }
+    }
+
     void preparePresent(IBackendContext* backendContext) {
       waitForBackBuffer(backendContext);
       UINT backBufferIndex = m_realSwapChain->GetCurrentBackBufferIndex();
@@ -2063,12 +2156,43 @@ namespace dxup {
           source = m_resolveImage.get();
         }
         auto* d3d12Context = static_cast<d3d12::D3D12BackendContext*>(backendContext);
-        if (!d3d12Context->scaleImage(presentImage, source, UserOverrides::get().spatialSharpness)) {
+        // dxgi.sdrGamma: scaled into a picture of the real size first.
+        IBackendImage* scaled = presentImage;
+        if (promotedBuffers()) {
+          const auto& realDesc = presentImage->getDesc();
+          if (!m_gammaImage || m_gammaImage->getDesc().width != realDesc.width || m_gammaImage->getDesc().height != realDesc.height) {
+            ImageDesc desc = {};
+            desc.type = ImageType::Tex2D;
+            desc.width = realDesc.width;
+            desc.height = realDesc.height;
+            desc.depth = 1;
+            desc.mipLevels = 1;
+            desc.arraySize = 1;
+            desc.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            desc.sampleCount = 1;
+            desc.bindFlags = BindFlags::RenderTarget | BindFlags::ShaderResource;
+            m_gammaImage = m_d3d11Device->GetBackend()->createImage(desc);
+          }
+          if (m_gammaImage)
+            scaled = m_gammaImage.get();
+        }
+        if (!d3d12Context->scaleImage(scaled, source, UserOverrides::get().spatialSharpness)) {
           static bool warned = false;
           if (!warned)
             logMessage(LogLevel::Warn, "dxgi.upscale: scaling the back buffer failed");
           warned = true;
         }
+        if (scaled != presentImage)
+          convertIntoBuffer(backendContext, presentImage, scaled);
+      } else if (m_proxyBackendImage && presentImage && promotedBuffers()) {
+        // dxgi.sdrGamma: the 8-bit picture into the 10-bit buffer.
+        const auto& proxyDesc = m_proxyBackendImage->getDesc();
+        IBackendImage* source = m_proxyBackendImage;
+        if (proxyDesc.sampleCount > 1 && m_resolveImage) {
+          backendContext->resolveSubresource(m_resolveImage.get(), 0, m_proxyBackendImage, 0, proxyDesc.format);
+          source = m_resolveImage.get();
+        }
+        convertIntoBuffer(backendContext, presentImage, source);
       } else if (m_proxyBackendImage && presentImage) {
         const auto& proxyDesc = m_proxyBackendImage->getDesc();
         if (proxyDesc.sampleCount > 1) {
@@ -2660,7 +2784,7 @@ namespace dxup {
     DXGI_SWAP_CHAIN_DESC1 desc1 = {};
     desc1.Width       = pDesc->BufferDesc.Width;
     desc1.Height      = pDesc->BufferDesc.Height;
-    desc1.Format      = flipModelFormat(pDesc->BufferDesc.Format);
+    desc1.Format      = realBufferFormat(pDesc->BufferDesc.Format);
     desc1.Stereo      = FALSE;
     desc1.SampleDesc  = pDesc->SampleDesc;
     desc1.BufferUsage = pDesc->BufferUsage;
@@ -2760,7 +2884,7 @@ namespace dxup {
 
     // Apply D3D12-compatible fixups: flip model requires specific settings
     DXGI_SWAP_CHAIN_DESC1 fixedDesc = *pDesc;
-    fixedDesc.Format = flipModelFormat(pDesc->Format);
+    fixedDesc.Format = realBufferFormat(pDesc->Format);
     fixedDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     if (fixedDesc.BufferCount < 2)
       fixedDesc.BufferCount = 2;
@@ -2835,7 +2959,7 @@ namespace dxup {
 
     // Apply D3D12-compatible fixups
     DXGI_SWAP_CHAIN_DESC1 fixedDesc = *pDesc;
-    fixedDesc.Format = flipModelFormat(pDesc->Format);
+    fixedDesc.Format = realBufferFormat(pDesc->Format);
     fixedDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     if (fixedDesc.BufferCount < 2)
       fixedDesc.BufferCount = 2;

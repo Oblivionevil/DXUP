@@ -513,6 +513,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"forced_msaa_nan_samples", &Dx11TestApp::testForcedMsaaNanSamples},
         {"spatial_upscale", &Dx11TestApp::testSpatialUpscale},
         {"render_scale", &Dx11TestApp::testRenderScale},
+        {"sdr_gamma", &Dx11TestApp::testSdrGamma},
         {"glitch_report", &Dx11TestApp::testGlitchReport},
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
@@ -10055,6 +10056,22 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
     // share of the size it asks for (natively the size it asks for).
     bool testRenderScale(std::string& error) {
       return runChildWithConfig("dxgi.renderScale = 0.5\n", "--spatial-child scale", error);
+    }
+
+    // dxup.conf dxgi.sdrGamma: the application keeps its 8-bit buffers
+    // (description and buffer) and draws and presents as
+    // before, with the monitor taken as one in HDR (DXUP_TEST_FORCE_HDR), so
+    // that every Present re-encodes into the real 10-bit buffers; once on its
+    // own, once with dxgi.upscale scaling first.
+    bool testSdrGamma(std::string& error) {
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", "1");
+      bool passed = runChildWithConfig("dxgi.sdrGamma = 2.2\n", "--spatial-child gamma", error);
+      if (passed && !runChildWithConfig("dxgi.sdrGamma = 2.4\ndxgi.upscale = spatial\n", "--spatial-child gamma", error)) {
+        error = "with dxgi.upscale: " + error;
+        passed = false;
+      }
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr);
+      return passed;
     }
 
     // Glitch reports (with dxup_frame_dump.txt next to the DLL): a triangle
@@ -25322,7 +25339,7 @@ void main(uint2 id : SV_DispatchThreadID) {
   }
 
   // See testSpatialUpscale. Returns 0 or the failed check.
-  int runSpatialChild(bool renderScale) {
+  int runSpatialChild(bool renderScale, bool gamma = false) {
     // Under DXUP with dxgi.renderScale = 0.5, half the size asked for.
     const UINT divisor = renderScale && runsOnDxup() ? 2 : 1;
     WNDCLASSA windowClass = {};
@@ -25363,7 +25380,12 @@ void main(uint2 id : SV_DispatchThreadID) {
       if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf()))))
         return code + 1;
       buffer->GetDesc(&bufferDesc);
-      return bufferDesc.Width == width && bufferDesc.Height == height ? 0 : code + 2;
+      if (bufferDesc.Width != width || bufferDesc.Height != height)
+        return code + 2;
+      // dxgi.sdrGamma: the application's format, whatever the real buffers have.
+      if (gamma && (desc.BufferDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || bufferDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM))
+        return code + 3;
+      return 0;
     };
     // A triangle over the buffer each frame, with the same pipeline and its
     // constant buffer bound once: the draws after a scaled Present bind
@@ -26974,7 +26996,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)
     return runUpscalerAutoChild();
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)
-    return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0);
+    return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0, argc > 2 && std::strcmp(argv[2], "gamma") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--glitch-child") == 0)
     return runGlitchChild();
   if (argc > 1 && std::strcmp(argv[1], "--msaa-nan-child") == 0)
