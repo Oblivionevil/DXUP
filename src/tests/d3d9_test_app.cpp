@@ -26,6 +26,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -2463,6 +2464,83 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy * 0.8 
     return true;
   }
 
+  // Dynamic index buffers drawn in parts, the same part again, appended
+  // to (no-overwrite) and discarded with other indices at the same place:
+  // each draw reads the indices as they are then (16 and 32 bits).
+  bool sceneDynamicIndices(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    // Eight quads of four vertices each, 16 pixels apart.
+    TLVertex vertices[32];
+    const DWORD colors[8] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u, 0xffff00ffu, 0xff00ffffu, 0xffffffffu,
+                              0xff808080u };
+    for (UINT q = 0; q < 8; q++) {
+      const float x = float(q % 4) * 16.0f + 1.0f, y = float(q / 4) * 16.0f + 1.0f;
+      vertices[q * 4 + 0] = { x - 0.5f, y - 0.5f, 0.5f, 1.0f, colors[q] };
+      vertices[q * 4 + 1] = { x + 13.5f, y - 0.5f, 0.5f, 1.0f, colors[q] };
+      vertices[q * 4 + 2] = { x - 0.5f, y + 13.5f, 0.5f, 1.0f, colors[q] };
+      vertices[q * 4 + 3] = { x + 13.5f, y + 13.5f, 0.5f, 1.0f, colors[q] & 0xff7f7f7fu };
+    }
+    IDirect3DVertexBuffer9* vb = nullptr;
+    IDirect3DIndexBuffer9 *ib16 = nullptr, *ib32 = nullptr;
+    if (FAILED(d->CreateVertexBuffer(sizeof(vertices), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb, nullptr))
+     || FAILED(d->CreateIndexBuffer(64 * sizeof(WORD), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+                                    &ib16, nullptr))
+     || FAILED(d->CreateIndexBuffer(64 * sizeof(DWORD), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, D3DPOOL_DEFAULT,
+                                    &ib32, nullptr)))
+      return false;
+    void* data = nullptr;
+    vb->Lock(0, 0, &data, 0);
+    std::memcpy(data, vertices, sizeof(vertices));
+    vb->Unlock();
+    auto quadIndices = [](UINT q, auto* out) {
+      const UINT b = q * 4;
+      const UINT order[6] = { b, b + 1, b + 2, b + 2, b + 1, b + 3 };
+      for (UINT i = 0; i < 6; i++)
+        out[i] = static_cast<std::remove_pointer_t<decltype(out)>>(order[i]);
+    };
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    d->SetStreamSource(0, vb, 0, sizeof(TLVertex));
+    d->SetIndices(ib16);
+    WORD* words = nullptr;
+    ib16->Lock(0, 0, reinterpret_cast<void**>(&words), D3DLOCK_DISCARD);
+    for (UINT q = 0; q < 4; q++)
+      quadIndices(q, words + q * 6);
+    ib16->Unlock();
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 0, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 0, 4);
+    // Appended: quad 4 after the first four, then quad 3 from before.
+    ib16->Lock(24 * sizeof(WORD), 6 * sizeof(WORD), reinterpret_cast<void**>(&words), D3DLOCK_NOOVERWRITE);
+    quadIndices(4, words);
+    ib16->Unlock();
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 24, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 18, 2);
+    // Discarded: other quads where the first ones were.
+    ib16->Lock(0, 0, reinterpret_cast<void**>(&words), D3DLOCK_DISCARD);
+    quadIndices(5, words);
+    quadIndices(6, words + 6);
+    ib16->Unlock();
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 0, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    DWORD* dwords = nullptr;
+    ib32->Lock(0, 0, reinterpret_cast<void**>(&dwords), D3DLOCK_DISCARD);
+    quadIndices(2, dwords);
+    quadIndices(7, dwords + 6);
+    ib32->Unlock();
+    d->SetIndices(ib32);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->SetIndices(nullptr);
+    d->SetStreamSource(0, nullptr, 0, 0);
+    ib32->Release();
+    ib16->Release();
+    vb->Release();
+    return true;
+  }
+
   // Partial clears, blits (StretchRect, ColorFill) between draws that set
   // nothing again: their textures, samplers, shaders, constants, streams
   // and indices stay bound as the draws before them left them.
@@ -3849,6 +3927,7 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "partial_locks", scenePartialLocks },
     { "update_texture_dirty", sceneUpdateTextureDirty },
     { "quad_bindings", sceneQuadBindings },
+    { "dynamic_indices", sceneDynamicIndices },
     { "target_feedback", sceneTargetFeedback },
     { "ffp_no_texture", sceneFfpNoTexture },
     { "relative_window", sceneRelativeWindow },
