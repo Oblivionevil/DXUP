@@ -208,6 +208,50 @@ namespace Dxup.Manager
 
         GameItem Selected => GameList.SelectedItem as GameItem;
 
+        // The global settings are shown instead of a game's (OnGlobal).
+        bool m_global;
+
+        // The settings the controls show and change: the global ones or the
+        // selected game's (which hold the global ones it does not set itself).
+        GameSettings Current => m_global ? m_document.Global.Settings : Selected?.Entry.Settings;
+
+        void OnGlobal(object sender, RoutedEventArgs e)
+        {
+            m_global = true;
+            GameList.SelectedItem = null;
+            ShowDetails();
+        }
+
+        // Every setting of the shown settings back to its default: the global
+        // ones to DXUP's, a game's to the global ones.
+        void OnResetAll(object sender, RoutedEventArgs e)
+        {
+            if (Current == null)
+                return;
+            string question = m_global ? Loc.T("ConfirmResetGlobal") : Loc.F("ConfirmResetGame", Selected.Name);
+            if (!Dialog.Show(this, question, Dialog.Kind.Question, Loc.T("Yes"), Loc.T("No")))
+                return;
+            if (m_global)
+            {
+                var before = m_document.Global.Settings;
+                m_document.Global.Settings = new GameSettings();
+                GameSettings.FollowGlobal(before, m_document.Global.Settings, m_games.Select(item => item.Entry.Settings));
+            }
+            else
+            {
+                Selected.Entry.Settings = m_document.Global.Settings.Clone();
+            }
+            Save();
+            ShowDetails();
+        }
+
+        // After a change of the global settings: the games that had them follow.
+        void FollowGlobal(GameSettings before)
+        {
+            if (m_global && before != null)
+                GameSettings.FollowGlobal(before, m_document.Global.Settings, m_games.Select(item => item.Entry.Settings));
+        }
+
         // ---- List and details ----
 
         // The games' states, checked in the background.
@@ -262,17 +306,40 @@ namespace Dxup.Manager
             UpdateEmptyText();
         }
 
-        void OnSelectionChanged(object sender, SelectionChangedEventArgs e) => ShowDetails();
+        void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (Selected != null)
+                m_global = false;
+            ShowDetails();
+        }
 
         void ShowDetails()
         {
             var item = Selected;
+            bool global = m_global && item == null;
             RemoveButton.IsEnabled = item != null;
-            DetailPanel.Visibility = item != null ? Visibility.Visible : Visibility.Collapsed;
-            SelectText.Visibility = item != null ? Visibility.Collapsed : Visibility.Visible;
-            if (item == null)
+            DetailPanel.Visibility = item != null || global ? Visibility.Visible : Visibility.Collapsed;
+            SelectText.Visibility = item != null || global ? Visibility.Collapsed : Visibility.Visible;
+            if (item == null && !global)
                 return;
             m_loading = true;
+            // The global settings: the same controls without what belongs to
+            // one game (its folder, memory, diagnostics, the GPU it uses).
+            GlobalHeader.Visibility = global ? Visibility.Visible : Visibility.Collapsed;
+            foreach (UIElement element in new UIElement[] { GameHeader, Warnings, DiagnosticsSection })
+                element.Visibility = global ? Visibility.Collapsed : Visibility.Visible;
+            foreach (UIElement element in GpuIdentityRows())
+                element.Visibility = global ? Visibility.Collapsed : Visibility.Visible;
+            ResetHint.Text = Loc.T(global ? "ResetGlobalHint" : "ResetGameHint");
+            if (global)
+            {
+                LoadSettings(m_document.Global.Settings);
+                MemorySection.Visibility = Visibility.Collapsed;
+                LegacySection.Visibility = Visibility.Visible;
+                UpdateEnabledControls();
+                m_loading = false;
+                return;
+            }
             var entry = item.Entry;
             DetailIcon.Source = item.Icon;
             NameBox.Text = entry.Name;
@@ -284,8 +351,26 @@ namespace Dxup.Manager
             FixButton.Visibility = item.Known && (item.State == GameState.Outdated || item.State == GameState.Missing)
                 ? Visibility.Visible : Visibility.Collapsed;
             FixButton.Content = Loc.T(item.State == GameState.Outdated ? "Update" : "Repair");
+            LoadSettings(entry.Settings);
+            LegacySection.Visibility = item.UsesLegacy ? Visibility.Visible : Visibility.Collapsed;
+            ShowLargeAddress(item);
+            ShowDiagnostics(item);
+            UpdateEnabledControls();
+            ShowWarnings(item);
+            m_loading = false;
+        }
 
-            var settings = entry.Settings;
+        // The rows of the GPU a game renders on and the one it sees, in the
+        // display settings' grid: each game's own, not global.
+        IEnumerable<UIElement> GpuIdentityRows()
+        {
+            var grid = (Grid)AdapterBox.Parent;
+            int first = Grid.GetRow(AdapterBox);
+            return grid.Children.OfType<UIElement>().Where(element => Grid.GetRow(element) >= first).ToList();
+        }
+
+        void LoadSettings(GameSettings settings)
+        {
             Select(AnisotropyBox, settings.Anisotropy);
             // A bias beyond the slider's -2..2 widens it (to whole numbers,
             // so that its ticks stay on quarters) rather than being cut off.
@@ -320,7 +405,6 @@ namespace Dxup.Manager
             D3d9DirectBox.IsChecked = settings.D3d9Direct;
             D3d8DirectBox.IsChecked = settings.D3d8Direct;
             DdrawDirectBox.IsChecked = settings.DdrawDirect;
-            LegacySection.Visibility = item.UsesLegacy ? Visibility.Visible : Visibility.Collapsed;
             SubmitThreadBox.IsChecked = settings.SubmitThread;
             RecordThreadBox.IsChecked = settings.RecordThread;
             DirectBackBufferBox.IsChecked = settings.DirectBackBuffer;
@@ -335,11 +419,6 @@ namespace Dxup.Manager
             ShowFrameRate(settings);
             AsyncBox.IsChecked = settings.AsyncShaders;
             PrecompileBox.IsChecked = settings.ShaderPrecompile;
-            ShowLargeAddress(item);
-            ShowDiagnostics(item);
-            UpdateEnabledControls();
-            ShowWarnings(item);
-            m_loading = false;
         }
 
         static string AntiCheatWarning(string antiCheat) =>
@@ -646,9 +725,10 @@ namespace Dxup.Manager
         void OnSettingChanged(object sender, RoutedEventArgs e)
         {
             UpdateEnabledControls();
-            if (m_loading || Selected == null)
+            if (m_loading || Current == null)
                 return;
-            var settings = Selected.Entry.Settings;
+            var settings = Current;
+            var before = m_global ? settings.Clone() : null;
             settings.Anisotropy = IntValue(AnisotropyBox);
             settings.MsaaSamples = IntValue(MsaaBox);
             settings.MsaaForce = ForceBox.IsChecked == true;
@@ -707,6 +787,7 @@ namespace Dxup.Manager
             DeviceIdBox.Text = settings.CustomDeviceId ?? "";
             DeviceDescBox.Text = settings.CustomDeviceDesc ?? "";
             m_loading = false;
+            FollowGlobal(before);
             Save();
         }
 
@@ -721,10 +802,12 @@ namespace Dxup.Manager
             if (SharpnessText == null)
                 return;
             UpdateSharpnessText();
-            if (m_loading || Selected == null)
+            if (m_loading || Current == null)
                 return;
-            Selected.Entry.Settings.SpatialSharpness = Math.Abs(SharpnessSlider.Value - DefaultSharpness) < 0.001
+            var before = m_global ? Current.Clone() : null;
+            Current.SpatialSharpness = Math.Abs(SharpnessSlider.Value - DefaultSharpness) < 0.001
                 ? (float?)null : (float)SharpnessSlider.Value;
+            FollowGlobal(before);
             Save();
         }
 
@@ -733,9 +816,11 @@ namespace Dxup.Manager
             if (LodText == null)
                 return;
             UpdateLodText();
-            if (m_loading || Selected == null)
+            if (m_loading || Current == null)
                 return;
-            Selected.Entry.Settings.LodBias = LodSlider.Value == 0.0 ? (float?)null : (float)LodSlider.Value;
+            var before = m_global ? Current.Clone() : null;
+            Current.LodBias = LodSlider.Value == 0.0 ? (float?)null : (float)LodSlider.Value;
+            FollowGlobal(before);
             Save();
         }
 
@@ -897,7 +982,9 @@ namespace Dxup.Manager
                 Error(Loc.F("ErrArchitecture", exe));
                 return;
             }
-            var entry = new GameEntry { Dir = dir, Exe = exe, AppId = appId ?? "", Name = name ?? GameName(exePath) };
+            // A new game starts with the global settings.
+            var entry = new GameEntry { Dir = dir, Exe = exe, AppId = appId ?? "", Name = name ?? GameName(exePath),
+                                        Settings = m_document.Global.Settings.Clone() };
             if (pe.ImportsDirect3D12Only && !Confirm(Loc.T("WarnD3D12")))
                 return;
             string antiCheat = GameDeployer.AntiCheat(entry);

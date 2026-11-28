@@ -58,9 +58,17 @@ namespace Dxup.Shared
         {
             switch (key.ToLowerInvariant())
             {
-                case "d3d11.sampleranisotropy": Anisotropy = ParseInt(value); return true;
+                case "d3d11.sampleranisotropy":
+                    // As DXUP reads it: below 0 is the game's own filtering.
+                    int? anisotropy = ParseInt(value);
+                    Anisotropy = anisotropy >= 0 ? anisotropy : null;
+                    return true;
                 case "d3d11.samplerlodbias": LodBias = ParseFloat(value); return true;
-                case "d3d11.msaasamples": MsaaSamples = ParseInt(value); return true;
+                case "d3d11.msaasamples":
+                    // 0 and 1 leave targets as the game makes them.
+                    int? samples = ParseInt(value);
+                    MsaaSamples = samples > 1 ? samples : null;
+                    return true;
                 case "d3d11.msaaforce": MsaaForce = ParseBool(value) ?? false; return true;
                 case "d3d11.msaascope": MsaaScopeAll = value.Trim().Equals("all", StringComparison.OrdinalIgnoreCase); return true;
                 case "d3d11.sgssaa":
@@ -69,8 +77,14 @@ namespace Dxup.Shared
                     else
                         Sgssaa = ParseBool(value) == true ? "true" : "off";
                     return true;
-                case "dxgi.syncinterval": SyncInterval = ParseInt(value); return true;
-                case "dxgi.maxframelatency": MaxFrameLatency = ParseInt(value); return true;
+                case "dxgi.syncinterval":
+                    int? interval = ParseInt(value);
+                    SyncInterval = interval >= 0 ? interval : null;
+                    return true;
+                case "dxgi.maxframelatency":
+                    int? latency = ParseInt(value);
+                    MaxFrameLatency = latency >= 1 ? latency : null;
+                    return true;
                 case "dxgi.lowlatency": LowLatency = ParseBool(value) ?? true; return true;
                 case "dxgi.maxframerate":
                     float? rate = ParseFloat(value);
@@ -96,7 +110,9 @@ namespace Dxup.Shared
                     return true;
                 case "dxgi.upscalesharpness":
                     float? sharpness = ParseFloat(value);
-                    SpatialSharpness = sharpness.HasValue ? (float?)Math.Min(Math.Max(sharpness.Value, 0.0f), 1.0f) : null;
+                    // DXUP's own 0.2 reads as not set, as the manager writes it.
+                    SpatialSharpness = sharpness.HasValue && Math.Abs(sharpness.Value - 0.2f) > 0.0005f
+                        ? (float?)Math.Min(Math.Max(sharpness.Value, 0.0f), 1.0f) : null;
                     return true;
                 case "dxgi.customvendorid": CustomVendorId = ParseHex(value); return true;
                 case "dxgi.customdeviceid": CustomDeviceId = ParseHex(value); return true;
@@ -202,6 +218,83 @@ namespace Dxup.Shared
 
         static KeyValuePair<string, string> Entry(string key, string value) => new KeyValuePair<string, string>(key, value);
 
+        // Every setting of Entries with the value that gives DXUP's default,
+        // which Set reads back as the default: a game's block names it when
+        // the game keeps the default against another value in [global]. The
+        // GPU a game runs on and the one it sees (adapter, spoofed ids) are
+        // each game's own, never global.
+        public static readonly KeyValuePair<string, string>[] Defaults =
+        {
+            Entry("d3d11.samplerAnisotropy", "-1"), Entry("d3d11.samplerLodBias", "0"), Entry("d3d11.msaaSamples", "0"),
+            Entry("d3d11.msaaForce", "false"), Entry("d3d11.msaaScope", "geometry"), Entry("d3d11.sgssaa", "off"),
+            Entry("dxgi.syncInterval", "-1"), Entry("dxgi.maxFrameLatency", "-1"), Entry("dxgi.lowLatency", "true"),
+            Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "smooth"), Entry("d3d11.asyncShaders", "false"),
+            Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "false"),
+            Entry("d3d11.upscalerInject", "false"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
+            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.directBackBuffer", "true"),
+            Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
+            Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d11"), Entry("d3d8.backend", "d3d11"),
+            Entry("ddraw.backend", "d3d11"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),
+            Entry("d3d12.pixelOutputMasks", "true"), Entry("d3d12.barrierHoisting", "true"),
+            Entry("d3d11.relaxedUavBarriers", "auto"), Entry("d3d12.lazyTargets", "auto"),
+        };
+
+        // The value of every setting of Defaults, as written.
+        public Dictionary<string, string> AllEntries()
+        {
+            var all = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in Defaults)
+                all[entry.Key] = entry.Value;
+            foreach (var entry in Entries())
+                all[entry.Key] = entry.Value;
+            return all;
+        }
+
+        static bool IsGlobalKey(string key) => Defaults.Any(entry => entry.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
+
+        // A game's block below [global]: the settings in which the game
+        // differs from the global ones (DXUP reads [global] first, then the
+        // game's block over it).
+        public IEnumerable<KeyValuePair<string, string>> EntriesOver(GameSettings global)
+        {
+            if (global == null)
+            {
+                foreach (var entry in Entries())
+                    yield return entry;
+                yield break;
+            }
+            var mine = AllEntries();
+            var theirs = global.AllEntries();
+            var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in Entries())
+            {
+                if (IsGlobalKey(entry.Key) && theirs[entry.Key] == entry.Value)
+                    continue;
+                written.Add(entry.Key);
+                yield return entry;
+            }
+            foreach (var entry in Defaults)
+                if (!written.Contains(entry.Key) && mine[entry.Key] != theirs[entry.Key])
+                    yield return Entry(entry.Key, mine[entry.Key]);
+        }
+
+        // [global] changed from before to now: the games that had a setting
+        // as it was globally (did not set it themselves) follow it.
+        public static void FollowGlobal(GameSettings before, GameSettings now, IEnumerable<GameSettings> games)
+        {
+            var old = before.AllEntries();
+            var changed = now.AllEntries().Where(entry => old[entry.Key] != entry.Value).ToList();
+            if (changed.Count == 0)
+                return;
+            foreach (var game in games)
+            {
+                var mine = game.AllEntries();
+                foreach (var entry in changed)
+                    if (mine[entry.Key] == old[entry.Key])
+                        game.Set(entry.Key, entry.Value);
+            }
+        }
+
         // DXUP reads a value up to a '#' (a comment): what a game sees.
         public static string BeforeComment(string value)
         {
@@ -277,6 +370,9 @@ namespace Dxup.Shared
     public sealed class GamesDocument
     {
         public List<GameEntry> Games = new List<GameEntry>();
+        // [global]: settings for every game, below each game's own. Its
+        // settings, unknown lines and comments (Name, Dir and so on unused).
+        public GameEntry Global = new GameEntry();
         public List<string> Head = new List<string>();
         public List<string> Tail = new List<string>();
     }
@@ -294,6 +390,7 @@ namespace Dxup.Shared
         {
             "# DXUP settings per game, written by DXUP Manager.",
             "# DXUP's DLLs use the block whose dir is the folder they were copied to.",
+            "# [global] holds settings for every game; a game's block overrides them.",
         };
 
         public static List<GameEntry> Parse(string text) => ParseDocument(text).Games;
@@ -304,20 +401,32 @@ namespace Dxup.Shared
             GameEntry current = null;
             List<string> block = null;     // the [game] block as written
             bool section = false;          // past the first section header
+            bool inGlobal = false;
+            // Each game's settings as written, applied over [global] at the end.
+            var ownSettings = new Dictionary<GameEntry, List<KeyValuePair<string, string>>>();
             foreach (string raw in text.Replace("\r\n", "\n").Split('\n'))
             {
                 string written = raw.TrimEnd('\r').TrimStart((char)0xFEFF);
                 string line = raw.Trim().TrimStart((char)0xFEFF).Trim();
                 if (line.Length != 0 && line[0] == '[')
                 {
-                    EndBlock(document, current, block);
+                    if (!inGlobal)
+                        EndBlock(document, current, block);
                     current = null;
                     block = null;
                     section = true;
+                    inGlobal = false;
                     if (line.Equals("[game]", StringComparison.OrdinalIgnoreCase))
                     {
                         current = new GameEntry();
                         block = new List<string> { written };
+                    }
+                    else if (line.Equals("[global]", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Several [global] blocks read as one, as DXUP does.
+                        current = document.Global;
+                        block = new List<string>();
+                        inGlobal = true;
                     }
                     else
                     {
@@ -361,10 +470,25 @@ namespace Dxup.Shared
                         // exe are taken whole). Unknown lines stay as written.
                         if (!current.Settings.Set(key, GameSettings.BeforeComment(value)))
                             current.Extra.Add(new KeyValuePair<string, string>(key, value));
+                        else if (!inGlobal)
+                        {
+                            if (!ownSettings.TryGetValue(current, out var list))
+                                ownSettings[current] = list = new List<KeyValuePair<string, string>>();
+                            list.Add(new KeyValuePair<string, string>(key, GameSettings.BeforeComment(value)));
+                        }
                         break;
                 }
             }
-            EndBlock(document, current, block);
+            if (!inGlobal)
+                EndBlock(document, current, block);
+            // What a game runs with: [global], then its own settings.
+            foreach (var game in document.Games)
+            {
+                game.Settings = document.Global.Settings.Clone();
+                if (ownSettings.TryGetValue(game, out var list))
+                    foreach (var entry in list)
+                        game.Settings.Set(entry.Key, entry.Value);
+            }
             Trim(document.Head, true);
             Trim(document.Tail, false);
             return document;
@@ -401,6 +525,17 @@ namespace Dxup.Shared
                 text.Append(line).Append('\n');
             foreach (string line in kept?.Head ?? Enumerable.Empty<string>())
                 text.Append(line).Append('\n');
+            var global = kept?.Global;
+            if (global != null && (global.Settings.Entries().Any() || global.Extra.Count != 0 || global.Lines.Count != 0))
+            {
+                text.Append("\n[global]\n");
+                foreach (var entry in global.Settings.Entries())
+                    Line(text, entry.Key, entry.Value);
+                foreach (var entry in global.Extra)
+                    Line(text, entry.Key, entry.Value);
+                foreach (string line in global.Lines)
+                    text.Append(line.Replace("\r", "").Replace("\n", " ")).Append('\n');
+            }
             foreach (var game in games)
             {
                 text.Append("\n[game]\n");
@@ -412,7 +547,7 @@ namespace Dxup.Shared
                 Line(text, "enabled", game.Enabled ? "true" : "false");
                 if (game.LargeAddressAware)
                     Line(text, "largeAddressAware", "true");
-                foreach (var entry in game.Settings.Entries())
+                foreach (var entry in game.Settings.EntriesOver(global?.Settings))
                     Line(text, entry.Key, entry.Value);
                 foreach (var entry in game.Extra)
                     Line(text, entry.Key, entry.Value);

@@ -6,6 +6,13 @@
   <sys:String x:Key="AddGame">Spiel hinzufügen …</sys:String>
   <sys:String x:Key="Autofind">Autofind …</sys:String>
   <sys:String x:Key="RemoveGame">Entfernen</sys:String>
+  <sys:String x:Key="GlobalSettings">Globale Einstellungen</sys:String>
+  <sys:String x:Key="GlobalHint">Gelten für alle Spiele. Was ein Spiel selbst einstellt, geht vor; ein Spiel, das eine Einstellung wie hier hat, folgt Änderungen an ihr. Grafikkarte, Speicher und Diagnose stellt jedes Spiel selbst ein.</sys:String>
+  <sys:String x:Key="ResetAll">Alles zurücksetzen</sys:String>
+  <sys:String x:Key="ResetGameHint">Alle Einstellungen dieses Spiels auf die globalen.</sys:String>
+  <sys:String x:Key="ResetGlobalHint">Alle globalen Einstellungen auf DXUPs Standard; Spiele mit eigenen Werten behalten sie.</sys:String>
+  <sys:String x:Key="ConfirmResetGame">Alle Einstellungen von „{0}“ auf die globalen zurücksetzen?</sys:String>
+  <sys:String x:Key="ConfirmResetGlobal">Alle globalen Einstellungen auf DXUPs Standard zurücksetzen?</sys:String>
   <sys:String x:Key="NoGames">Noch keine Spiele. Füge ein Spiel hinzu oder ziehe die EXE eines Spiels in dieses Fenster.</sys:String>
   <sys:String x:Key="SelectGame">Wähle links ein Spiel aus.</sys:String>
   <sys:String x:Key="StateActive">Aktiv</sys:String>

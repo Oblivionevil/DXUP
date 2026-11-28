@@ -565,6 +565,39 @@ namespace Dxup.Tests
             Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sdrGamma = srgb\n")[0].Settings.SdrGamma == null
                && GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sdrGamma = 2.4\n")[0].Settings.SdrGamma == 2.4f, "sdrGamma srgb is Windows' curve, 2.4 is 2.4");
 
+            // [global]: what every game runs with below its own settings.
+            foreach (var entry in GameSettings.Defaults)
+            {
+                var fresh = new GameSettings();
+                Check(fresh.Set(entry.Key, entry.Value) && !fresh.Entries().Any(e => e.Key == entry.Key),
+                    entry.Key + " = " + entry.Value + " reads back as the default");
+            }
+            var doc = GamesConfig.ParseDocument("[game]\ndir = C:\\A\nexe = a.exe\nenabled = true\ndxgi.lowLatency = true\n"
+                + "[global]\ndxgi.sdrGamma = 2.2\ndxgi.lowLatency = false\nd3d11.asyncShaders = true\n"
+                + "[game]\ndir = C:\\B\nexe = b.exe\nenabled = true\nd3d11.asyncShaders = false\ndxgi.sdrGamma = 2.4\n");
+            var a = doc.Games[0].Settings;
+            var b = doc.Games[1].Settings;
+            Check(a.SdrGamma == 2.2f && a.LowLatency && a.AsyncShaders, "a game takes [global] below its own settings");
+            Check(b.SdrGamma == 2.4f && !b.LowLatency && !b.AsyncShaders, "a game's own settings win over [global]");
+            string globalText = GamesConfig.Format(doc.Games, doc);
+            var blocks = globalText.Split(new[] { "\n[" }, StringSplitOptions.None);
+            Check(blocks.Length == 4 && blocks[1].StartsWith("global]") && blocks[1].Contains("dxgi.sdrGamma = 2.2")
+               && blocks[1].Contains("dxgi.lowLatency = false") && blocks[1].Contains("d3d11.asyncShaders = true"),
+                "[global] is written first: " + globalText);
+            Check(blocks[2].Contains("dxgi.lowLatency = true") && !blocks[2].Contains("sdrGamma") && !blocks[2].Contains("asyncShaders"),
+                "a game's block holds what differs from [global], defaults too: " + blocks[2]);
+            Check(blocks[3].Contains("d3d11.asyncShaders = false") && blocks[3].Contains("dxgi.sdrGamma = 2.4") && !blocks[3].Contains("lowLatency"),
+                "and nothing it has as [global]: " + blocks[3]);
+            var reread = GamesConfig.ParseDocument(globalText);
+            Check(GamesConfig.Format(reread.Games, reread) == globalText, "[global] and the games read back as written");
+            // A global change: the games that had the global value follow it.
+            var before = doc.Global.Settings.Clone();
+            doc.Global.Settings.SdrGamma = 2.6f;
+            doc.Global.Settings.LowLatency = true;
+            GameSettings.FollowGlobal(before, doc.Global.Settings, doc.Games.Select(g => g.Settings));
+            Check(a.SdrGamma == 2.6f && b.SdrGamma == 2.4f && a.LowLatency && b.LowLatency,
+                "games follow a global change unless they set it themselves");
+
             // Characters paths cannot hold: the entry stays, flagged.
             var bad = GamesConfig.Parse("[game]\ndir = C:\\Games\\\"Bad|<Name>\nexe = game.exe\nenabled = true\n");
             Check(bad.Count == 1 && !bad[0].ValidPath && GamesConfig.Format(bad).Contains("Bad|<Name>"),

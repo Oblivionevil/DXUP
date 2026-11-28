@@ -492,6 +492,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"forced_msaa_samples", &Dx11TestApp::testForcedMsaaSamples},
         {"games_config", &Dx11TestApp::testGamesConfig},
         {"games_config_alias", &Dx11TestApp::testGamesConfigAlias},
+        {"games_config_global", &Dx11TestApp::testGamesConfigGlobal},
         {"gpu_spoof", &Dx11TestApp::testGpuSpoof},
         {"forced_sgssaa", &Dx11TestApp::testForcedSgssaa},
         {"forced_msaa_targets", &Dx11TestApp::testForcedMsaaTargets},
@@ -9941,6 +9942,46 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
       std::fclose(file);
       SetEnvironmentVariableA("DXUP_INSTALL_DIR", installDir.c_str());
       const bool passed = runChildProcess("--msaa-child edge", error);
+      SetEnvironmentVariableA("DXUP_INSTALL_DIR", nullptr);
+      DeleteFileA(configPath.c_str());
+      RemoveDirectoryA(installDir.c_str());
+      return passed;
+    }
+
+    // games.cfg's [global] block: its settings hold for a game with a block
+    // that does not set them (8 samples from [global]), and the game's own
+    // win over them (2 in [global], 8 for the game).
+    bool testGamesConfigGlobal(std::string& error) {
+      char exePath[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+      std::string exeDir = exePath;
+      exeDir.resize(exeDir.find_last_of('\\'));
+      char tempPath[MAX_PATH] = {};
+      GetTempPathA(MAX_PATH, tempPath);
+      const std::string installDir = std::string(tempPath) + "dxup_games_global_test";
+      CreateDirectoryA(installDir.c_str(), nullptr);
+      const std::string configPath = installDir + "\\games.cfg";
+      const std::string texts[] = {
+        "[global]\nd3d11.msaaSamples = 8\n[game]\ndir = " + exeDir + "\nexe = dx11_test_app.exe\nenabled = true\n",
+        "[game]\ndir = " + exeDir + "\nexe = dx11_test_app.exe\nd3d11.msaaSamples = 8\n[global]\nd3d11.msaaSamples = 2\n",
+      };
+      bool passed = true;
+      SetEnvironmentVariableA("DXUP_INSTALL_DIR", installDir.c_str());
+      for (const std::string& text : texts) {
+        FILE* file = nullptr;
+        if (fopen_s(&file, configPath.c_str(), "wb") || !file) {
+          error = "cannot write " + configPath;
+          passed = false;
+          break;
+        }
+        std::fputs(text.c_str(), file);
+        std::fclose(file);
+        if (!runChildProcess("--msaa-child edge", error)) {
+          error = (&text == &texts[0] ? "from [global]: " : "the game's over [global]: ") + error;
+          passed = false;
+          break;
+        }
+      }
       SetEnvironmentVariableA("DXUP_INSTALL_DIR", nullptr);
       DeleteFileA(configPath.c_str());
       RemoveDirectoryA(installDir.c_str());

@@ -43,6 +43,9 @@ signed, so Windows SmartScreen may ask for confirmation.
 ## Settings
 
 The manager writes each game's settings to `C:\Program Files\DXUP\games.cfg`.
+Its **Global settings** (a `[global]` block there) apply to every game below the
+game's own, and **Reset all** puts a game back to the global settings (or the
+global ones back to DXUP's defaults).
 Without the manager, put a `dxup.conf` next to the DLLs (it takes precedence
 over `games.cfg`). The manager offers these per game, and under
 **Direct3D 7-9** and **Advanced** the rarer ones (shader float rules, NaN

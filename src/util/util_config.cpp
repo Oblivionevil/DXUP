@@ -229,6 +229,8 @@ namespace dxup {
     // block per game: "[game]", then "dir =" (the folder of the game's
     // executable, where DXUP's DLLs are), "exe =" and the settings. '#'
     // starts a comment only at the start of a line, so paths may hold it.
+    // A "[global]" block holds settings for every game with a block, which
+    // the game's own settings override.
     std::string gameSettings(const std::string& text, const std::wstring& dllFolder, const std::wstring& exeName,
                              std::string& matched) {
       struct Block { std::string dir, exe, settings; };
@@ -236,21 +238,28 @@ namespace dxup {
       std::istringstream lines(text);
       std::string line;
       bool inGame = false;   // other [sections] end a game's block
+      bool inGlobal = false;
+      std::string global;
       while (std::getline(lines, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#')
           continue;
         if (line[0] == '[') {
           inGame = lower(line) == "[game]";
+          inGlobal = lower(line) == "[global]";
           if (inGame)
             blocks.emplace_back();
           continue;
         }
         const size_t equals = line.find('=');
-        if (!inGame || equals == std::string::npos)
+        if ((!inGame && !inGlobal) || equals == std::string::npos)
           continue;
         const std::string key = lower(trim(line.substr(0, equals)));
         const std::string value = trim(line.substr(equals + 1));
+        if (inGlobal) {
+          global += key + " = " + value + "\n";
+          continue;
+        }
         if (key == "dir")
           blocks.back().dir = value;
         else if (key == "exe")
@@ -284,7 +293,8 @@ namespace dxup {
       if (!best)
         return {};
       matched = best->dir + (best->exe.empty() ? std::string() : "\\" + best->exe);
-      return best->settings;
+      // The game's lines come later: the later line of a key wins.
+      return global + best->settings;
     }
 #endif
 
