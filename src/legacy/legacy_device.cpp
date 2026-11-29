@@ -5956,8 +5956,11 @@ namespace dxup::legacy {
         m_blitSources[i] = std::move(m_blitSources[i - 1]);
       m_blitSources[0] = std::move(entry);
       // The oldest go until it fits (a blit of a whole frame leaves the
-      // others no room, as the one texture it replaced did).
-      for (uint32_t i = kBlitSources - 1; i > 0 && total > kBlitSourceBudget; i--) {
+      // others no room, as the one texture it replaced did), but never the
+      // newest two: the request before this one handed its texture to a
+      // blit that may still be filling it, so the total can pass the
+      // budget by that one.
+      for (uint32_t i = kBlitSources - 1; i > 1 && total > kBlitSourceBudget; i--) {
         total -= m_blitSources[i].bytes;
         m_blitSources[i] = BlitSource();
       }
