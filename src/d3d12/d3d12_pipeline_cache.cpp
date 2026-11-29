@@ -59,13 +59,16 @@ namespace dxup::d3d12 {
         m_offset += sizeof(T);
         return value;
       }
-      std::string getString() {
-        const uint16_t length = get<uint16_t>();
+      // The length-prefixed name bytes at the reader's offset, which stay
+      // where they are: a caller that needs them past the record copies them.
+      const uint8_t* name(size_t& length) {
+        length = get<uint16_t>();
         if (m_failed || m_offset + length > m_size) {
           m_failed = true;
-          return {};
+          length = 0;
+          return nullptr;
         }
-        std::string text(reinterpret_cast<const char*>(m_data + m_offset), length);
+        const uint8_t* text = m_data + m_offset;
         m_offset += length;
         return text;
       }
@@ -75,6 +78,33 @@ namespace dxup::d3d12 {
       size_t         m_size;
       size_t         m_offset = 0;
       bool           m_failed = false;
+    };
+
+    // The semantic names of one record, NUL-terminated where the record keeps
+    // no terminator of its own. Reading a record only for its pipeline key
+    // never needs them past that key, so they are copied into one buffer that
+    // the whole load reuses instead of into a string each.
+    class NameArena {
+    public:
+      // The names one record holds take at most its own length (each costs a
+      // byte more in the buffer than in the record), so the buffer only grows
+      // between records, never while a name of the current one is in use.
+      void begin(size_t recordSize) {
+        m_used = 0;
+        if (m_data.size() < recordSize)
+          m_data.resize(recordSize);
+      }
+      const char* add(const uint8_t* text, size_t length) {
+        char* target = m_data.data() + m_used;
+        if (length)
+          std::memcpy(target, text, length);
+        target[length] = '\0';
+        m_used += length + 1;
+        return target;
+      }
+    private:
+      std::vector<char> m_data;
+      size_t            m_used = 0;
     };
 
     void writeStencilOp(RecordWriter& w, const StencilOpDesc& op) {
@@ -190,36 +220,15 @@ namespace dxup::d3d12 {
       w.put(desc.rasterizedStream);
       return std::move(w.data);
     }
-  }
 
-  // A stored pipeline description with the storage its pointers refer to.
-  struct D3D12BackendDevice::DecodedPipeline {
-    GraphicsPipelineDesc desc;
-    std::vector<InputElementDesc> elements;
-    std::vector<GraphicsPipelineDesc::SOEntry> soEntries;
-    std::vector<uint32_t> soStrides;
-    std::deque<std::string> names;
-    // The shaders, alive while the pipeline compiles.
-    std::shared_ptr<D3D12BackendShader> shaders[5];
-
-    uint64_t shaderHash(uint32_t stage) const {
-      const uint64_t hashes[5] = { desc.vsBytecodeHash, desc.psBytecodeHash, desc.gsBytecodeHash,
-                                   desc.hsBytecodeHash, desc.dsBytecodeHash };
-      return hashes[stage];
-    }
-    uint64_t shaderSize(uint32_t stage) const {
-      const uint64_t sizes[5] = { desc.vsBytecodeSize, desc.psBytecodeSize, desc.gsBytecodeSize,
-                                  desc.hsBytecodeSize, desc.dsBytecodeSize };
-      return sizes[stage];
-    }
-    void setBytecode(uint32_t stage, const void* code) {
-      const void** targets[5] = { &desc.vsBytecode, &desc.psBytecode, &desc.gsBytecode,
-                                  &desc.hsBytecode, &desc.dsBytecode };
-      *targets[stage] = code;
-    }
-
-    bool decode(const std::vector<uint8_t>& record) {
-      RecordReader r(record.data(), record.size());
+    // One record's fields, in the order encodePipeline writes them. Only the
+    // semantic names tell a full decode from the one the load runs: they go
+    // to `names`, which either keeps them or leaves them in the record.
+    template<typename Names>
+    bool decodeRecord(RecordReader& r, GraphicsPipelineDesc& desc,
+                      std::vector<InputElementDesc>& elements,
+                      std::vector<GraphicsPipelineDesc::SOEntry>& soEntries,
+                      std::vector<uint32_t>& soStrides, Names& names) {
       uint64_t* hashes[5] = { &desc.vsBytecodeHash, &desc.psBytecodeHash, &desc.gsBytecodeHash,
                               &desc.hsBytecodeHash, &desc.dsBytecodeHash };
       size_t* sizes[5] = { &desc.vsBytecodeSize, &desc.psBytecodeSize, &desc.gsBytecodeSize,
@@ -235,8 +244,9 @@ namespace dxup::d3d12 {
         return false;
       elements.resize(elementCount);
       for (auto& e : elements) {
-        names.push_back(r.getString());
-        e.semanticName = names.back().c_str();
+        size_t nameLength = 0;
+        const uint8_t* text = r.name(nameLength);
+        e.semanticName = names.add(text, nameLength);
         e.semanticIndex = r.get<uint32_t>();
         e.format = DXGI_FORMAT(r.get<uint32_t>());
         e.inputSlot = r.get<uint32_t>();
@@ -309,8 +319,9 @@ namespace dxup::d3d12 {
       soEntries.resize(soCount);
       for (auto& e : soEntries) {
         e.stream = r.get<uint32_t>();
-        names.push_back(r.getString());
-        e.semanticName = names.back().empty() ? nullptr : names.back().c_str();
+        size_t nameLength = 0;
+        const uint8_t* text = r.name(nameLength);
+        e.semanticName = nameLength ? names.add(text, nameLength) : nullptr;
         e.semanticIndex = r.get<uint32_t>();
         e.startComponent = r.get<uint8_t>();
         e.componentCount = r.get<uint8_t>();
@@ -329,6 +340,56 @@ namespace dxup::d3d12 {
       desc.rasterizedStream = r.get<uint32_t>();
       // Every pipeline has a vertex shader.
       return r.ok() && desc.vsBytecodeSize;
+    }
+
+    // What the load keeps of a record: enough to work out its pipeline key,
+    // with the names left in the record it read.
+    struct PipelineKeyOnly {
+      GraphicsPipelineDesc                       desc;
+      std::vector<InputElementDesc>              elements;
+      std::vector<GraphicsPipelineDesc::SOEntry> soEntries;
+      std::vector<uint32_t>                      soStrides;
+    };
+  }
+
+  // A stored pipeline description with the storage its pointers refer to.
+  struct D3D12BackendDevice::DecodedPipeline {
+    GraphicsPipelineDesc desc;
+    std::vector<InputElementDesc> elements;
+    std::vector<GraphicsPipelineDesc::SOEntry> soEntries;
+    std::vector<uint32_t> soStrides;
+    std::deque<std::string> names;
+    // The shaders, alive while the pipeline compiles.
+    std::shared_ptr<D3D12BackendShader> shaders[5];
+
+    uint64_t shaderHash(uint32_t stage) const {
+      const uint64_t hashes[5] = { desc.vsBytecodeHash, desc.psBytecodeHash, desc.gsBytecodeHash,
+                                   desc.hsBytecodeHash, desc.dsBytecodeHash };
+      return hashes[stage];
+    }
+    uint64_t shaderSize(uint32_t stage) const {
+      const uint64_t sizes[5] = { desc.vsBytecodeSize, desc.psBytecodeSize, desc.gsBytecodeSize,
+                                  desc.hsBytecodeSize, desc.dsBytecodeSize };
+      return sizes[stage];
+    }
+    void setBytecode(uint32_t stage, const void* code) {
+      const void** targets[5] = { &desc.vsBytecode, &desc.psBytecode, &desc.gsBytecode,
+                                  &desc.hsBytecode, &desc.dsBytecode };
+      *targets[stage] = code;
+    }
+
+    bool decode(const std::vector<uint8_t>& record) {
+      RecordReader r(record.data(), record.size());
+      return decodeRecord(r, desc, elements, soEntries, soStrides, *this);
+    }
+    // Where the names go: here they have to outlive the record, which the
+    // queuePrecompile pass of a later frame reads the pipeline from.
+    const char* add(const uint8_t* text, size_t length) {
+      if (!length)
+        names.emplace_back();
+      else
+        names.emplace_back(reinterpret_cast<const char*>(text), length);
+      return names.back().c_str();
     }
   };
 
@@ -364,33 +425,45 @@ namespace dxup::d3d12 {
     }
 
     size_t offset = headerSize;
+    // The records are read where they lie and only copied into a stored
+    // pipeline once one is kept: the pass wants a key, not a pipeline.
+    PipelineKeyOnly key;
+    NameArena keyNames;
     while (offset + sizeof(uint32_t) <= contents.size()) {
       uint32_t size = 0;
       std::memcpy(&size, contents.data() + offset, sizeof(size));
       if (!size || size > kMaxRecordSize || offset + sizeof(uint32_t) + size > contents.size())
         break;
-      std::vector<uint8_t> record(contents.begin() + ptrdiff_t(offset + sizeof(uint32_t)),
-                                  contents.begin() + ptrdiff_t(offset + sizeof(uint32_t) + size));
+      const uint8_t* recordData = contents.data() + offset + sizeof(uint32_t);
       offset += sizeof(uint32_t) + size;
       // A whole record this build cannot read is skipped: the ones after it
       // stay, and the file is not cut there on the next append.
-      DecodedPipeline decoded;
-      if (!decoded.decode(record))
+      RecordReader reader(recordData, size);
+      keyNames.begin(size);
+      // A record carries every field of a description, so the defaults of the
+      // one before it are never read.
+      key.desc = GraphicsPipelineDesc{};
+      if (!decodeRecord(reader, key.desc, key.elements, key.soEntries, key.soStrides, keyNames))
         continue;
-      if (!m_storedPipelineKeys.insert(graphicsPipelineKey(decoded.desc)).second)
+      const GraphicsPipelineDesc& desc = key.desc;
+      if (!m_storedPipelineKeys.insert(graphicsPipelineKey(desc)).second)
         continue;
 
-      if (decoded.shaderSize(1)) {
-        (decoded.desc.sampleShading ? m_storedSampleShadingShaders : m_storedPixelRateShaders)
-          .insert(shaderId(decoded.shaderHash(1), decoded.shaderSize(1)));
+      if (desc.psBytecodeSize) {
+        (desc.sampleShading ? m_storedSampleShadingShaders : m_storedPixelRateShaders)
+          .insert(shaderId(desc.psBytecodeHash, desc.psBytecodeSize));
       }
+      const uint64_t hashes[5] = { desc.vsBytecodeHash, desc.psBytecodeHash, desc.gsBytecodeHash,
+                                   desc.hsBytecodeHash, desc.dsBytecodeHash };
+      const size_t sizes[5] = { desc.vsBytecodeSize, desc.psBytecodeSize, desc.gsBytecodeSize,
+                                desc.hsBytecodeSize, desc.dsBytecodeSize };
       StoredPipeline stored;
-      stored.record = std::move(record);
+      stored.record.assign(recordData, recordData + size);
       const uint32_t index = static_cast<uint32_t>(m_storedPipelines.size());
       for (uint32_t stage = 0; stage < 5; stage++) {
-        if (!decoded.shaderSize(stage))
+        if (!sizes[stage])
           continue;
-        const uint64_t id = shaderId(decoded.shaderHash(stage), decoded.shaderSize(stage));
+        const uint64_t id = shaderId(hashes[stage], sizes[stage]);
         auto& users = m_storedPipelinesByShader[id];
         // A shader in two stages of one pipeline counts once.
         if (users.empty() || users.back() != index) {
