@@ -2057,6 +2057,54 @@ namespace dxup {
   }
 
   // ============================================================
+  // View extents
+  // ============================================================
+
+  // How many mip levels and array layers a resource has, which a view of it
+  // is clipped to when the view is created: neither the view's description
+  // nor the resource's changes afterwards, so the hazard passes compare
+  // what the view covers without reading the resource again.
+  struct D3D11ViewExtent {
+    uint32_t mips = 1;
+    uint32_t layers = 1;
+  };
+
+  // Read once per view: the descriptions are taken with qualified calls, as
+  // the classes are DXUP's own and the vtable of the COM interface is not
+  // worth a call here either.
+  inline D3D11ViewExtent viewExtent(ID3D11Resource* resource) {
+    D3D11ViewExtent extent;
+    if (!resource)
+      return extent;
+
+    D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    resource->GetType(&dimension);
+    switch (dimension) {
+      case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
+        D3D11_TEXTURE1D_DESC desc;
+        static_cast<D3D11Texture1D*>(static_cast<ID3D11Texture1D*>(resource))->D3D11Texture1D::GetDesc(&desc);
+        extent = { desc.MipLevels, desc.ArraySize };
+        break;
+      }
+      case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
+        D3D11_TEXTURE2D_DESC desc;
+        static_cast<D3D11Texture2D*>(static_cast<ID3D11Texture2D*>(resource))->D3D11Texture2D::GetDesc(&desc);
+        extent = { desc.MipLevels, desc.ArraySize };
+        break;
+      }
+      case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
+        D3D11_TEXTURE3D_DESC desc;
+        static_cast<D3D11Texture3D*>(static_cast<ID3D11Texture3D*>(resource))->D3D11Texture3D::GetDesc(&desc);
+        extent = { desc.MipLevels, 1 };
+        break;
+      }
+      default:
+        break;
+    }
+    return extent;
+  }
+
+  // ============================================================
   // D3D11ShaderResourceView
   // ============================================================
 
@@ -2072,6 +2120,7 @@ namespace dxup {
       , m_imageView(std::move(view)) {
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_imageView.get());
+      m_extent = viewExtent(m_resource);
       D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
       if (m_resource)
         m_resource->GetType(&dim);
@@ -2169,6 +2218,9 @@ namespace dxup {
     IBackendBufferView* GetBackendBufferView() const { return static_cast<IBackendBufferView*>(this->bindData(2)); }
     // The texture viewed when it has a forced multisampled copy.
     D3D11Texture2D* GetForcedMsaaTexture() const { return m_forcedMsaaTexture; }
+    // How many mip levels and array layers its resource has, which the range
+    // the hazard passes compare it by is clipped to.
+    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
     bool ReadsStencil() const {
       return m_desc.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || m_desc.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
     }
@@ -2179,6 +2231,7 @@ namespace dxup {
     Rc<IBackendImageView>           m_imageView;
     Rc<IBackendBufferView>          m_bufferView;
     D3D11Texture2D*                 m_forcedMsaaTexture = nullptr;
+    D3D11ViewExtent                 m_extent;
     UINT                            m_planeSlice = 0;
 
     D3D10ShaderResourceView m_d3d10{this};
@@ -2204,6 +2257,7 @@ namespace dxup {
         m_shadowSampleCount = shadow->getDesc().sampleCount;
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_view.get());
+      m_extent = viewExtent(m_resource);
       DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
       bool castable = false;
       if (IBackendImage* image = m_view ? m_view->getImage() : nullptr) {
@@ -2282,6 +2336,9 @@ namespace dxup {
     DXGI_FORMAT GetPipelineFormat() const { return m_pipelineFormat; }
     uint32_t GetSampleCount() const { return m_sampleCount; }
     uint32_t GetSampleQuality() const { return m_sampleQuality; }
+    // How many mip levels and array layers its resource has, which the range
+    // the hazard passes compare it by is clipped to.
+    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
 
     // The view of the multisampled copy of forced multisampling, which the
     // immediate context draws into, and its sample count.
@@ -2297,6 +2354,7 @@ namespace dxup {
     DXGI_FORMAT                   m_pipelineFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t                      m_sampleCount = 0;
     uint32_t                      m_sampleQuality = 0;
+    D3D11ViewExtent               m_extent;
     UINT                          m_planeSlice = 0;
 
     D3D10RenderTargetView m_d3d10{this};
@@ -2322,6 +2380,7 @@ namespace dxup {
         m_shadowSampleCount = shadow->getDesc().sampleCount;
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_view.get());
+      m_extent = viewExtent(m_resource);
       DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
       if (IBackendImage* image = m_view ? m_view->getImage() : nullptr) {
         resourceFormat = image->getDesc().format;
@@ -2375,6 +2434,9 @@ namespace dxup {
     DXGI_FORMAT GetPipelineFormat() const { return m_pipelineFormat; }
     uint32_t GetSampleCount() const { return m_sampleCount; }
     uint32_t GetSampleQuality() const { return m_sampleQuality; }
+    // How many mip levels and array layers its resource has, which the range
+    // the hazard passes compare it by is clipped to.
+    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
 
     // The view of the multisampled copy of forced multisampling, and its
     // sample count.
@@ -2400,6 +2462,7 @@ namespace dxup {
     DXGI_FORMAT                   m_pipelineFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t                      m_sampleCount = 0;
     uint32_t                      m_sampleQuality = 0;
+    D3D11ViewExtent               m_extent;
 
     D3D10DepthStencilView m_d3d10{this};
   };
@@ -2420,6 +2483,7 @@ namespace dxup {
       , m_imageView(std::move(view)) {
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_imageView.get());
+      m_extent = viewExtent(m_resource);
       if (IBackendImage* image = m_imageView ? m_imageView->getImage() : nullptr)
         m_planeSlice = getViewPlaneSlice(image->getDesc().format, m_desc.Format);
     }
@@ -2497,12 +2561,16 @@ namespace dxup {
 
     IBackendImageView* GetBackendView() const { return static_cast<IBackendImageView*>(this->bindData(1)); }
     IBackendBufferView* GetBackendBufferView() const { return static_cast<IBackendBufferView*>(this->bindData(2)); }
+    // How many mip levels and array layers its resource has, which the range
+    // the hazard passes compare it by is clipped to.
+    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
 
   private:
     D3D11_UNORDERED_ACCESS_VIEW_DESC m_desc;
     ID3D11Resource*                  m_resource;
     Rc<IBackendImageView>            m_imageView;
     Rc<IBackendBufferView>           m_bufferView;
+    D3D11ViewExtent                  m_extent;
     UINT                             m_planeSlice = 0;
   };
 
