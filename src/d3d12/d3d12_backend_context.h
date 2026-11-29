@@ -27,14 +27,19 @@ namespace dxup::d3d12 {
   constexpr uint32_t kMaxRenderTargets    = 8;
   constexpr uint32_t kMaxViewports        = 16;
   constexpr uint32_t kMaxQueriesPerHeap   = 4096;
-  // Applications flush several times a frame, and this layer submits early
-  // every 64 draws besides the partition flushes: a frame of 3000 draws
-  // makes more than 24 command lists, so a ring of 8 handed a slot back
-  // while the GPU still ran the list of the slot before it, and
-  // resetCommandList waited for it mid-frame. Enough slots that a reused
-  // allocator belongs to an earlier frame, and few enough that the upload
-  // scratch each of them carries (kDefaultUploadScratchCapacity) stays
-  // affordable.
+  // Submissions are not one a frame. A descriptor partition switch submits
+  // the open list when the partition it moves to is still in it (three
+  // partitions a heap, and the switch then waits for that partition's fence:
+  // the stall this ring exists to keep off the recording thread), sampler
+  // tables submit it once they fill half their heap, and a staging readback
+  // and a present submit it too. kDrawOpsFlushThreshold draws is the only
+  // draw-count rule and is rarely reached; the early submission of
+  // submitIfGpuIdle waits for the GPU to be idle first, so it never deepens
+  // the ring. Each submission takes the next allocator, and resetCommandList
+  // hands one back only once the GPU ran the list that last used it: with 8,
+  // a busy frame came round to an allocator the GPU was still on and waited
+  // mid-frame. 24 keep a reused allocator an earlier frame's, and few enough
+  // that the upload scratch each of them carries stays affordable.
   constexpr uint32_t kCommandAllocatorRingSize = 24;
   // Shader-visible descriptor heaps are split into partitions that are
   // filled one after the other across submissions.
@@ -77,14 +82,16 @@ namespace dxup::d3d12 {
   // Upload buffers a command list may collect before it is submitted (less
   // in a 32-bit process: their memory is address space).
   constexpr uint64_t kPendingUploadFlushThreshold = (sizeof(void*) == 4 ? 32ull : 128ull) * 1024ull * 1024ull;
-  // The upload ring's slot per command allocator: the ring is what this is
-  // multiplied by, so 24 slots of 4 MB come to 96 MB where 8 slots of 8 MB
-  // came to 64. One slot holds what the updates between two early
-  // submissions add up to, which for an interval of draws rarely reaches
-  // 1 MB. A request larger than the slot grows it. 2 MB in a 32-bit process,
-  // where upload memory is address space, and a grown slot goes back to that
-  // once its allocator comes round again.
-  constexpr uint64_t kDefaultUploadScratchCapacity = (sizeof(void*) == 4 ? 2ull : 4ull) * 1024ull * 1024ull;
+  // The upload ring's slot per command allocator: the ring multiplies this,
+  // so the two are chosen together. 24 slots of 2 MB come to 48 MB where the
+  // 8 slots of 8 MB they replace came to 64, and 24 slots of 640 KB come to
+  // 15 MB where 8 slots of 2 MB came to 16: both below what they replace. A
+  // slot is made when it is first used and holds what the updates between two
+  // submissions add up to, which for an interval of draws rarely reaches a
+  // megabyte; a request larger than it grows it, and in a 32-bit process,
+  // where upload memory is address space, a grown slot goes back to this once
+  // its allocator comes round again.
+  constexpr uint64_t kDefaultUploadScratchCapacity = (sizeof(void*) == 4 ? 640ull : 2048ull) * 1024ull;
 
   // ============================================================
   // D3D12 Backend Context
