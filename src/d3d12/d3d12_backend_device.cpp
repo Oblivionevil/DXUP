@@ -1082,8 +1082,13 @@ namespace dxup::d3d12 {
       std::lock_guard<std::mutex> registryLock(m_spareRegistry->mutex);
       m_spareRegistry->images.push_back(weak_from_this());
     }
-    logMessage(LogLevel::Info, "renameStaging: image %p, %llu bytes, %zu spares", static_cast<void*>(this),
-      static_cast<unsigned long long>(size), spares);
+    // An application streaming textures renames them all the while: the first
+    // ones tell the story, the rest would only queue on the log's mutex.
+    static std::atomic<uint32_t> s_renameStagingLogCount{ 0 };
+    if (++s_renameStagingLogCount <= 64) {
+      logMessage(LogLevel::Info, "renameStaging: image %p, %llu bytes, %zu spares", static_cast<void*>(this),
+        static_cast<unsigned long long>(size), spares);
+    }
     return true;
   }
 
@@ -1110,32 +1115,46 @@ namespace dxup::d3d12 {
       return nullptr;
     m_stagingMaps++;
     const auto& footprint = m_staging.footprints[subresource];
-    if (!m_interleavedTexelSize) {
-      // Planar video formats follow plane after plane, as D3D11 maps them.
+    const uint32_t stencilIndex = subresource + subresources;
+    if (!m_interleavedTexelSize || stencilIndex >= m_staging.footprints.size()) {
+      // Planar video formats follow plane after plane, as D3D11 maps them, and
+      // a depth-stencil image whose device laid only one plane out holds its
+      // depth plane alone.
       layout.offset     = 0;
       layout.rowPitch   = footprint.Footprint.RowPitch;
       layout.depthPitch = footprint.Footprint.RowPitch * m_staging.numRows[subresource];
       return m_mappedData + footprint.Offset;
     }
 
-    const auto& stencil = m_staging.footprints[subresource + subresources];
+    const auto& stencil = m_staging.footprints[stencilIndex];
     const uint32_t width = footprint.Footprint.Width;
     const uint32_t height = footprint.Footprint.Height;
     const uint32_t rowPitch = width * m_interleavedTexelSize;
     auto& texels = m_interleaved[subresource];
     texels.resize(size_t(rowPitch) * height);
+    const bool wordRows = depthRowIsWordAligned(footprint);
     for (uint32_t y = 0; y < height; y++) {
       const auto* depthRow = reinterpret_cast<const uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       const uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       uint8_t* out = texels.data() + size_t(y) * rowPitch;
-      for (uint32_t x = 0; x < width; x++) {
-        if (m_interleavedTexelSize == 4) {
-          const uint32_t value = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
-          std::memcpy(out + x * 4, &value, 4);
-        } else {
-          const uint64_t value = uint64_t(depthRow[x]) | (uint64_t(stencilRow[x]) << 32);
-          std::memcpy(out + x * 8, &value, 8);
+      if (!wordRows) {
+        for (uint32_t x = 0; x < width; x++) {
+          if (m_interleavedTexelSize == 4) {
+            const uint32_t value = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
+            std::memcpy(out + x * 4, &value, 4);
+          } else {
+            const uint64_t value = uint64_t(depthRow[x]) | (uint64_t(stencilRow[x]) << 32);
+            std::memcpy(out + x * 8, &value, 8);
+          }
         }
+      } else if (m_interleavedTexelSize == 4) {
+        auto* row = reinterpret_cast<uint32_t*>(out);
+        for (uint32_t x = 0; x < width; x++)
+          row[x] = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
+      } else {
+        auto* row = reinterpret_cast<uint64_t*>(out);
+        for (uint32_t x = 0; x < width; x++)
+          row[x] = uint64_t(depthRow[x]) | (uint64_t(stencilRow[x]) << 32);
       }
     }
     m_interleavedWritable[subresource] = mode != MapMode::Read;
@@ -1152,30 +1171,118 @@ namespace dxup::d3d12 {
       return;
     m_interleavedWritable[subresource] = 0;
     const uint32_t subresources = getMipLevelCount() * getArraySubresourceCount();
+    // A device that laid a depth-stencil image out as one plane leaves the
+    // stencil plane without an entry: the memory holds the depth plane alone,
+    // and this image was never mapped interleaved.
+    if (subresource + subresources >= m_staging.footprints.size())
+      return;
     const auto& footprint = m_staging.footprints[subresource];
     const auto& stencil = m_staging.footprints[subresource + subresources];
     const uint32_t width = footprint.Footprint.Width;
     const uint32_t height = footprint.Footprint.Height;
     const uint32_t rowPitch = width * m_interleavedTexelSize;
     const auto& texels = m_interleaved[subresource];
+    const bool wordRows = depthRowIsWordAligned(footprint);
     for (uint32_t y = 0; y < height; y++) {
       auto* depthRow = reinterpret_cast<uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       const uint8_t* in = texels.data() + size_t(y) * rowPitch;
-      for (uint32_t x = 0; x < width; x++) {
-        if (m_interleavedTexelSize == 4) {
-          uint32_t value = 0;
-          std::memcpy(&value, in + x * 4, 4);
+      if (!wordRows) {
+        for (uint32_t x = 0; x < width; x++) {
+          if (m_interleavedTexelSize == 4) {
+            uint32_t value = 0;
+            std::memcpy(&value, in + x * 4, 4);
+            depthRow[x] = value & 0x00FFFFFFu;
+            stencilRow[x] = uint8_t(value >> 24);
+          } else {
+            uint64_t value = 0;
+            std::memcpy(&value, in + x * 8, 8);
+            depthRow[x] = uint32_t(value);
+            stencilRow[x] = uint8_t(value >> 32);
+          }
+        }
+      } else if (m_interleavedTexelSize == 4) {
+        const auto* row = reinterpret_cast<const uint32_t*>(in);
+        for (uint32_t x = 0; x < width; x++) {
+          const uint32_t value = row[x];
           depthRow[x] = value & 0x00FFFFFFu;
           stencilRow[x] = uint8_t(value >> 24);
-        } else {
-          uint64_t value = 0;
-          std::memcpy(&value, in + x * 8, 8);
+        }
+      } else {
+        const auto* row = reinterpret_cast<const uint64_t*>(in);
+        for (uint32_t x = 0; x < width; x++) {
+          const uint64_t value = row[x];
           depthRow[x] = uint32_t(value);
           stencilRow[x] = uint8_t(value >> 32);
         }
       }
     }
+  }
+
+  bool D3D12BackendImage::getCopyableLayout(ID3D12Device* device, UINT subresource,
+                                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                                            UINT& numRows, UINT64& rowSizeBytes, UINT64& slotBytes) const {
+    std::lock_guard<std::mutex> lock(m_copyableLayoutMutex);
+    if (!m_copyableLayoutState) {
+      // Without a device there is nothing to ask and nothing to remember: the
+      // layout stays open for the next copy. A device that has no layout for
+      // the image is not asked again.
+      if (!device)
+        return false;
+      m_copyableLayoutState = fillCopyableLayout(device) ? 1 : 2;
+    }
+    const CopyableLayout& layout = m_copyableLayout;
+    if (m_copyableLayoutState != 1 || subresource >= layout.footprints.size())
+      return false;
+    footprint    = layout.footprints[subresource];
+    numRows      = layout.numRows[subresource];
+    rowSizeBytes = layout.rowSizes[subresource];
+    slotBytes    = layout.slotSizes[subresource];
+    return true;
+  }
+
+  bool D3D12BackendImage::fillCopyableLayout(ID3D12Device* device) const {
+    CopyableLayout& layout = m_copyableLayout;
+    layout = CopyableLayout();
+    // Nothing to ask the device without one.
+    if (!device)
+      return false;
+    const D3D12_RESOURCE_DESC desc = getTextureDesc();
+    // A staging image holds its subresources the way createStagingImage laid
+    // them out, plane count and all: the layout has to name them the same or
+    // the second plane of a depth-stencil image is read as the wrong one.
+    const UINT subresources = isStaging()
+      ? static_cast<UINT>(m_staging.footprints.size())
+      : getMipLevelCount() * getArraySubresourceCount() * getPlaneCount();
+    if (!subresources)
+      return false;
+    layout.footprints.resize(subresources);
+    layout.numRows.resize(subresources);
+    layout.rowSizes.resize(subresources);
+    layout.slotSizes.resize(subresources);
+    UINT64 layoutBytes = 0;
+    device->GetCopyableFootprints(&desc, 0, subresources, 0, layout.footprints.data(),
+      layout.numRows.data(), layout.rowSizes.data(), &layoutBytes);
+    // The device lays nothing out for a description it cannot place; the
+    // caller asks it directly and hears the same.
+    if (!layoutBytes || layoutBytes == UINT64_MAX) {
+      layout = CopyableLayout();
+      return false;
+    }
+    // Each subresource starts where the one before it ends, so what the set
+    // reserves for one is its room up to the next, padding included; its own
+    // rows and slices are the floor, for a layout that shares one footprint
+    // between subresources.
+    for (UINT subresource = 0; subresource < subresources; subresource++) {
+      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed = layout.footprints[subresource];
+      const uint64_t offset = placed.Offset;
+      const uint64_t next = subresource + 1 < subresources ? layout.footprints[subresource + 1].Offset : layoutBytes;
+      const uint64_t room = next > offset ? next - offset : 0;
+      const uint64_t span = uint64_t(placed.Footprint.RowPitch) * layout.numRows[subresource]
+        * placed.Footprint.Depth;
+      layout.slotSizes[subresource] = room > span ? room : span;
+    }
+    return true;
   }
 
   // ============================================================
@@ -3198,6 +3305,75 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  namespace {
+
+    // The typed member of a typeless format's family that names it in a clear
+    // value or a view: Direct3D 12 takes no typeless format there, only one of
+    // the family's own.
+    DXGI_FORMAT typedColorFormat(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R32G32B32_TYPELESS:    return DXGI_FORMAT_R32G32B32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:     return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R32_TYPELESS:          return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:        return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case DXGI_FORMAT_R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R16_TYPELESS:          return DXGI_FORMAT_R16_FLOAT;
+        case DXGI_FORMAT_R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_BC1_TYPELESS:          return DXGI_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_TYPELESS:          return DXGI_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_TYPELESS:          return DXGI_FORMAT_BC3_UNORM;
+        case DXGI_FORMAT_BC4_TYPELESS:          return DXGI_FORMAT_BC4_UNORM;
+        case DXGI_FORMAT_BC5_TYPELESS:          return DXGI_FORMAT_BC5_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_BC6H_TYPELESS:         return DXGI_FORMAT_BC6H_UF16;
+        case DXGI_FORMAT_BC7_TYPELESS:          return DXGI_FORMAT_BC7_UNORM;
+        default:                                return DXGI_FORMAT_UNKNOWN;
+      }
+    }
+
+    // The textures a compressed load has hundreds of: their creation keeps a
+    // trace of its own past the images every creation logs.
+    bool isBlockCompressedFormat(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_BC1_TYPELESS:
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS:
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC4_TYPELESS:
+        case DXGI_FORMAT_BC4_UNORM:
+        case DXGI_FORMAT_BC4_SNORM:
+        case DXGI_FORMAT_BC5_TYPELESS:
+        case DXGI_FORMAT_BC5_UNORM:
+        case DXGI_FORMAT_BC5_SNORM:
+        case DXGI_FORMAT_BC6H_TYPELESS:
+        case DXGI_FORMAT_BC6H_UF16:
+        case DXGI_FORMAT_BC6H_SF16:
+        case DXGI_FORMAT_BC7_TYPELESS:
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+          return true;
+
+        default:
+          return false;
+      }
+    }
+
+  }
+#endif
+
   Rc<IBackendImage> D3D12BackendDevice::createImage(const ImageDesc& desc) {
     HitchScope hitch("createImage", uint64_t(desc.width) * desc.height);
 #ifdef _WIN32
@@ -3291,8 +3467,14 @@ namespace dxup::d3d12 {
 
     if (static_cast<uint32_t>(desc.bindFlags & BindFlags::RenderTarget)) {
       resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-      if (!isTypeless) {
-        optimizedClear.Format = desc.format;
+      // A typeless target takes an optimized clear value too: without one the
+      // driver keeps no compression metadata for the target, and its clears and
+      // resolves stay on the uncompressed path. The value names the family's
+      // typed member, which is the only format a typeless resource accepts
+      // there; a format outside the family fails resource creation.
+      const DXGI_FORMAT clearFormat = isTypeless ? typedColorFormat(resourceDesc.Format) : desc.format;
+      if (clearFormat != DXGI_FORMAT_UNKNOWN) {
+        optimizedClear.Format = clearFormat;
         clearValue = &optimizedClear;
       }
     }
@@ -3423,42 +3605,16 @@ namespace dxup::d3d12 {
     if (shared)
       image->setSharedSync(std::make_shared<D3D12SharedSync>());
 
-    auto isTrackedDebugFormat = [](DXGI_FORMAT format) {
-      switch (format) {
-        case DXGI_FORMAT_BC1_TYPELESS:
-        case DXGI_FORMAT_BC1_UNORM:
-        case DXGI_FORMAT_BC1_UNORM_SRGB:
-        case DXGI_FORMAT_BC2_TYPELESS:
-        case DXGI_FORMAT_BC2_UNORM:
-        case DXGI_FORMAT_BC2_UNORM_SRGB:
-        case DXGI_FORMAT_BC3_TYPELESS:
-        case DXGI_FORMAT_BC3_UNORM:
-        case DXGI_FORMAT_BC3_UNORM_SRGB:
-        case DXGI_FORMAT_BC4_TYPELESS:
-        case DXGI_FORMAT_BC4_UNORM:
-        case DXGI_FORMAT_BC4_SNORM:
-        case DXGI_FORMAT_BC5_TYPELESS:
-        case DXGI_FORMAT_BC5_UNORM:
-        case DXGI_FORMAT_BC5_SNORM:
-        case DXGI_FORMAT_BC6H_TYPELESS:
-        case DXGI_FORMAT_BC6H_UF16:
-        case DXGI_FORMAT_BC6H_SF16:
-        case DXGI_FORMAT_BC7_TYPELESS:
-        case DXGI_FORMAT_BC7_UNORM:
-        case DXGI_FORMAT_BC7_UNORM_SRGB:
-          return true;
-
-        default:
-          return false;
-      }
-    };
-
     // Images are created on any thread: each takes a number of its own.
     static std::atomic<uint32_t> s_imageCreateLogCount{ 0 };
     const uint32_t imageLogId = ++s_imageCreateLogCount;
-    if (imageLogId <= 256
-     || isTrackedDebugFormat(desc.format)
-     || isTrackedDebugFormat(resourceDesc.Format)) {
+    // Block-compressed creations keep a cap of their own, so that a defect
+    // only they show still has lines past the first 256 images while a
+    // compressed load stops queueing on the log's mutex like any other.
+    static std::atomic<uint32_t> s_blockCompressedLogCount{ 0 };
+    const bool blockCompressed = isBlockCompressedFormat(desc.format)
+      || isBlockCompressedFormat(resourceDesc.Format);
+    if (imageLogId <= 256 || (blockCompressed && ++s_blockCompressedLogCount <= 256)) {
       logMessage(LogLevel::Info,
         "createImage-ok: id=%u img=%p res=%p %ux%ux%u mip=%u array=%u sample=%u origFmt=%u resFmt=%u bind=0x%x usage=%u cpu=0x%x misc=0x%x flags=0x%x state=0x%x",
         imageLogId,
@@ -4977,12 +5133,17 @@ namespace dxup::d3d12 {
     psoDesc.DepthStencilState.FrontFace = convertStencilOp(desc.depthStencilState.frontFace);
     psoDesc.DepthStencilState.BackFace  = convertStencilOp(desc.depthStencilState.backFace);
 
-    logMessage(LogLevel::Info, "createGfxPSO-step6: render targets numRT=%u rtvFmt[0]=%u rtvFmt[1]=%u rtvFmt[2]=%u rtvFmt[3]=%u",
-      desc.numRenderTargets,
-      desc.numRenderTargets > 0 ? static_cast<uint32_t>(desc.rtvFormats[0]) : 0u,
-      desc.numRenderTargets > 1 ? static_cast<uint32_t>(desc.rtvFormats[1]) : 0u,
-      desc.numRenderTargets > 2 ? static_cast<uint32_t>(desc.rtvFormats[2]) : 0u,
-      desc.numRenderTargets > 3 ? static_cast<uint32_t>(desc.rtvFormats[3]) : 0u);
+    // Compiler threads build these by the thousand during a load: the first
+    // ones tell the state apart, the rest would only queue on the log's mutex.
+    static std::atomic<uint32_t> s_psoTargetsLogCount{ 0 };
+    if (++s_psoTargetsLogCount <= 128) {
+      logMessage(LogLevel::Info, "createGfxPSO-step6: render targets numRT=%u rtvFmt[0]=%u rtvFmt[1]=%u rtvFmt[2]=%u rtvFmt[3]=%u",
+        desc.numRenderTargets,
+        desc.numRenderTargets > 0 ? static_cast<uint32_t>(desc.rtvFormats[0]) : 0u,
+        desc.numRenderTargets > 1 ? static_cast<uint32_t>(desc.rtvFormats[1]) : 0u,
+        desc.numRenderTargets > 2 ? static_cast<uint32_t>(desc.rtvFormats[2]) : 0u,
+        desc.numRenderTargets > 3 ? static_cast<uint32_t>(desc.rtvFormats[3]) : 0u);
+    }
     // Render targets
     psoDesc.NumRenderTargets = desc.numRenderTargets;
     for (uint32_t i = 0; i < desc.numRenderTargets; i++)
@@ -5065,9 +5226,10 @@ namespace dxup::d3d12 {
     }
 
     ComPtr<ID3D12PipelineState> pso;
-    logMessage(LogLevel::Info, "createGfxPSO-step9: calling CreateGraphicsPipelineState device=%p rootSig=%p sampleMask=0x%X",
-      m_device.Get(), psoDesc.pRootSignature, psoDesc.SampleMask);
-    {
+    static std::atomic<uint32_t> s_psoCallLogCount{ 0 };
+    if (++s_psoCallLogCount <= 128) {
+      logMessage(LogLevel::Info, "createGfxPSO-step9: calling CreateGraphicsPipelineState device=%p rootSig=%p sampleMask=0x%X",
+        m_device.Get(), psoDesc.pRootSignature, psoDesc.SampleMask);
       // The whole fixed state, to compare pipelines of two programs.
       const D3D12_RENDER_TARGET_BLEND_DESC& b = psoDesc.BlendState.RenderTarget[0];
       const D3D12_RASTERIZER_DESC& r = psoDesc.RasterizerState;
