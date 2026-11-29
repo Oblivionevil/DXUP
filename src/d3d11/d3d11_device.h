@@ -54,9 +54,9 @@ namespace dxup {
     }
   }
 
-  // Keys of the device's state object caches: the description copied into
-  // zeroed memory without the padding bytes it may have, so that equal
-  // descriptions compare equal, then compared and hashed as 32-bit words.
+  // Keys of the device's state object caches: the description copied
+  // field by field into zeroed memory, so that padding bytes compare equal,
+  // then compared and hashed as 32-bit words.
   template<typename Desc>
   struct StateCacheKey {
     static_assert(sizeof(Desc) % 4 == 0, "descriptions consist of 32-bit words");
@@ -68,54 +68,35 @@ namespace dxup {
   struct StateCacheKeyHash {
     template<typename Desc>
     size_t operator()(const StateCacheKey<Desc>& key) const {
-      constexpr size_t kWords = sizeof(Desc) / 4;
-      static_assert(kWords > 0u, "a description has words");
-      const auto* bytes = reinterpret_cast<const uint8_t*>(&key.desc);
-      auto word = [bytes](size_t i) {
-        uint32_t w;
-        std::memcpy(&w, bytes + i * 4, 4);
-        return w;
-      };
-      // Four independent lanes, so the multiplies of consecutive words
-      // overlap instead of each waiting for the one before it, as the
-      // pipeline key hashes its words (a blend description is 82 of them).
-      uint32_t lane0 = 0x9e3779b9u, lane1 = 0x85ebca6bu, lane2 = 0xc2b2ae35u, lane3 = 0x27d4eb2fu;
-      size_t i = 0;
-      for (; i + 4 <= kWords; i += 4) {
-        lane0 = (lane0 ^ word(i)) * 0xcc9e2d51u;
-        lane1 = (lane1 ^ word(i + 1)) * 0xcc9e2d51u;
-        lane2 = (lane2 ^ word(i + 2)) * 0xcc9e2d51u;
-        lane3 = (lane3 ^ word(i + 3)) * 0xcc9e2d51u;
+      uint32_t words[sizeof(Desc) / 4];
+      std::memcpy(words, &key.desc, sizeof(words));
+      uint64_t hash = 1469598103934665603ull;
+      for (uint32_t word : words) {
+        hash ^= word;
+        hash = fnv64Multiply(hash);
       }
-      // At most three words are left: at most three multiplies in a row.
-      for (; i < kWords; i++)
-        lane0 = (lane0 ^ word(i)) * 0xcc9e2d51u;
-      uint32_t low  = lane0 ^ ((lane1 >> 11) | (lane1 << 21));
-      uint32_t high = lane2 ^ ((lane3 >> 17) | (lane3 << 15));
-      low  ^= low >> 16;  low  *= 0x85ebca6bu; low  ^= low >> 13;
-      high ^= high >> 16; high *= 0xc2b2ae35u; high ^= high >> 13;
-      // The lanes' halves join in one word: above each other where size_t
-      // has 64 bits, folded together where it has 32 and has no room for
-      // them (a shift by the width of the type is undefined, so the shift
-      // goes to nothing there).
-      constexpr unsigned kHighShift = sizeof(size_t) >= 8 ? 32u : 0u;
-      return size_t(low) ^ (size_t(high) << kHighShift);
+      return size_t(hash ^ (hash >> 32));
     }
   };
 
-  // A render target blend description is nine 32-bit words and a byte at a
-  // 40-byte stride: the three bytes after the write mask are padding, which
-  // the caller may leave anything in, so the fields are copied without them.
   inline StateCacheKey<D3D11_BLEND_DESC1> blendStateKey(const D3D11_BLEND_DESC1& desc) {
-    static_assert(sizeof(D3D11_RENDER_TARGET_BLEND_DESC1) == 40, "layout");
-    static_assert(offsetof(D3D11_RENDER_TARGET_BLEND_DESC1, RenderTargetWriteMask) == 36, "layout");
-    static_assert(offsetof(D3D11_BLEND_DESC1, RenderTarget) == 8, "layout");
-    constexpr size_t kTargetBytes = offsetof(D3D11_RENDER_TARGET_BLEND_DESC1, RenderTargetWriteMask) + sizeof(UINT8);
     StateCacheKey<D3D11_BLEND_DESC1> key;
-    std::memcpy(&key.desc.AlphaToCoverageEnable, &desc.AlphaToCoverageEnable,
-      offsetof(D3D11_BLEND_DESC1, RenderTarget));
-    for (int i = 0; i < 8; i++)
-      std::memcpy(&key.desc.RenderTarget[i], &desc.RenderTarget[i], kTargetBytes);
+    key.desc.AlphaToCoverageEnable  = desc.AlphaToCoverageEnable;
+    key.desc.IndependentBlendEnable = desc.IndependentBlendEnable;
+    for (int i = 0; i < 8; i++) {
+      const auto& from = desc.RenderTarget[i];
+      auto& to = key.desc.RenderTarget[i];
+      to.BlendEnable           = from.BlendEnable;
+      to.LogicOpEnable         = from.LogicOpEnable;
+      to.SrcBlend              = from.SrcBlend;
+      to.DestBlend             = from.DestBlend;
+      to.BlendOp               = from.BlendOp;
+      to.SrcBlendAlpha         = from.SrcBlendAlpha;
+      to.DestBlendAlpha        = from.DestBlendAlpha;
+      to.BlendOpAlpha          = from.BlendOpAlpha;
+      to.LogicOp               = from.LogicOp;
+      to.RenderTargetWriteMask = from.RenderTargetWriteMask;
+    }
     return key;
   }
 
@@ -2076,54 +2057,6 @@ namespace dxup {
   }
 
   // ============================================================
-  // View extents
-  // ============================================================
-
-  // How many mip levels and array layers a resource has, which a view of it
-  // is clipped to when the view is created: neither the view's description
-  // nor the resource's changes afterwards, so the hazard passes compare
-  // what the view covers without reading the resource again.
-  struct D3D11ViewExtent {
-    uint32_t mips = 1;
-    uint32_t layers = 1;
-  };
-
-  // Read once per view: the descriptions are taken with qualified calls, as
-  // the classes are DXUP's own and the vtable of the COM interface is not
-  // worth a call here either.
-  inline D3D11ViewExtent viewExtent(ID3D11Resource* resource) {
-    D3D11ViewExtent extent;
-    if (!resource)
-      return extent;
-
-    D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-    resource->GetType(&dimension);
-    switch (dimension) {
-      case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-        D3D11_TEXTURE1D_DESC desc;
-        static_cast<D3D11Texture1D*>(static_cast<ID3D11Texture1D*>(resource))->D3D11Texture1D::GetDesc(&desc);
-        extent = { desc.MipLevels, desc.ArraySize };
-        break;
-      }
-      case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-        D3D11_TEXTURE2D_DESC desc;
-        static_cast<D3D11Texture2D*>(static_cast<ID3D11Texture2D*>(resource))->D3D11Texture2D::GetDesc(&desc);
-        extent = { desc.MipLevels, desc.ArraySize };
-        break;
-      }
-      case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-        D3D11_TEXTURE3D_DESC desc;
-        static_cast<D3D11Texture3D*>(static_cast<ID3D11Texture3D*>(resource))->D3D11Texture3D::GetDesc(&desc);
-        extent = { desc.MipLevels, 1 };
-        break;
-      }
-      default:
-        break;
-    }
-    return extent;
-  }
-
-  // ============================================================
   // D3D11ShaderResourceView
   // ============================================================
 
@@ -2139,7 +2072,6 @@ namespace dxup {
       , m_imageView(std::move(view)) {
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_imageView.get());
-      m_extent = viewExtent(m_resource);
       D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
       if (m_resource)
         m_resource->GetType(&dim);
@@ -2237,9 +2169,6 @@ namespace dxup {
     IBackendBufferView* GetBackendBufferView() const { return static_cast<IBackendBufferView*>(this->bindData(2)); }
     // The texture viewed when it has a forced multisampled copy.
     D3D11Texture2D* GetForcedMsaaTexture() const { return m_forcedMsaaTexture; }
-    // How many mip levels and array layers its resource has, which the range
-    // the hazard passes compare it by is clipped to.
-    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
     bool ReadsStencil() const {
       return m_desc.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || m_desc.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
     }
@@ -2250,7 +2179,6 @@ namespace dxup {
     Rc<IBackendImageView>           m_imageView;
     Rc<IBackendBufferView>          m_bufferView;
     D3D11Texture2D*                 m_forcedMsaaTexture = nullptr;
-    D3D11ViewExtent                 m_extent;
     UINT                            m_planeSlice = 0;
 
     D3D10ShaderResourceView m_d3d10{this};
@@ -2276,7 +2204,6 @@ namespace dxup {
         m_shadowSampleCount = shadow->getDesc().sampleCount;
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_view.get());
-      m_extent = viewExtent(m_resource);
       DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
       bool castable = false;
       if (IBackendImage* image = m_view ? m_view->getImage() : nullptr) {
@@ -2355,9 +2282,6 @@ namespace dxup {
     DXGI_FORMAT GetPipelineFormat() const { return m_pipelineFormat; }
     uint32_t GetSampleCount() const { return m_sampleCount; }
     uint32_t GetSampleQuality() const { return m_sampleQuality; }
-    // How many mip levels and array layers its resource has, which the range
-    // the hazard passes compare it by is clipped to.
-    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
 
     // The view of the multisampled copy of forced multisampling, which the
     // immediate context draws into, and its sample count.
@@ -2373,7 +2297,6 @@ namespace dxup {
     DXGI_FORMAT                   m_pipelineFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t                      m_sampleCount = 0;
     uint32_t                      m_sampleQuality = 0;
-    D3D11ViewExtent               m_extent;
     UINT                          m_planeSlice = 0;
 
     D3D10RenderTargetView m_d3d10{this};
@@ -2399,7 +2322,6 @@ namespace dxup {
         m_shadowSampleCount = shadow->getDesc().sampleCount;
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_view.get());
-      m_extent = viewExtent(m_resource);
       DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
       if (IBackendImage* image = m_view ? m_view->getImage() : nullptr) {
         resourceFormat = image->getDesc().format;
@@ -2453,9 +2375,6 @@ namespace dxup {
     DXGI_FORMAT GetPipelineFormat() const { return m_pipelineFormat; }
     uint32_t GetSampleCount() const { return m_sampleCount; }
     uint32_t GetSampleQuality() const { return m_sampleQuality; }
-    // How many mip levels and array layers its resource has, which the range
-    // the hazard passes compare it by is clipped to.
-    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
 
     // The view of the multisampled copy of forced multisampling, and its
     // sample count.
@@ -2481,7 +2400,6 @@ namespace dxup {
     DXGI_FORMAT                   m_pipelineFormat = DXGI_FORMAT_UNKNOWN;
     uint32_t                      m_sampleCount = 0;
     uint32_t                      m_sampleQuality = 0;
-    D3D11ViewExtent               m_extent;
 
     D3D10DepthStencilView m_d3d10{this};
   };
@@ -2502,7 +2420,6 @@ namespace dxup {
       , m_imageView(std::move(view)) {
       addResourcePrivateRef(m_resource);
       this->setBindData(m_resource, m_imageView.get());
-      m_extent = viewExtent(m_resource);
       if (IBackendImage* image = m_imageView ? m_imageView->getImage() : nullptr)
         m_planeSlice = getViewPlaneSlice(image->getDesc().format, m_desc.Format);
     }
@@ -2580,16 +2497,12 @@ namespace dxup {
 
     IBackendImageView* GetBackendView() const { return static_cast<IBackendImageView*>(this->bindData(1)); }
     IBackendBufferView* GetBackendBufferView() const { return static_cast<IBackendBufferView*>(this->bindData(2)); }
-    // How many mip levels and array layers its resource has, which the range
-    // the hazard passes compare it by is clipped to.
-    const D3D11ViewExtent& GetViewExtent() const { return m_extent; }
 
   private:
     D3D11_UNORDERED_ACCESS_VIEW_DESC m_desc;
     ID3D11Resource*                  m_resource;
     Rc<IBackendImageView>            m_imageView;
     Rc<IBackendBufferView>           m_bufferView;
-    D3D11ViewExtent                  m_extent;
     UINT                             m_planeSlice = 0;
   };
 
