@@ -1599,7 +1599,8 @@ namespace dxup::d3d12 {
       bool inputRead = false, inputOk = false;
       bool outputRead = false, outputOk = false;
     };
-    // Null when the code has no such signature (or none readable).
+    // Null when the code has no such signature (or none readable). hash names
+    // these bytes: the shader's hash, never that of a patched copy of them.
     const dxbc::Signature* shaderSignature(const void* code, size_t size, uint64_t hash, bool output);
     std::mutex m_signatureMutex;
     std::unordered_map<uint64_t, SignatureSlot> m_signatures;

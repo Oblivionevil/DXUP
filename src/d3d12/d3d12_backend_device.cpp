@@ -4646,7 +4646,8 @@ namespace dxup::d3d12 {
   }
 
   // The signature a stage of this code declares, parsed once per code (and
-  // direction): the elements and their names do not change.
+  // direction): the elements and their names do not change. hash must be the
+  // hash of these bytes, not of a patched copy of them.
   const dxbc::Signature* D3D12BackendDevice::shaderSignature(const void* code, size_t size, uint64_t hash,
                                                              bool output) {
     if (!code || !size)
@@ -4668,9 +4669,14 @@ namespace dxup::d3d12 {
     dxbc::Signature signature;
     const bool ok = dxbc::readSignature(code, size, output, signature);
     std::lock_guard<std::mutex> lock(m_signatureMutex);
-    // Another thread may have parsed it meanwhile: either entry is a parse of
-    // this code.
     SignatureSlot& slot = m_signatures[key];
+    // Another thread may have read it meanwhile, and the caller it answered
+    // walks the elements in that slot: a slot read once keeps its parse (of
+    // the same code) rather than moving a new one over it.
+    if (output ? slot.outputRead : slot.inputRead) {
+      const bool alreadyOk = output ? slot.outputOk : slot.inputOk;
+      return alreadyOk ? (output ? &slot.output : &slot.input) : nullptr;
+    }
     if (output) {
       slot.output = std::move(signature);
       slot.outputRead = true;
