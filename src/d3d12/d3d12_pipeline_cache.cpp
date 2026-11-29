@@ -108,23 +108,36 @@ namespace dxup::d3d12 {
       // name of the current one is in use.
       void begin(size_t recordSize) {
         m_used = 0;
+        m_overflow.clear();
         const size_t needed = recordSize + kMaxNames;
         if (m_data.size() < needed)
           m_data.resize(needed);
       }
       const char* add(const uint8_t* text, size_t length) {
-        char* target = m_data.data() + m_used;
+        const size_t needed = length + 1;
+        char* target = nullptr;
+        if (m_used + needed <= m_data.size()) {
+          target = m_data.data() + m_used;
+          m_used += needed;
+        } else {
+          // The size above covers every name a record it accepts can hold. A
+          // name that still does not fit takes a buffer of its own: growing
+          // the shared one would move the names already handed out, and the
+          // key is read from them after the record is.
+          m_overflow.emplace_back(needed, '\0');
+          target = m_overflow.back().data();
+        }
         if (length)
           std::memcpy(target, text, length);
         target[length] = '\0';
-        m_used += length + 1;
         return target;
       }
     private:
       // The input elements and stream-output entries a record can declare.
       static constexpr size_t kMaxNames = 32 + kMaxSoEntries;
-      std::vector<char> m_data;
-      size_t            m_used = 0;
+      std::vector<char>                m_data;
+      std::deque<std::vector<char>>    m_overflow;
+      size_t                           m_used = 0;
     };
 
     void writeStencilOp(RecordWriter& w, const StencilOpDesc& op) {
