@@ -551,22 +551,41 @@ namespace dxup::d3d12 {
       std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
       std::vector<UINT>                               numRows;
       std::vector<UINT64>                             rowSizes;
-      // The room the layout reserves for the subresource here: never less than
-      // the query for it alone reports, so a buffer that holds one of them
-      // fits.
-      std::vector<UINT64>                             totalSizes;
+      // What a copy of the subresource occupies once placed: see slotBytes
+      // below for what that figure is and is not.
+      std::vector<UINT64>                             slotSizes;
     };
-    // What one copy of a subresource needs of that layout, copied out: the
-    // footprint with the layout's own offset (the caller puts its base there),
-    // the rows and row size of the subresource, and the room the layout
-    // reserves for it. False when the device has no layout for the image or
-    // the subresource is past the last one; the caller asks the device then.
-    // The values are copied while the cache's lock is held, which retarget
-    // takes to drop the layout: a caller never holds storage another thread
-    // frees.
+    // What one copy of a subresource needs of that layout, copied out while the
+    // cache's lock is held: retarget takes the same lock to drop the layout, so
+    // a caller never holds storage another thread frees. False when the device
+    // has no layout for the image or the subresource is past the last one; the
+    // caller asks the device then.
+    //
+    //   footprint     the device's footprint for the subresource. Its Offset is
+    //                 the layout's own, 0 for subresource 0; a copy that places
+    //                 the subresource on a base of its own writes that base
+    //                 there, and Direct3D 12 requires it to be a multiple of
+    //                 D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT (512). Any other
+    //                 base makes the copy invalid.
+    //   numRows       the subresource's rows, as the device reports them.
+    //   rowSizeBytes  the bytes of one row: how much a copy reads from, or
+    //                 leaves in, a row the caller pitches itself.
+    //   slotBytes     what a copy of this subresource occupies once placed: its
+    //                 room in the layout up to the next subresource, padding
+    //                 included, and never less than its rows and slices hold.
+    //                 Measured from the base the caller writes and not from the
+    //                 layout's start, so a buffer of this size at any 512-byte
+    //                 base holds the copy. On a row-major layout a query for the
+    //                 subresource alone reports this figure where nothing pads
+    //                 before the next subresource, and up to 511 bytes less
+    //                 where something does; it never reports more. A reserved
+    //                 resource's packed mip tail does put several subresources
+    //                 over one footprint, and a query for one of them reports
+    //                 the whole tail, so a copy of that tail takes the device's
+    //                 answer rather than this.
     bool getCopyableLayout(ID3D12Device* device, UINT subresource,
                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
-                           UINT& numRows, UINT64& rowSizeBytes, UINT64& totalBytes) const;
+                           UINT& numRows, UINT64& rowSizeBytes, UINT64& slotBytes) const;
 
     // What the last clear of a view left in the image while nothing wrote it
     // since: the context leaves out a clear that would write the same again,

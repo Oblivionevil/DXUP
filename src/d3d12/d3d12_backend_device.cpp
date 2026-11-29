@@ -1221,7 +1221,7 @@ namespace dxup::d3d12 {
 
   bool D3D12BackendImage::getCopyableLayout(ID3D12Device* device, UINT subresource,
                                             D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
-                                            UINT& numRows, UINT64& rowSizeBytes, UINT64& totalBytes) const {
+                                            UINT& numRows, UINT64& rowSizeBytes, UINT64& slotBytes) const {
     std::lock_guard<std::mutex> lock(m_copyableLayoutMutex);
     if (!m_copyableLayoutState) {
       // Without a device there is nothing to ask and nothing to remember: the
@@ -1237,7 +1237,7 @@ namespace dxup::d3d12 {
     footprint    = layout.footprints[subresource];
     numRows      = layout.numRows[subresource];
     rowSizeBytes = layout.rowSizes[subresource];
-    totalBytes   = layout.totalSizes[subresource];
+    slotBytes    = layout.slotSizes[subresource];
     return true;
   }
 
@@ -1259,22 +1259,28 @@ namespace dxup::d3d12 {
     layout.footprints.resize(subresources);
     layout.numRows.resize(subresources);
     layout.rowSizes.resize(subresources);
-    layout.totalSizes.resize(subresources);
-    UINT64 totalBytes = 0;
+    layout.slotSizes.resize(subresources);
+    UINT64 layoutBytes = 0;
     device->GetCopyableFootprints(&desc, 0, subresources, 0, layout.footprints.data(),
-      layout.numRows.data(), layout.rowSizes.data(), &totalBytes);
+      layout.numRows.data(), layout.rowSizes.data(), &layoutBytes);
     // The device lays nothing out for a description it cannot place; the
     // caller asks it directly and hears the same.
-    if (!totalBytes || totalBytes == UINT64_MAX) {
+    if (!layoutBytes || layoutBytes == UINT64_MAX) {
       layout = CopyableLayout();
       return false;
     }
     // Each subresource starts where the one before it ends, so what the set
-    // reserves for one is its room up to the next, padding included.
+    // reserves for one is its room up to the next, padding included; its own
+    // rows and slices are the floor, for a layout that shares one footprint
+    // between subresources.
     for (UINT subresource = 0; subresource < subresources; subresource++) {
-      const uint64_t offset = layout.footprints[subresource].Offset;
-      const uint64_t next = subresource + 1 < subresources ? layout.footprints[subresource + 1].Offset : totalBytes;
-      layout.totalSizes[subresource] = next > offset ? next - offset : 0;
+      const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed = layout.footprints[subresource];
+      const uint64_t offset = placed.Offset;
+      const uint64_t next = subresource + 1 < subresources ? layout.footprints[subresource + 1].Offset : layoutBytes;
+      const uint64_t room = next > offset ? next - offset : 0;
+      const uint64_t span = uint64_t(placed.Footprint.RowPitch) * layout.numRows[subresource]
+        * placed.Footprint.Depth;
+      layout.slotSizes[subresource] = room > span ? room : span;
     }
     return true;
   }
