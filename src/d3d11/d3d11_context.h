@@ -7682,6 +7682,9 @@ namespace dxup {
         ID3D11ShaderResourceView* const* ppViews) {
       prefetchForBind<D3D11ShaderResourceView>(ppViews, state.srvs, startSlot, numViews,
         D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX);
+      // Whether the device forces multisampling is a setting of the device,
+      // not of the views: read once for the slots this call binds.
+      const bool forcedMsaa = m_device->HasForcedMsaa();
       for (UINT i = 0; i < numViews; i++) {
         UINT slot = startSlot + i;
         if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX)
@@ -7694,7 +7697,7 @@ namespace dxup {
         if (requested == state.srvs[slot])
           continue;
         ID3D11ShaderResourceView* view = readableView(requested);
-        if (view && m_device->HasForcedMsaa()) {
+        if (view && forcedMsaa) {
           // Deferred contexts record the read; the immediate context brings
           // the image up to date when a shader that reads the slot runs.
           if (m_isDeferred)
