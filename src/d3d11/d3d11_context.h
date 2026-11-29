@@ -64,6 +64,20 @@ namespace dxup {
   static constexpr uint32_t D3D11_PS_CS_UAV_REGISTER_COUNT_MAX = 8;
   static constexpr uint32_t SHADER_STAGE_COUNT = 6;
 
+  // Index of the lowest set bit of bits (not zero).
+  inline uint32_t lowestSetBit(uint64_t bits) {
+    unsigned long index = 0;
+#if defined(_M_X64) || defined(_M_ARM64) || defined(__x86_64__)
+    _BitScanForward64(&index, bits);
+#else
+    if (!_BitScanForward(&index, static_cast<unsigned long>(bits))) {
+      _BitScanForward(&index, static_cast<unsigned long>(bits >> 32));
+      index += 32;
+    }
+#endif
+    return static_cast<uint32_t>(index);
+  }
+
   inline bool renameSrvUavUpdatesEnabled() {
     static bool enabled = dxupSiblingExists("dxup_rename_srv_uav_updates.txt");
     return enabled;
@@ -303,7 +317,7 @@ namespace dxup {
          && m_state.ia.vertexOffsets[slot] == offset)
           continue;
 
-        replaceContextReference(m_state.ia.vertexBuffers[slot], buffer);
+        replaceVertexBuffer(m_state.ia, slot, buffer);
         m_state.ia.vertexStrides[slot] = stride;
         m_state.ia.vertexOffsets[slot] = offset;
 
@@ -810,7 +824,7 @@ namespace dxup {
       auto* shader = reinterpret_cast<ID3D11DeviceChild*>(pComputeShader);
       if (!replaceBinding<D3D11ComputeShader>(m_state.cs.shader, shader))
         return;
-      markPipelineDirty();
+      m_computePipelineDirty = true;
     }
 
     void STDMETHODCALLTYPE CSSetConstantBuffers(
@@ -843,6 +857,10 @@ namespace dxup {
         ID3D11UnorderedAccessView* const* ppUnorderedAccessViews,
         const UINT*                       pUAVInitialCounts) override {
       DXUP_CONTEXT_MT_GUARD;
+      // The hazards of all new views in one pass: unbinding for one of them
+      // leaves the compute UAVs alone.
+      D3D11ViewRange writes[D3D11_1_UAV_SLOT_COUNT_MAX];
+      UINT writeCount = 0;
       for (UINT i = 0; i < NumUAVs; i++) {
         UINT slot = StartSlot + i;
         if (slot >= D3D11_1_UAV_SLOT_COUNT_MAX)
@@ -854,9 +872,10 @@ namespace dxup {
         if (replaceContextReference(m_state.cs.uavs[slot], view)) {
           if (view && slot >= m_state.cs.uavSlotEnd)
             m_state.cs.uavSlotEnd = slot + 1;
+          invalidateWriteBindings();
           bindUnorderedAccessView(ShaderStage::Compute, slot, view);
           if (view)
-            unbindForWrite(unorderedAccessRange(view), WriteSource::Compute);
+            writes[writeCount++] = unorderedAccessRange(view);
         }
 
         if (pUAVInitialCounts && pUAVInitialCounts[i] != 0xFFFFFFFF && view) {
@@ -865,6 +884,7 @@ namespace dxup {
             m_backendCtx->setUnorderedAccessCounter(backendView, pUAVInitialCounts[i]);
         }
       }
+      unbindForWrites(writes, writeCount, WriteSource::Compute);
     }
 
     void STDMETHODCALLTYPE CSGetShader(
@@ -1037,6 +1057,9 @@ namespace dxup {
       if (!NumUAVs)
         return;
 
+      // As for compute UAVs: one hazard pass for all new views.
+      D3D11ViewRange writes[D3D11_1_UAV_SLOT_COUNT_MAX];
+      UINT writeCount = 0;
       for (UINT i = 0; i < NumUAVs; i++) {
         UINT slot = UAVStartSlot + i;
         if (slot < D3D11_1_UAV_SLOT_COUNT_MAX) {
@@ -1046,9 +1069,10 @@ namespace dxup {
           if (view && slot >= m_state.om.uavSlotEnd)
             m_state.om.uavSlotEnd = slot + 1;
           if (replaceContextReference(m_state.om.uavs[slot], view)) {
+            invalidateWriteBindings();
             bindUnorderedAccessView(ShaderStage::Pixel, slot, view);
             if (view)
-              unbindForWrite(unorderedAccessRange(view), WriteSource::OutputMerger);
+              writes[writeCount++] = unorderedAccessRange(view);
           }
 
           if (pUAVInitialCounts && pUAVInitialCounts[i] != 0xFFFFFFFF && view) {
@@ -1058,6 +1082,7 @@ namespace dxup {
           }
         }
       }
+      unbindForWrites(writes, writeCount, WriteSource::OutputMerger);
 
       static int omSetRtUavStateLogCount = 0;
       if (omSetRtUavStateLogCount < 48) {
@@ -1320,10 +1345,14 @@ namespace dxup {
         }
       }
       m_backendCtx->bindStreamOutputTargets(NumBuffers, backendBuffers, backendOffsets);
+      invalidateWriteBindings();
+      D3D11ViewRange writes[D3D11_SO_BUFFER_SLOT_COUNT_MAX];
+      UINT writeCount = 0;
       for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT_MAX; i++) {
         if (m_state.so.targets[i])
-          unbindForWrite(wholeBufferRange(m_state.so.targets[i]), WriteSource::StreamOutput);
+          writes[writeCount++] = wholeBufferRange(m_state.so.targets[i]);
       }
+      unbindForWrites(writes, writeCount, WriteSource::StreamOutput);
     }
 
     static D3D11_USAGE resourceUsage(ID3D11Resource* resource) {
@@ -1998,10 +2027,11 @@ namespace dxup {
 
     template<typename Stage>   // ShaderStageState, declared further down
     static bool readsResource(const Stage& stage, ID3D11Resource* resource) {
-      const UINT end = (std::min)(stage.srvSlotEnd, UINT(D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX));
-      for (UINT slot = 0; slot < end; slot++) {
-        if (stage.srvs[slot] && static_cast<D3D11ShaderResourceView*>(stage.srvs[slot])->GetResourceRaw() == resource)
-          return true;
+      for (UINT word = 0; word < 2; word++) {
+        for (uint64_t bits = stage.srvMask[word]; bits; bits &= bits - 1) {
+          if (stage.srvResources[word * 64 + lowestSetBit(bits)] == resource)
+            return true;
+        }
       }
       return false;
     }
@@ -2019,6 +2049,8 @@ namespace dxup {
 
     // The bound viewports, shifted by this frame's jitter or not.
     void setInjectJitter(bool on) {
+      // The viewports change behind applyRasterizerScissorState's back.
+      invalidateSentScissors();
       m_injectViewportJittered = on;
       m_injectJitterFrame = m_injectTaa ? m_injectTaa->frame() : 0;
       if (!m_state.rs.numViewports)
@@ -2076,6 +2108,9 @@ namespace dxup {
     // The upscaler (or, while calibrating, the camera measurement) on the
     // scene color as it is now.
     void runInjectedPass() {
+      // The upscaler pass sets scissor rects of its own (the backend sets
+      // ours again after it; sending them once more costs one command).
+      invalidateSentScissors();
       m_injectTaa->markInserted();
       if (m_injectViewportJittered)
         setInjectJitter(false);
@@ -2384,7 +2419,7 @@ namespace dxup {
           const bool fullBufferUpdate = offset == 0 && size == bufferDesc.ByteWidth;
           // Deferred contexts record the update instead: renaming would give
           // the buffer and its views the list's contents before it runs.
-          const bool renameEnabled = renameSrvUavUpdatesEnabled() && !m_isDeferred;
+          const bool renameEnabled = m_renameSrvUavUpdates && !m_isDeferred;
           const bool srvUavDefaultBuffer = bufferDesc.Usage == D3D11_USAGE_DEFAULT
                                         && bufferDesc.CPUAccessFlags == 0
                                         && (bufferDesc.BindFlags & srvUavFlags);
@@ -2421,7 +2456,7 @@ namespace dxup {
             }
           }
           if (!renamed
-           && batchSrvUavUpdatesEnabled()
+           && m_batchSrvUavUpdates
            && !fullBufferUpdate
            && srvUavDefaultBuffer) {
             queued = queuePendingBufferUpdate(trackedBuffer, offset, size, pSrcData);
@@ -2860,7 +2895,6 @@ namespace dxup {
             if (auto* backendDevice = m_device->GetBackendDevice()) {
               auto renamedBuffer = backendDevice->createBuffer(&bufferDesc, nullptr);
               if (renamedBuffer) {
-                IBackendBuffer* newBackendBuffer = renamedBuffer.get();
                 if (m_isDeferred) {
                   // Other contexts keep seeing the old contents until the
                   // command list runs, as in D3D11: the memory is this
@@ -2879,8 +2913,9 @@ namespace dxup {
                     rebindBufferViewsForResource(pResource);
                   renamedForDiscard = true;
                 } else {
+                  // No log here: games discard thousands of buffers a
+                  // frame.
                   auto oldBackendBuffer = trackedBuffer->ReplaceBackendBuffer(std::move(renamedBuffer), m_backendCtx.get());
-                  void* oldBackendPtr = oldBackendBuffer.get();
                   if (oldBackendBuffer)
                     m_backendCtx->retainTemporaryBuffer(std::move(oldBackendBuffer));
 
@@ -2890,16 +2925,6 @@ namespace dxup {
                     rebindRenamedInputAssemblerBuffer(trackedBuffer);
                   if (bufferDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE)
                     rebindBufferViewsForResource(pResource);
-
-                  logMessage(
-                    LogLevel::Info,
-                    "Map-WRITE_DISCARD-rename: buf=%p oldBackend=%p newBackend=%p size=%u bind=0x%x cpu=0x%x",
-                    trackedBuffer,
-                    oldBackendPtr,
-                    newBackendBuffer,
-                    bufferDesc.ByteWidth,
-                    bufferDesc.BindFlags,
-                    bufferDesc.CPUAccessFlags);
                   renamedForDiscard = true;
                 }
               }
@@ -3246,10 +3271,9 @@ namespace dxup {
       DXUP_CONTEXT_MT_GUARD;
       m_backendCtx->clearState();
       releaseAllBindings();
-      m_state = ContextState{};
-      m_currentPipeline = nullptr;
-      m_currentPipelineIsCompute = false;
-      m_pipelineDirty = true;
+      invalidatePipelines();
+      invalidateWriteBindings();
+      invalidateSentScissors();
       // The command list keeps its dynamic state: back to the defaults,
       // which later calls with default values take as unchanged.
       m_backendCtx->setBlendFactor(m_state.om.blendFactor);
@@ -3541,17 +3565,26 @@ namespace dxup {
       flushPendingBufferUpdates();
       beginForcedMsaaCommandList(cmdList->GetMsaaUses());
       m_backendCtx->executeCommandList(commands);
+      // The list set its own scissor rects.
+      invalidateSentScissors();
       endForcedMsaaCommandList(cmdList->GetMsaaUses());
 
       // The contents it gave buffers stay theirs: the last of each buffer
-      // counts (the command list keeps the others alive).
+      // counts (the command list keeps the others alive). The discards are
+      // sorted by buffer, the last first, in a vector the context keeps.
       const auto& discards = cmdList->GetDiscards();
-      std::unordered_set<D3D11Buffer*> applied;
-      for (size_t index = discards.size(); index-- > 0;) {
-        const auto& discard = discards[index];
-        D3D11Buffer* buffer = discard.buffer();
-        if (!applied.insert(buffer).second)
+      auto& order = m_discardOrder;
+      order.clear();
+      for (size_t index = 0; index < discards.size(); index++)
+        order.emplace_back(discards[index].buffer(), index);
+      std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? std::less<D3D11Buffer*>()(a.first, b.first) : a.second > b.second;
+      });
+      for (size_t entry = 0; entry < order.size(); entry++) {
+        if (entry && order[entry].first == order[entry - 1].first)
           continue;
+        const auto& discard = discards[order[entry].second];
+        D3D11Buffer* buffer = discard.buffer();
         if (getBackendBuffer(buffer) == discard.contents().get())
           continue;
         // A deferred context running a list keeps the contents to itself
@@ -4056,14 +4089,26 @@ namespace dxup {
       // Slots that views of textures with forced multisampled copies were
       // bound to (some may hold other views since).
       uint64_t                    forcedMsaaSrvs[2] = {};
-      // Upper bounds of the bound SRV and UAV slots, so hazard scans skip
-      // the empty tails. Only binding raises them; scans shrink them.
+      // The slots that hold views, and the resources of those views: hazard
+      // scans walk only the bound slots and compare resources without
+      // touching the views. Entries of empty slots are stale.
+      uint64_t                    srvMask[2] = {};
+      ID3D11Resource*             srvResources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX] = {};
+      // Upper bound of the bound SRV slots. Only binding raises it; ClearState
+      // resets it.
       UINT                        srvSlotEnd = 0;
-      UINT                        uavSlotEnd = 0;
       // Upper bound of the bound constant buffer slots, raised by binding.
       UINT                        cbSlotEnd = 0;
       ID3D11SamplerState*         samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT_MAX] = {};
+    };
+
+    // Only the compute stage has unordered access views of its own (the
+    // pixel stage's belong to the output merger).
+    struct ComputeStageState : ShaderStageState {
       ID3D11UnorderedAccessView*  uavs[D3D11_1_UAV_SLOT_COUNT_MAX] = {};
+      // Upper bound of the bound UAV slots, so hazard scans skip the empty
+      // tail. Only binding raises it; scans shrink it.
+      UINT                        uavSlotEnd = 0;
     };
 
     struct InputAssemblerState {
@@ -4071,6 +4116,8 @@ namespace dxup {
       ID3D11Buffer*               vertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT_MAX] = {};
       UINT                        vertexStrides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT_MAX] = {};
       UINT                        vertexOffsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT_MAX] = {};
+      // The slots that hold vertex buffers (scans walk only those).
+      uint32_t                    vertexBufferMask = 0;
       ID3D11Buffer*               indexBuffer  = nullptr;
       DXGI_FORMAT                 indexFormat   = DXGI_FORMAT_UNKNOWN;
       UINT                        indexOffset   = 0;
@@ -4111,12 +4158,25 @@ namespace dxup {
       ShaderStageState      ds;
       ShaderStageState      gs;
       ShaderStageState      ps;
-      ShaderStageState      cs;
+      ComputeStageState     cs;
       OutputMergerState     om;
       RasterizerStageState  rs;
       StreamOutputState     so;
       ID3D11Predicate*      predicate = nullptr;
       BOOL                  predicateValue = FALSE;
+    };
+
+    // What a graphics pipeline takes from the output merger, as
+    // buildGraphicsPipelineKey reads it: render targets that change only
+    // the views (ping-pong passes, mip chains) keep the pipeline.
+    struct OutputMergerPipelineState {
+      DXGI_FORMAT rtvFormats[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX];
+      DXGI_FORMAT dsvFormat;
+      uint32_t    sampleCount;
+      uint32_t    sampleQuality;
+      uint32_t    renderTargetCount;
+      uint32_t    hasDepthStencilView;
+      uint32_t    forcedMsaa;
     };
 
     // Every bound object is held through a private reference: the binding
@@ -4162,17 +4222,56 @@ namespace dxup {
       replaceContextReference(slot, static_cast<T*>(nullptr));
     }
 
+    // Binds view to an SRV slot, keeping the slot mask and resource in step.
+    static bool replaceShaderResource(ShaderStageState& state, UINT slot, ID3D11ShaderResourceView* view) {
+      if (!replaceContextReference(state.srvs[slot], view))
+        return false;
+      const uint64_t bit = 1ull << (slot & 63);
+      if (view) {
+        state.srvMask[slot >> 6] |= bit;
+        state.srvResources[slot] = viewResource(view);
+        if (slot >= state.srvSlotEnd)
+          state.srvSlotEnd = slot + 1;
+      } else {
+        state.srvMask[slot >> 6] &= ~bit;
+      }
+      return true;
+    }
+
+    static void replaceVertexBuffer(InputAssemblerState& ia, UINT slot, ID3D11Buffer* buffer) {
+      replaceContextReference(ia.vertexBuffers[slot], buffer);
+      if (buffer)
+        ia.vertexBufferMask |= 1u << slot;
+      else
+        ia.vertexBufferMask &= ~(1u << slot);
+    }
+
+    // Releases what a stage holds and returns it to the default state in
+    // place, walking only the slots below the bound ends.
     template<typename Impl>
-    static void releaseShaderStageBindings(ShaderStageState& stage) {
+    static void resetShaderStage(ShaderStageState& stage) {
       replaceBinding<Impl>(stage.shader, static_cast<ID3D11DeviceChild*>(nullptr));
-      for (auto*& buffer : stage.constantBuffers)
-        clearContextReference(buffer);
-      for (auto*& srv : stage.srvs)
-        clearContextReference(srv);
+      for (UINT slot = 0; slot < stage.cbSlotEnd; slot++)
+        clearContextReference(stage.constantBuffers[slot]);
+      std::memset(stage.constantBufferFirst, 0, sizeof(stage.constantBufferFirst));
+      std::memset(stage.constantBufferCount, 0, sizeof(stage.constantBufferCount));
+      stage.cbSlotEnd = 0;
+      for (UINT word = 0; word < 2; word++) {
+        for (uint64_t bits = stage.srvMask[word]; bits; bits &= bits - 1)
+          clearContextReference(stage.srvs[word * 64 + lowestSetBit(bits)]);
+        stage.srvMask[word] = 0;
+        stage.forcedMsaaSrvs[word] = 0;
+      }
+      stage.srvSlotEnd = 0;
       for (auto*& sampler : stage.samplers)
         clearContextReference(sampler);
-      for (auto*& uav : stage.uavs)
-        clearContextReference(uav);
+    }
+
+    static void resetComputeStage(ComputeStageState& stage) {
+      resetShaderStage<D3D11ComputeShader>(stage);
+      for (UINT slot = 0; slot < stage.uavSlotEnd; slot++)
+        clearContextReference(stage.uavs[slot]);
+      stage.uavSlotEnd = 0;
     }
 
     void releaseAllBindings() {
@@ -4183,36 +4282,57 @@ namespace dxup {
     // Context state held by an inactive ID3DDeviceContextState.
     using SavedState = ContextState;
 
+    // Releases every binding of state and returns it to the default state
+    // in place (ClearState: no 10 KB temporary, no walk over empty slots).
     static void releaseStateBindings(ContextState& state) {
       clearContextReference(state.ia.inputLayout);
-      for (auto*& buffer : state.ia.vertexBuffers)
-        clearContextReference(buffer);
+      for (uint32_t bits = state.ia.vertexBufferMask; bits; bits &= bits - 1)
+        clearContextReference(state.ia.vertexBuffers[lowestSetBit(bits)]);
+      state.ia.vertexBufferMask = 0;
+      std::memset(state.ia.vertexStrides, 0, sizeof(state.ia.vertexStrides));
+      std::memset(state.ia.vertexOffsets, 0, sizeof(state.ia.vertexOffsets));
       clearContextReference(state.ia.indexBuffer);
+      state.ia.indexFormat = DXGI_FORMAT_UNKNOWN;
+      state.ia.indexOffset = 0;
+      state.ia.topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 
-      releaseShaderStageBindings<D3D11VertexShader>(state.vs);
-      releaseShaderStageBindings<D3D11HullShader>(state.hs);
-      releaseShaderStageBindings<D3D11DomainShader>(state.ds);
-      releaseShaderStageBindings<D3D11GeometryShader>(state.gs);
-      releaseShaderStageBindings<D3D11PixelShader>(state.ps);
-      releaseShaderStageBindings<D3D11ComputeShader>(state.cs);
+      resetShaderStage<D3D11VertexShader>(state.vs);
+      resetShaderStage<D3D11HullShader>(state.hs);
+      resetShaderStage<D3D11DomainShader>(state.ds);
+      resetShaderStage<D3D11GeometryShader>(state.gs);
+      resetShaderStage<D3D11PixelShader>(state.ps);
+      resetComputeStage(state.cs);
 
       for (auto*& rtv : state.om.renderTargets)
         clearContextReference(rtv);
       clearContextReference(state.om.depthStencilView);
+      state.om.numRenderTargets = 0;
       clearContextReference(state.om.blendState);
+      for (auto& factor : state.om.blendFactor)
+        factor = 1.0f;
+      state.om.sampleMask = 0xFFFFFFFF;
       clearContextReference(state.om.depthStencilState);
-      for (auto*& uav : state.om.uavs)
-        clearContextReference(uav);
+      state.om.stencilRef = 0;
+      for (UINT slot = 0; slot < state.om.uavSlotEnd; slot++)
+        clearContextReference(state.om.uavs[slot]);
+      state.om.uavSlotEnd = 0;
 
       clearContextReference(state.rs.state);
+      std::memset(state.rs.viewports, 0, sizeof(state.rs.viewports));
+      state.rs.numViewports = 0;
+      std::memset(state.rs.scissorRects, 0, sizeof(state.rs.scissorRects));
+      state.rs.numScissorRects = 0;
 
-      for (auto*& target : state.so.targets)
-        clearContextReference(target);
+      for (UINT i = 0; i < D3D11_SO_BUFFER_SLOT_COUNT_MAX; i++) {
+        clearContextReference(state.so.targets[i]);
+        state.so.offsets[i] = 0;
+      }
 
       if (state.predicate) {
         reinterpret_cast<D3D11Query*>(state.predicate)->ReleasePrivate();
         state.predicate = nullptr;
       }
+      state.predicateValue = FALSE;
     }
 
   private:
@@ -4234,12 +4354,25 @@ namespace dxup {
     // copies (see wantsForcedMsaa), and whether that is to be decided again.
     bool                 m_omForcedMsaa = false;
     bool                 m_msaaScopeDirty = false;
+    // What a graphics pipeline takes from the bound output merger state
+    // (see rebindOutputMergerState); invalid when the pipeline may have been
+    // made for another (after ClearState, a state swap).
+    OutputMergerPipelineState m_omPipelineState = {};
+    bool                 m_omPipelineStateValid = false;
     bool                 m_forcedMsaaPassRan = false;
     // Deferred contexts: textures with forced multisampled copies the
     // recorded commands use.
     std::vector<RecordedMsaaUse> m_recordedMsaaUses;
+    // Whether m_currentPipeline (the pipeline the backend has bound from
+    // this context, null when unknown) is a compute one.
     bool                 m_currentPipelineIsCompute = false;
-    bool                 m_pipelineDirty = true;
+    // The graphics and compute pipelines of the current state, valid while
+    // their dirty flag is clear: draws after dispatches (and the other way
+    // round) bind them again without building a pipeline key.
+    IBackendPipeline*    m_graphicsPipeline = nullptr;
+    IBackendPipeline*    m_computePipeline = nullptr;
+    bool                 m_graphicsPipelineDirty = true;
+    bool                 m_computePipelineDirty = true;
     bool                 m_isDeferred = false;
 
     // ID3DUserDefinedAnnotation, counted on the context. Without a profiler
@@ -4265,6 +4398,10 @@ namespace dxup {
     bool                 m_outputMergerRebinds = true;
     // d3d11InfoLoggingEnabled, read once for the draw paths.
     bool                 m_infoLogging = false;
+    // dxup_rename_srv_uav_updates.txt and dxup_batch_srv_uav_updates.txt,
+    // read once (UpdateSubresource of buffers).
+    const bool           m_renameSrvUavUpdates = renameSrvUavUpdatesEnabled();
+    const bool           m_batchSrvUavUpdates = batchSrvUavUpdatesEnabled();
     const UserOverrides& m_overrides = UserOverrides::get();
     // d3d11.upscalerAuto (immediate context only).
     std::unique_ptr<AutoTaa> m_autoTaa;
@@ -4273,6 +4410,10 @@ namespace dxup {
     std::unique_ptr<InjectTaa> m_injectTaa;
     bool     m_injectViewportJittered = false;
     uint64_t m_injectJitterFrame = 0;
+    // The scissor rects last sent to the backend (see sendScissorRects).
+    Rect     m_sentScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
+    UINT     m_sentScissorCount = 0;
+    bool     m_sentScissorsValid = false;
     // The worker ran the upscaler last frame: only then are scene draws
     // jittered. The scene color the upscaler was set up for.
     std::shared_ptr<std::atomic<bool>> m_injectReady = std::make_shared<std::atomic<bool>>(false);
@@ -4283,6 +4424,9 @@ namespace dxup {
     // Deferred contexts: buffers discarded while recording, kept alive by
     // m_recordedDiscards.
     std::unordered_map<D3D11Buffer*, Rc<IBackendBuffer>> m_bufferOverrides;
+    // ExecuteCommandList: the discards of the list by buffer (kept to reuse
+    // its memory).
+    std::vector<std::pair<D3D11Buffer*, size_t>> m_discardOrder;
     // Deferred contexts: the memory the command list points buffer views at
     // from where it is recorded so far (see bufferSrvForBind).
     std::unordered_map<IBackendBufferView*, IBackendBuffer*> m_retargetedViews;
@@ -4394,7 +4538,7 @@ namespace dxup {
       return out;
     }
 
-    void traceStage(std::string& line, const char* name, const ShaderStageState& state, bool uavs) {
+    void traceStage(std::string& line, const char* name, const ShaderStageState& state) {
       for (UINT i = 0; i < 16; i++) {
         if (state.srvs[i])
           line += formatTrace(" %s.t%u(%s)", name, i, traceView(state.srvs[i], false).c_str());
@@ -4406,12 +4550,6 @@ namespace dxup {
         state.samplers[i]->GetDesc(&d);
         line += formatTrace(" %s.s%u(filter=0x%x addr=%u,%u,%u aniso=%u lod=%.1f..%.1f)", name, i, unsigned(d.Filter),
           unsigned(d.AddressU), unsigned(d.AddressV), unsigned(d.AddressW), d.MaxAnisotropy, d.MinLOD, d.MaxLOD);
-      }
-      if (uavs) {
-        for (UINT i = 0; i < 8; i++) {
-          if (state.uavs[i])
-            line += formatTrace(" %s.u%u(%s)", name, i, traceView(state.uavs[i], true).c_str());
-        }
       }
     }
 
@@ -4615,8 +4753,8 @@ namespace dxup {
           line += text;
         }
       }
-      traceStage(line, "vs", m_state.vs, false);
-      traceStage(line, "ps", m_state.ps, false);
+      traceStage(line, "vs", m_state.vs);
+      traceStage(line, "ps", m_state.ps);
       for (UINT i = 0; i < D3D11_1_UAV_SLOT_COUNT_MAX; i++) {
         if (m_state.om.uavs[i])
           line += formatTrace(" om.u%u(%s)", i, traceView(m_state.om.uavs[i], true).c_str());
@@ -4824,17 +4962,36 @@ namespace dxup {
     }
 
     void bindGraphicsPipelineState(IBackendPipeline* pipeline) {
+      setGraphicsPipeline(pipeline);
       m_currentPipeline = pipeline;
       m_currentPipelineIsCompute = false;
       m_backendCtx->bindGraphicsPipeline(pipeline);
-      m_pipelineDirty = false;
+    }
+
+    // The graphics pipeline of the current state, found or made.
+    void setGraphicsPipeline(IBackendPipeline* pipeline) {
+      m_graphicsPipeline = pipeline;
+      m_graphicsPipelineDirty = false;
+    }
+
+    // Whether the backend has a pipeline bound other than the current
+    // graphics one of the context (after a dispatch, a pass with its own
+    // pipeline, a reset).
+    bool graphicsPipelineUnbound() const {
+      return m_currentPipeline != m_graphicsPipeline || m_currentPipelineIsCompute;
     }
 
     bool preparePipeline() {
       // Whether the draw renders into forced copies decides its sample count.
       updateForcedMsaaScope();
-      if (!m_pipelineDirty && m_currentPipeline && !m_currentPipelineIsCompute)
+      // The graphics state is unchanged: after a dispatch or a pass that
+      // bound its own pipeline, the same one is bound again without looking
+      // it up.
+      if (!m_graphicsPipelineDirty && m_graphicsPipeline) {
+        if (graphicsPipelineUnbound())
+          bindGraphicsPipelineState(m_graphicsPipeline);
         return true;
+      }
 
       // State changes mostly return to pipelines bound before: find those
       // by key instead of describing the whole pipeline again.
@@ -4843,11 +5000,10 @@ namespace dxup {
       const uint64_t keyHash = keyed ? key.hash() : 0;
       if (keyed) {
         if (IBackendPipeline* pipeline = m_pipelineLookup.find(key, keyHash)) {
-          // State changes that keep the pipeline (render targets of the
-          // same formats) need no bind; passes that bind pipelines of
-          // their own clear m_currentPipeline or set m_forcedMsaaPassRan.
-          if (pipeline == m_currentPipeline && !m_currentPipelineIsCompute && !m_forcedMsaaPassRan)
-            m_pipelineDirty = false;
+          // State changes that keep the pipeline need no bind; passes that
+          // bind pipelines of their own clear m_currentPipeline.
+          if (pipeline == m_currentPipeline && !m_currentPipelineIsCompute)
+            setGraphicsPipeline(pipeline);
           else
             bindGraphicsPipelineState(pipeline);
           return true;
@@ -5119,9 +5275,22 @@ namespace dxup {
       return false;
     }
 
+    void bindComputePipelineState(IBackendPipeline* pipeline) {
+      m_computePipeline = pipeline;
+      m_computePipelineDirty = false;
+      m_currentPipeline = pipeline;
+      m_currentPipelineIsCompute = true;
+      m_backendCtx->bindComputePipeline(pipeline);
+    }
+
     bool prepareComputePipeline() {
-      if (!m_pipelineDirty && m_currentPipeline && m_currentPipelineIsCompute)
+      // The compute shader is unchanged: after draws its pipeline is bound
+      // again as it is.
+      if (!m_computePipelineDirty && m_computePipeline) {
+        if (m_currentPipeline != m_computePipeline || !m_currentPipelineIsCompute)
+          bindComputePipelineState(m_computePipeline);
         return true;
+      }
 
       auto* csObject = static_cast<D3D11ComputeShader*>(m_state.cs.shader);
       auto* cs = csObject ? csObject->GetBackendShader() : nullptr;
@@ -5146,15 +5315,24 @@ namespace dxup {
         csObject->SetCompiledPipeline(pipeline);
       }
 
-      m_currentPipeline = pipeline;
-      m_currentPipelineIsCompute = true;
-      m_backendCtx->bindComputePipeline(pipeline);
-      m_pipelineDirty = false;
+      bindComputePipelineState(pipeline);
       return true;
     }
 
+    // A state change that may change the graphics pipeline.
     void markPipelineDirty() {
-      m_pipelineDirty = true;
+      m_graphicsPipelineDirty = true;
+    }
+
+    // The backend no longer has a pipeline of the context bound, and the
+    // state may have changed entirely (ClearState, a state swapped in or
+    // recorded again).
+    void invalidatePipelines() {
+      m_currentPipeline = nullptr;
+      m_currentPipelineIsCompute = false;
+      m_graphicsPipelineDirty = true;
+      m_computePipelineDirty = true;
+      m_omPipelineStateValid = false;
     }
 
     static DWORD currentThreadId() {
@@ -5923,6 +6101,7 @@ namespace dxup {
 
       replaceContextReference(m_state.om.depthStencilView, depthStencilView);
       m_state.om.numRenderTargets = desiredActiveRenderTargetCount;
+      invalidateWriteBindings();
 
       clearPixelUnorderedAccessViewsBefore(getActiveRenderTargetCount());
       unbindOutputMergerHazards();
@@ -5937,6 +6116,7 @@ namespace dxup {
         return;
 
       clearContextReference(m_state.om.uavs[slot]);
+      invalidateWriteBindings();
       bindUnorderedAccessView(ShaderStage::Pixel, slot, nullptr);
       while (m_state.om.uavSlotEnd && !m_state.om.uavs[m_state.om.uavSlotEnd - 1])
         m_state.om.uavSlotEnd--;
@@ -5963,8 +6143,10 @@ namespace dxup {
       while (m_state.om.numRenderTargets && !m_state.om.renderTargets[m_state.om.numRenderTargets - 1])
         m_state.om.numRenderTargets--;
 
-      if (stateChanged)
+      if (stateChanged) {
+        invalidateWriteBindings();
         rebindOutputMergerState();
+      }
     }
 
     // Hazard tracking runs on every bind, so it reads a view's resource
@@ -5976,16 +6158,10 @@ namespace dxup {
         : nullptr;
     }
 
-    static UINT boundUavSlotEnd(ShaderStageState& state) {
+    static UINT boundUavSlotEnd(ComputeStageState& state) {
       while (state.uavSlotEnd && !state.uavs[state.uavSlotEnd - 1])
         state.uavSlotEnd--;
       return state.uavSlotEnd;
-    }
-
-    static UINT boundSrvSlotEnd(ShaderStageState& state) {
-      while (state.srvSlotEnd && !state.srvs[state.srvSlotEnd - 1])
-        state.srvSlotEnd--;
-      return state.srvSlotEnd;
     }
 
     template<typename View>
@@ -6028,13 +6204,46 @@ namespace dxup {
       return true;
     }
 
-    void rebindOutputMergerState(bool markDirty = true) {
+    OutputMergerPipelineState outputMergerPipelineState(UINT activeRenderTargetCount) const {
+      OutputMergerPipelineState state;
+      std::memset(&state, 0, sizeof(state));
+      state.renderTargetCount = activeRenderTargetCount;
+      state.forcedMsaa = m_omForcedMsaa ? 1u : 0u;
+      for (UINT i = 0; i < activeRenderTargetCount; i++) {
+        if (auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[i])) {
+          state.rtvFormats[i] = view->GetPipelineFormat();
+          if (!state.sampleCount) {
+            state.sampleCount = m_omForcedMsaa ? view->GetShadowSampleCount() : view->GetSampleCount();
+            state.sampleQuality = m_omForcedMsaa ? 0u : view->GetSampleQuality();
+          }
+        }
+      }
+      if (auto* view = static_cast<D3D11DepthStencilView*>(m_state.om.depthStencilView)) {
+        state.hasDepthStencilView = 1;
+        state.dsvFormat = view->GetPipelineFormat();
+        const uint32_t viewSamples = m_omForcedMsaa ? view->GetShadowSampleCount() : view->GetSampleCount();
+        if (state.sampleCount <= 1 && viewSamples) {
+          state.sampleCount = viewSamples;
+          state.sampleQuality = m_omForcedMsaa ? 0u : view->GetSampleQuality();
+        }
+      }
+      return state;
+    }
+
+    // Binds the output merger state; the graphics pipeline is looked up
+    // again only when what it takes from it changed.
+    void rebindOutputMergerState() {
       const UINT activeRenderTargetCount = getActiveRenderTargetCount();
       const bool forcedMsaa = !m_isDeferred && m_device->HasForcedMsaa() && wantsForcedMsaa();
       m_msaaScopeDirty = false;
-      if (forcedMsaa != m_omForcedMsaa) {
-        m_omForcedMsaa = forcedMsaa;
-        markDirty = true;
+      m_omForcedMsaa = forcedMsaa;
+      // Compared here, once per change of the output merger, rather than
+      // recorded with each pipeline: pipelines change far more often.
+      const OutputMergerPipelineState pipelineState = outputMergerPipelineState(activeRenderTargetCount);
+      if (!m_omPipelineStateValid || std::memcmp(&pipelineState, &m_omPipelineState, sizeof(pipelineState)) != 0) {
+        m_omPipelineState = pipelineState;
+        m_omPipelineStateValid = true;
+        markPipelineDirty();
       }
       IBackendImageView* backendRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX] = {};
       for (UINT rtvSlot = 0; rtvSlot < activeRenderTargetCount; rtvSlot++)
@@ -6058,14 +6267,31 @@ namespace dxup {
       }
 
       m_backendCtx->bindRenderTargets(activeRenderTargetCount, backendRTVs, backendDSV);
-      if (markDirty)
-        this->markPipelineDirty();
     }
 
     bool rasterizerScissorEnabled() const {
       return m_state.rs.state
         && static_cast<D3D11RasterizerState*>(m_state.rs.state)
           ->GetBackendState().scissorEnable;
+    }
+
+    // Sends scissor rects unless the backend has these already: rasterizer
+    // state changes (and viewport changes without scissoring) send them
+    // again, mostly unchanged.
+    void sendScissorRects(UINT count, const Rect* rects) {
+      if (m_sentScissorsValid && m_sentScissorCount == count
+       && std::memcmp(m_sentScissors, rects, sizeof(Rect) * count) == 0)
+        return;
+      std::memcpy(m_sentScissors, rects, sizeof(Rect) * count);
+      m_sentScissorCount = count;
+      m_sentScissorsValid = true;
+      m_backendCtx->setScissorRects(count, rects);
+    }
+
+    // Anything but sendScissorRects may have set the backend's scissor rects
+    // since (a reset, a command list).
+    void invalidateSentScissors() {
+      m_sentScissorsValid = false;
     }
 
     void applyRasterizerScissorState() {
@@ -6077,11 +6303,11 @@ namespace dxup {
           backendRects[i].right = m_state.rs.scissorRects[i].right;
           backendRects[i].bottom = m_state.rs.scissorRects[i].bottom;
         }
-        m_backendCtx->setScissorRects(m_state.rs.numScissorRects, backendRects);
+        sendScissorRects(m_state.rs.numScissorRects, backendRects);
       } else if (rasterizerScissorEnabled()) {
         // Scissoring without rects: nothing is drawn (native runtime).
         Rect empty[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
-        m_backendCtx->setScissorRects((std::max)(1u, m_state.rs.numViewports), empty);
+        sendScissorRects((std::max)(1u, m_state.rs.numViewports), empty);
       } else if (m_state.rs.numViewports) {
         Rect backendRects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
         for (UINT i = 0; i < m_state.rs.numViewports; i++) {
@@ -6091,7 +6317,7 @@ namespace dxup {
           backendRects[i].right = static_cast<int32_t>(viewport.TopLeftX + viewport.Width);
           backendRects[i].bottom = static_cast<int32_t>(viewport.TopLeftY + viewport.Height);
         }
-        m_backendCtx->setScissorRects(m_state.rs.numViewports, backendRects);
+        sendScissorRects(m_state.rs.numViewports, backendRects);
       }
     }
 
@@ -6099,12 +6325,13 @@ namespace dxup {
     // command list replaced it.
     void reapplyBackendState() {
       m_backendCtx->clearState();
+      invalidateWriteBindings();
+      invalidateSentScissors();
 
-      for (UINT slot = 0; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT_MAX; slot++) {
-        if (m_state.ia.vertexBuffers[slot]) {
-          m_backendCtx->bindVertexBuffer(slot, getBackendBuffer(m_state.ia.vertexBuffers[slot]),
-            m_state.ia.vertexOffsets[slot], m_state.ia.vertexStrides[slot]);
-        }
+      for (uint32_t bits = m_state.ia.vertexBufferMask; bits; bits &= bits - 1) {
+        const UINT slot = lowestSetBit(bits);
+        m_backendCtx->bindVertexBuffer(slot, getBackendBuffer(m_state.ia.vertexBuffers[slot]),
+          m_state.ia.vertexOffsets[slot], m_state.ia.vertexStrides[slot]);
       }
       if (m_state.ia.indexBuffer) {
         m_backendCtx->bindIndexBuffer(getBackendBuffer(m_state.ia.indexBuffer), m_state.ia.indexOffset,
@@ -6160,7 +6387,7 @@ namespace dxup {
       for (UINT slot = 0; slot < D3D11_1_UAV_SLOT_COUNT_MAX; slot++)
         reapplyUav(ShaderStage::Pixel, slot, m_state.om.uavs[slot]);
 
-      rebindOutputMergerState(false);
+      rebindOutputMergerState();
       m_backendCtx->setBlendFactor(m_state.om.blendFactor);
       m_backendCtx->setStencilRef(m_state.om.stencilRef);
 
@@ -6202,9 +6429,7 @@ namespace dxup {
       }
 
       // The backend no longer has our pipeline bound.
-      m_currentPipeline = nullptr;
-      m_currentPipelineIsCompute = false;
-      m_pipelineDirty = true;
+      invalidatePipelines();
     }
 
     void rebindGraphicsDrawState() {
@@ -6227,8 +6452,8 @@ namespace dxup {
         readForcedMsaaShaderResources(ShaderStage::Pixel, m_state.ps);
         prepareForcedMsaaDraw();
         // A pass that refilled a copy bound its own pipeline.
-        if (m_forcedMsaaPassRan && m_currentPipeline && !m_currentPipelineIsCompute)
-          m_backendCtx->bindGraphicsPipeline(m_currentPipeline);
+        if (m_forcedMsaaPassRan && m_graphicsPipeline && graphicsPipelineUnbound())
+          bindGraphicsPipelineState(m_graphicsPipeline);
         m_forcedMsaaPassRan = false;
       }
       // Set* calls bind state eagerly, and the backend replays tracked dynamic
@@ -6240,7 +6465,7 @@ namespace dxup {
       // Perf: check atomic rebind flag first so steady-state draws skip the RT scan.
       if (m_outputMergerRebinds && m_backendCtx->outputMergerStateNeedsRebind()
        && (getActiveRenderTargetCount() || m_state.om.depthStencilView))
-        rebindOutputMergerState(false);
+        rebindOutputMergerState();
     }
 
     void rebindRenamedConstantBuffer(ID3D11Buffer* buffer) {
@@ -6275,7 +6500,10 @@ namespace dxup {
       if (!backendBuffer)
         return;
 
-      for (UINT slot = 0; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT_MAX; slot++) {
+      // Only the occupied slots: a dynamic vertex buffer is renamed on every
+      // WRITE_DISCARD.
+      for (uint32_t bits = m_state.ia.vertexBufferMask; bits; bits &= bits - 1) {
+        const UINT slot = lowestSetBit(bits);
         if (m_state.ia.vertexBuffers[slot] == buffer) {
           m_backendCtx->bindVertexBuffer(
             slot,
@@ -6302,8 +6530,9 @@ namespace dxup {
           if (uav)
             writeForcedMsaaImage(static_cast<D3D11UnorderedAccessView*>(uav)->GetResourceRaw());
         }
-        if (m_forcedMsaaPassRan && m_currentPipeline && m_currentPipelineIsCompute)
-          m_backendCtx->bindComputePipeline(m_currentPipeline);
+        if (m_forcedMsaaPassRan && m_computePipeline
+         && (m_currentPipeline != m_computePipeline || !m_currentPipelineIsCompute))
+          bindComputePipelineState(m_computePipeline);
         m_forcedMsaaPassRan = false;
       }
     }
@@ -6324,7 +6553,8 @@ namespace dxup {
     // The passes that refill and resolve copies bind pipelines of their own:
     // the context binds its own again before it draws or dispatches.
     void forcedMsaaPassRan() {
-      m_pipelineDirty = true;
+      m_currentPipeline = nullptr;
+      m_currentPipelineIsCompute = false;
       m_forcedMsaaPassRan = true;
     }
 
@@ -6744,31 +6974,107 @@ namespace dxup {
     }
 
     // The render targets, the written planes of the depth-stencil view and
-    // the pixel UAVs unbind what reads or writes the same parts elsewhere.
+    // the pixel UAVs unbind what reads or writes the same parts elsewhere:
+    // one pass over the bound reads for all of them.
     void unbindOutputMergerHazards() {
+      D3D11ViewRange writes[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX + 1 + D3D11_1_UAV_SLOT_COUNT_MAX];
+      UINT count = 0;
       for (UINT slot = 0; slot < m_state.om.numRenderTargets; slot++) {
         if (auto* rtv = m_state.om.renderTargets[slot])
-          unbindForWrite(renderTargetRange(rtv), WriteSource::OutputMerger);
+          writes[count++] = renderTargetRange(rtv);
       }
       if (auto* dsv = m_state.om.depthStencilView) {
-        const D3D11ViewRange range = depthStencilWriteRange(dsv);
-        if (range.planes)
-          unbindForWrite(range, WriteSource::OutputMerger);
+        writes[count] = depthStencilWriteRange(dsv);
+        if (writes[count].planes)
+          count++;
       }
       for (UINT slot = 0; slot < m_state.om.uavSlotEnd; slot++) {
         if (auto* uav = m_state.om.uavs[slot])
-          unbindForWrite(unorderedAccessRange(uav), WriteSource::OutputMerger);
+          writes[count++] = unorderedAccessRange(uav);
       }
+      unbindForWrites(writes, count, WriteSource::OutputMerger);
     }
 
     // ---- Read/write hazards (d3d11_binding_hazards.h) ----
 
     enum class WriteSource { OutputMerger, Compute, StreamOutput };
 
+    // A bit of a 64-bit filter per resource (objects are at least 8-byte
+    // aligned: the low bits say nothing).
+    static uint64_t resourceFilterBit(const void* resource) {
+      const uintptr_t address = reinterpret_cast<uintptr_t>(resource);
+      return 1ull << (((address >> 3) ^ (address >> 9) ^ (address >> 15)) & 63);
+    }
+
+    // The resources bound for writing (render targets, depth-stencil view,
+    // pixel and compute UAVs, stream output), gathered again after the write
+    // bindings changed: SRV, vertex and index buffer binds test against this
+    // instead of walking the write bindings. Every change of a write binding
+    // marks it dirty.
+    static constexpr UINT kWriteListMax = 16;
+    struct WriteBindings {
+      uint64_t        filter = 0;
+      ID3D11Resource* resources[kWriteListMax] = {};
+      UINT            count = 0;
+      bool            overflow = false;
+      bool            dirty = true;
+    };
+    WriteBindings m_writeBindings;
+
+    void invalidateWriteBindings() {
+      m_writeBindings.dirty = true;
+    }
+
+    void rebuildWriteBindings() {
+      WriteBindings& writes = m_writeBindings;
+      writes.dirty = false;
+      writes.filter = 0;
+      writes.count = 0;
+      writes.overflow = false;
+      auto add = [&writes](ID3D11Resource* resource) {
+        if (!resource)
+          return;
+        const uint64_t bit = resourceFilterBit(resource);
+        if (writes.filter & bit) {
+          for (UINT i = 0; i < writes.count; i++) {
+            if (writes.resources[i] == resource)
+              return;
+          }
+        }
+        writes.filter |= bit;
+        if (writes.count < kWriteListMax)
+          writes.resources[writes.count++] = resource;
+        else
+          writes.overflow = true;
+      };
+      for (UINT slot = 0; slot < m_state.om.numRenderTargets; slot++)
+        add(viewResource(m_state.om.renderTargets[slot]));
+      add(viewResource(m_state.om.depthStencilView));
+      for (UINT slot = 0; slot < m_state.om.uavSlotEnd; slot++)
+        add(viewResource(m_state.om.uavs[slot]));
+      const UINT csUavEnd = boundUavSlotEnd(m_state.cs);
+      for (UINT slot = 0; slot < csUavEnd; slot++)
+        add(viewResource(m_state.cs.uavs[slot]));
+      for (auto* target : m_state.so.targets)
+        add(target);
+    }
+
     // Whether any part of resource is bound for writing.
     bool resourceBoundForWriting(ID3D11Resource* resource) {
       if (!resource)
         return false;
+      if (m_writeBindings.dirty)
+        rebuildWriteBindings();
+      if (!(m_writeBindings.filter & resourceFilterBit(resource)))
+        return false;
+      for (UINT i = 0; i < m_writeBindings.count; i++) {
+        if (m_writeBindings.resources[i] == resource)
+          return true;
+      }
+      return m_writeBindings.overflow && resourceBoundForWritingScan(resource);
+    }
+
+    bool resourceBoundForWritingScan(ID3D11Resource* resource) {
       for (UINT slot = 0; slot < m_state.om.numRenderTargets; slot++) {
         if (viewResource(m_state.om.renderTargets[slot]) == resource)
           return true;
@@ -6776,8 +7082,7 @@ namespace dxup {
       if (viewResource(m_state.om.depthStencilView) == resource)
         return true;
       for (UINT omSlot = 0; omSlot < m_state.om.uavSlotEnd; omSlot++) {
-        auto* uav = m_state.om.uavs[omSlot];
-        if (viewResource(uav) == resource)
+        if (viewResource(m_state.om.uavs[omSlot]) == resource)
           return true;
       }
       const UINT csUavEnd = boundUavSlotEnd(m_state.cs);
@@ -6832,17 +7137,52 @@ namespace dxup {
       return buffer && resourceBoundForWriting(buffer) ? nullptr : buffer;
     }
 
-    // Unbinds the reads of the parts write covers, in every stage, and the
-    // writes of the other kinds; the writes of the binding call stay.
     void unbindForWrite(const D3D11ViewRange& write, WriteSource source) {
-      if (!write.resource)
+      unbindForWrites(&write, 1, source);
+    }
+
+    // Whether the view (of resource) reads a part one of the writes covers.
+    static bool srvHitsWrites(ID3D11ShaderResourceView* view, ID3D11Resource* resource,
+                              const D3D11ViewRange* writes, UINT count) {
+      D3D11ViewRange read;
+      bool haveRead = false;
+      for (UINT i = 0; i < count; i++) {
+        if (writes[i].resource != resource)
+          continue;
+        if (!haveRead) {
+          read = shaderResourceRange(view);
+          haveRead = true;
+        }
+        if (viewRangesOverlap(read, writes[i]))
+          return true;
+      }
+      return false;
+    }
+
+    // Unbinds the reads of the parts the writes cover, in every stage, and
+    // the writes of the other kinds; the writes of the binding call stay.
+    // The reads are walked once for all writes, over the bound slots only.
+    void unbindForWrites(const D3D11ViewRange* writes, UINT count, WriteSource source) {
+      uint64_t filter = 0;
+      bool anyWholeWrite = false;
+      for (UINT i = 0; i < count; i++) {
+        if (!writes[i].resource)
+          continue;
+        filter |= resourceFilterBit(writes[i].resource);
+        anyWholeWrite |= writes[i].whole;
+      }
+      if (!filter)
         return;
+
       auto unbindStageSrvs = [&](ShaderStage stage, ShaderStageState& state) {
-        const UINT srvSlotEnd = boundSrvSlotEnd(state);
-        for (UINT slot = 0; slot < srvSlotEnd; slot++) {
-          auto* srv = state.srvs[slot];
-          if (srv && viewResource(srv) == write.resource && viewRangesOverlap(shaderResourceRange(srv), write)) {
-            clearContextReference(state.srvs[slot]);
+        for (UINT word = 0; word < 2; word++) {
+          for (uint64_t bits = state.srvMask[word]; bits; bits &= bits - 1) {
+            const UINT slot = word * 64 + lowestSetBit(bits);
+            ID3D11Resource* resource = state.srvResources[slot];
+            if (!(filter & resourceFilterBit(resource))
+             || !srvHitsWrites(state.srvs[slot], resource, writes, count))
+              continue;
+            replaceShaderResource(state, slot, nullptr);
             bindShaderResourceView(stage, slot, nullptr);
           }
         }
@@ -6855,22 +7195,40 @@ namespace dxup {
       unbindStageSrvs(ShaderStage::Compute, m_state.cs);
 
       // Buffers are read as vertex and index buffers too.
-      if (write.whole) {
-        for (UINT slot = 0; slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT_MAX; slot++) {
-          ID3D11Buffer* buffer = m_state.ia.vertexBuffers[slot];
-          if (buffer && static_cast<ID3D11Resource*>(buffer) == write.resource) {
-            clearContextReference(m_state.ia.vertexBuffers[slot]);
+      if (anyWholeWrite) {
+        auto writtenWhole = [&](ID3D11Resource* resource) {
+          if (!(filter & resourceFilterBit(resource)))
+            return false;
+          for (UINT i = 0; i < count; i++) {
+            if (writes[i].whole && writes[i].resource == resource)
+              return true;
+          }
+          return false;
+        };
+        for (uint32_t bits = m_state.ia.vertexBufferMask; bits; bits &= bits - 1) {
+          const UINT slot = lowestSetBit(bits);
+          if (writtenWhole(m_state.ia.vertexBuffers[slot])) {
+            replaceVertexBuffer(m_state.ia, slot, nullptr);
             m_backendCtx->bindVertexBuffer(slot, nullptr, m_state.ia.vertexOffsets[slot], m_state.ia.vertexStrides[slot]);
           }
         }
         ID3D11Buffer* indexBuffer = m_state.ia.indexBuffer;
-        if (indexBuffer && static_cast<ID3D11Resource*>(indexBuffer) == write.resource) {
+        if (indexBuffer && writtenWhole(indexBuffer)) {
           clearContextReference(m_state.ia.indexBuffer);
           m_backendCtx->bindIndexBuffer(nullptr, m_state.ia.indexOffset,
             m_state.ia.indexFormat == DXGI_FORMAT_R32_UINT ? IndexType::UInt32 : IndexType::UInt16);
         }
       }
 
+      for (UINT i = 0; i < count; i++) {
+        if (writes[i].resource)
+          unbindOtherWrites(writes[i], source);
+      }
+    }
+
+    // Unbinds the write bindings of other kinds than source that overlap
+    // write.
+    void unbindOtherWrites(const D3D11ViewRange& write, WriteSource source) {
       if (source != WriteSource::OutputMerger) {
         bool outputMergerDirty = false;
         for (UINT slot = 0; slot < m_state.om.numRenderTargets; slot++) {
@@ -6895,6 +7253,7 @@ namespace dxup {
           while (active && !m_state.om.renderTargets[active - 1])
             active--;
           m_state.om.numRenderTargets = active;
+          invalidateWriteBindings();
           rebindOutputMergerState();
         }
       }
@@ -6906,6 +7265,7 @@ namespace dxup {
           if (uav && viewResource(uav) == write.resource && viewRangesOverlap(unorderedAccessRange(uav), write)) {
             clearContextReference(m_state.cs.uavs[slot]);
             bindUnorderedAccessView(ShaderStage::Compute, slot, nullptr);
+            invalidateWriteBindings();
           }
         }
       }
@@ -6918,8 +7278,10 @@ namespace dxup {
             streamOutputDirty = true;
           }
         }
-        if (streamOutputDirty)
+        if (streamOutputDirty) {
+          invalidateWriteBindings();
           rebindStreamOutputTargets();
+        }
       }
     }
 
@@ -6945,7 +7307,10 @@ namespace dxup {
       if (!backendView || m_bufferOverrides.empty())
         return backendView;
       ID3D11Resource* resource = static_cast<D3D11ShaderResourceView*>(view)->GetResourceRaw();
-      auto it = m_bufferOverrides.find(static_cast<D3D11Buffer*>(static_cast<ID3D11Buffer*>(resource)));
+      auto* buffer = static_cast<D3D11Buffer*>(static_cast<ID3D11Buffer*>(resource));
+      if (buffer->GetDescRef().Usage != D3D11_USAGE_DYNAMIC)
+        return backendView;
+      auto it = m_bufferOverrides.find(buffer);
       if (it == m_bufferOverrides.end())
         return backendView;
       IBackendBuffer*& target = m_retargetedViews[backendView];
@@ -7030,11 +7395,12 @@ namespace dxup {
         return;
 
       auto rebindStageSrvs = [&](ShaderStage stage, ShaderStageState& state) {
-        const UINT srvSlotEnd = boundSrvSlotEnd(state);
-        for (UINT srvSlot = 0; srvSlot < srvSlotEnd; srvSlot++) {
-          auto* srv = state.srvs[srvSlot];
-          if (viewReferencesResource(srv, resource))
-            bindShaderResourceView(stage, srvSlot, srv);
+        for (UINT word = 0; word < 2; word++) {
+          for (uint64_t bits = state.srvMask[word]; bits; bits &= bits - 1) {
+            const UINT srvSlot = word * 64 + lowestSetBit(bits);
+            if (state.srvResources[srvSlot] == resource)
+              bindShaderResourceView(stage, srvSlot, state.srvs[srvSlot]);
+          }
         }
       };
 
@@ -7273,11 +7639,8 @@ namespace dxup {
           else if (static_cast<D3D11ShaderResourceView*>(view)->GetForcedMsaaTexture())
             state.forcedMsaaSrvs[slot >> 6] |= 1ull << (slot & 63);
         }
-        if (replaceContextReference(state.srvs[slot], view)) {
-          if (view && slot >= state.srvSlotEnd)
-            state.srvSlotEnd = slot + 1;
+        if (replaceShaderResource(state, slot, view))
           bindShaderResourceView(stage, slot, state.srvs[slot]);
-        }
       }
     }
 
@@ -7352,7 +7715,9 @@ namespace dxup {
     IBackendBuffer* getBackendBuffer(ID3D11Buffer* buf) const {
       if (!buf) return nullptr;
       auto* buffer = static_cast<D3D11Buffer*>(buf);
-      if (!m_bufferOverrides.empty()) {
+      // Only WRITE_DISCARD gives a buffer contents of the list's own, and
+      // only dynamic buffers take it: the others skip the lookup.
+      if (!m_bufferOverrides.empty() && buffer->GetDescRef().Usage == D3D11_USAGE_DYNAMIC) {
         auto it = m_bufferOverrides.find(buffer);
         if (it != m_bufferOverrides.end())
           return it->second.get();

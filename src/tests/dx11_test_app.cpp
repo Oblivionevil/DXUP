@@ -386,6 +386,12 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"graphics_render_target_draw_submission_reuse", &Dx11TestApp::testGraphicsRenderTargetDrawSubmissionReuse},
         {"bound_draw_throughput", &Dx11TestApp::testBoundDrawThroughput},
         {"discard_draw_throughput", &Dx11TestApp::testDiscardDrawThroughput},
+        {"render_target_switch_throughput", &Dx11TestApp::testRenderTargetSwitchThroughput},
+        {"draw_dispatch_throughput", &Dx11TestApp::testDrawDispatchThroughput},
+        {"rasterizer_switch_throughput", &Dx11TestApp::testRasterizerSwitchThroughput},
+        {"clear_state_throughput", &Dx11TestApp::testClearStateThroughput},
+        {"deferred_bind_throughput", &Dx11TestApp::testDeferredBindThroughput},
+        {"pipeline_and_scissor_reuse", &Dx11TestApp::testPipelineAndScissorReuse},
         {"texture_update_throughput", &Dx11TestApp::testTextureUpdateThroughput},
         {"resource_creation_throughput", &Dx11TestApp::testResourceCreationThroughput},
         {"streaming_frame_times", &Dx11TestApp::testStreamingFrameTimes},
@@ -4541,6 +4547,553 @@ float4 main(float4 position : SV_Position) : SV_Target {
       const double medianMs = samplesMs[samplesMs.size() / 2];
       std::printf("  bound draw throughput: %u draws until GPU done median %.3f ms (%.1f ns/draw)\n",
         kDrawCount, medianMs, medianMs * 1000000.0 / kDrawCount);
+      return true;
+    }
+
+    // Median nanoseconds per iteration of body over count iterations: five
+    // samples, each until the GPU finished, after a warm-up (as the draw
+    // throughput tests time). appCycles gets the fewest CPU cycles the
+    // calling thread itself spent per iteration (QueryThreadCycleTime,
+    // without the wait for the GPU): the application thread's share, which
+    // the wall time hides while the worker thread takes longer.
+    template <typename Body>
+    double medianNsPerIteration(unsigned count, ID3D11Query* event, Body&& body, double* appCycles = nullptr) {
+      auto run = [&](unsigned iterations) {
+        ULONG64 cyclesBefore = 0, cyclesAfter = 0;
+        QueryThreadCycleTime(GetCurrentThread(), &cyclesBefore);
+        for (unsigned i = 0; i < iterations; i++)
+          body(i);
+        QueryThreadCycleTime(GetCurrentThread(), &cyclesAfter);
+        m_context->End(event);
+        BOOL done = FALSE;
+        while (m_context->GetData(event, &done, sizeof(done), 0) != S_OK) {}
+        return double(cyclesAfter - cyclesBefore);
+      };
+      run(count / 10 + 1);
+      std::array<double, 5> samplesMs = {};
+      std::array<double, 5> samplesCycles = {};
+      LARGE_INTEGER frequency = {};
+      QueryPerformanceFrequency(&frequency);
+      for (size_t sample = 0; sample < samplesMs.size(); sample++) {
+        LARGE_INTEGER start = {}, end = {};
+        QueryPerformanceCounter(&start);
+        samplesCycles[sample] = run(count) / count;
+        QueryPerformanceCounter(&end);
+        samplesMs[sample] = double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+      }
+      std::sort(samplesMs.begin(), samplesMs.end());
+      std::sort(samplesCycles.begin(), samplesCycles.end());
+      // The fewest cycles: other threads on the same core (other programs'
+      // work) only ever add to them.
+      if (appCycles)
+        *appCycles = samplesCycles[0];
+      return samplesMs[samplesMs.size() / 2] * 1000000.0 / count;
+    }
+
+    // Shared setup of the binding benchmarks: a 1x1 target, a full-screen
+    // triangle and a pixel shader that reads t0.
+    struct BindBenchSetup {
+      TextureTarget target;
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3DBlob> vsBytecode;
+      ComPtr<ID3D11PixelShader> ps;
+      std::array<TextureTarget, 24> textures;
+      ComPtr<ID3D11Query> event;
+    };
+
+    bool createBindBenchSetup(BindBenchSetup& setup, std::string& error) {
+      static const char* kPs = R"(
+Texture2D<float4> t0 : register(t0);
+float4 main(float4 position : SV_Position) : SV_Target { return t0.Load(int3(0, 0, 0)); }
+)";
+      if (!createColorTarget(1, 1, D3D11_BIND_RENDER_TARGET, setup.target, error)
+       || !createVertexShader(kFullscreenTriangleVs, "main", setup.vs, setup.vsBytecode, error)
+       || !createPixelShader(kPs, "main", setup.ps, error)
+       || !createQueryObject(D3D11_QUERY_EVENT, setup.event, error))
+        return false;
+      for (auto& texture : setup.textures) {
+        if (!createColorTarget(4, 4, D3D11_BIND_SHADER_RESOURCE, texture, error))
+          return false;
+      }
+      return true;
+    }
+
+    void bindBenchGraphicsState(BindBenchSetup& setup) {
+      m_context->ClearState();
+      ID3D11RenderTargetView* rtv = setup.target.rtv.Get();
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      setViewport(1, 1);
+      m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      m_context->VSSetShader(setup.vs.Get(), nullptr, 0);
+      m_context->PSSetShader(setup.ps.Get(), nullptr, 0);
+    }
+
+    // Render target changes with many views bound for reading in several
+    // stages (hazard scans): passes down a mip chain, reading the mip above.
+    bool testRenderTargetSwitchThroughput(std::string& error) {
+      BindBenchSetup setup;
+      if (!createBindBenchSetup(setup, error))
+        return false;
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = 64;
+      desc.Height = 64;
+      desc.MipLevels = 4;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      ComPtr<ID3D11Texture2D> chain;
+      HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, chain.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateTexture2D(mip chain) failed: " + formatHResult(hr);
+        return false;
+      }
+      std::array<ComPtr<ID3D11RenderTargetView>, 4> mipRtvs;
+      std::array<ComPtr<ID3D11ShaderResourceView>, 4> mipSrvs;
+      for (UINT mip = 0; mip < 4; mip++) {
+        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+        rtvDesc.Format = desc.Format;
+        rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rtvDesc.Texture2D.MipSlice = mip;
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+        srvDesc.Format = desc.Format;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = mip;
+        srvDesc.Texture2D.MipLevels = 1;
+        if (FAILED(hr = m_device->CreateRenderTargetView(chain.Get(), &rtvDesc, mipRtvs[mip].GetAddressOf()))
+         || FAILED(hr = m_device->CreateShaderResourceView(chain.Get(), &srvDesc, mipSrvs[mip].GetAddressOf()))) {
+          error = "mip view creation failed: " + formatHResult(hr);
+          return false;
+        }
+      }
+
+      bindBenchGraphicsState(setup);
+      // 16 views in the pixel stage, 4 in the vertex and compute stages.
+      std::array<ID3D11ShaderResourceView*, 16> pixelViews = {};
+      for (UINT i = 1; i < 16; i++)
+        pixelViews[i] = setup.textures[i].srv.Get();
+      m_context->PSSetShaderResources(0, 16, pixelViews.data());
+      std::array<ID3D11ShaderResourceView*, 4> otherViews = {};
+      for (UINT i = 0; i < 4; i++)
+        otherViews[i] = setup.textures[16 + i].srv.Get();
+      m_context->VSSetShaderResources(0, 4, otherViews.data());
+      m_context->CSSetShaderResources(0, 4, otherViews.data());
+
+      double cycles = 0.0;
+      const double ns = medianNsPerIteration(20000, setup.event.Get(), [&](unsigned i) {
+        const UINT mip = 1 + i % 3;
+        ID3D11RenderTargetView* rtv = mipRtvs[mip].Get();
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        ID3D11ShaderResourceView* source = mipSrvs[mip - 1].Get();
+        m_context->PSSetShaderResources(0, 1, &source);
+        m_context->Draw(3, 0);
+      }, &cycles);
+      std::printf("  render target switch throughput: %.1f ns per switch + read + draw (24 views bound), app thread %.0f cycles\n",
+        ns, cycles);
+      // The binds alone (the backend applies render targets at the draw).
+      const double bindNs = medianNsPerIteration(20000, setup.event.Get(), [&](unsigned i) {
+        const UINT mip = 1 + i % 3;
+        ID3D11RenderTargetView* rtv = mipRtvs[mip].Get();
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        ID3D11ShaderResourceView* source = mipSrvs[mip - 1].Get();
+        m_context->PSSetShaderResources(0, 1, &source);
+      }, &cycles);
+      std::printf("  render target switch throughput: %.1f ns per switch + read without draws, app thread %.0f cycles\n",
+        bindNs, cycles);
+      return true;
+    }
+
+    // Draws and dispatches taking turns with unchanged state.
+    bool testDrawDispatchThroughput(std::string& error) {
+      static const char* kCs = R"(
+RWBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { output[0] = 1; }
+)";
+      BindBenchSetup setup;
+      if (!createBindBenchSetup(setup, error))
+        return false;
+      ComPtr<ID3D11ComputeShader> cs;
+      if (!createComputeShader(kCs, "main", cs, error))
+        return false;
+      D3D11_BUFFER_DESC bufferDesc = {};
+      bufferDesc.ByteWidth = 16;
+      bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+      bufferDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      ComPtr<ID3D11Buffer> buffer;
+      if (!createBuffer(bufferDesc, nullptr, 0, buffer, error))
+        return false;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+      uavDesc.Format = DXGI_FORMAT_R32_UINT;
+      uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+      uavDesc.Buffer.NumElements = 4;
+      ComPtr<ID3D11UnorderedAccessView> uav;
+      HRESULT hr = m_device->CreateUnorderedAccessView(buffer.Get(), &uavDesc, uav.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateUnorderedAccessView failed: " + formatHResult(hr);
+        return false;
+      }
+
+      bindBenchGraphicsState(setup);
+      ID3D11ShaderResourceView* srv = setup.textures[0].srv.Get();
+      m_context->PSSetShaderResources(0, 1, &srv);
+      m_context->CSSetShader(cs.Get(), nullptr, 0);
+      m_context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+
+      double cycles = 0.0;
+      const double ns = medianNsPerIteration(20000, setup.event.Get(), [&](unsigned) {
+        m_context->Draw(3, 0);
+        m_context->Dispatch(1, 1, 1);
+      }, &cycles);
+      std::printf("  draw/dispatch throughput: %.1f ns per draw + dispatch, app thread %.0f cycles\n", ns, cycles);
+      return true;
+    }
+
+    // Rasterizer state changes with scissoring on in both states and the
+    // same rects (each change used to send the rects again).
+    bool testRasterizerSwitchThroughput(std::string& error) {
+      BindBenchSetup setup;
+      if (!createBindBenchSetup(setup, error))
+        return false;
+      std::array<ComPtr<ID3D11RasterizerState>, 2> states;
+      for (UINT i = 0; i < 2; i++) {
+        D3D11_RASTERIZER_DESC desc = {};
+        desc.FillMode = D3D11_FILL_SOLID;
+        desc.CullMode = i ? D3D11_CULL_NONE : D3D11_CULL_BACK;
+        desc.DepthClipEnable = TRUE;
+        desc.ScissorEnable = TRUE;
+        HRESULT hr = m_device->CreateRasterizerState(&desc, states[i].GetAddressOf());
+        if (FAILED(hr)) {
+          error = "CreateRasterizerState failed: " + formatHResult(hr);
+          return false;
+        }
+      }
+      bindBenchGraphicsState(setup);
+      ID3D11ShaderResourceView* srv = setup.textures[0].srv.Get();
+      m_context->PSSetShaderResources(0, 1, &srv);
+      const D3D11_RECT rect = { 0, 0, 1, 1 };
+      m_context->RSSetScissorRects(1, &rect);
+
+      double cycles = 0.0;
+      const double ns = medianNsPerIteration(20000, setup.event.Get(), [&](unsigned i) {
+        m_context->RSSetState(states[i & 1].Get());
+        m_context->Draw(3, 0);
+      }, &cycles);
+      std::printf("  rasterizer switch throughput: %.1f ns per RSSetState + draw, app thread %.0f cycles\n", ns, cycles);
+      return true;
+    }
+
+    // ClearState after a typical set of bindings.
+    bool testClearStateThroughput(std::string& error) {
+      BindBenchSetup setup;
+      if (!createBindBenchSetup(setup, error))
+        return false;
+      D3D11_BUFFER_DESC bufferDesc = {};
+      bufferDesc.ByteWidth = 64;
+      bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+      bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      ComPtr<ID3D11Buffer> constants;
+      if (!createBuffer(bufferDesc, nullptr, 0, constants, error))
+        return false;
+      bindBenchGraphicsState(setup);
+      ID3D11RenderTargetView* rtv = setup.target.rtv.Get();
+      ID3D11ShaderResourceView* srvs[2] = { setup.textures[0].srv.Get(), setup.textures[1].srv.Get() };
+
+      double cycles = 0.0;
+      const double ns = medianNsPerIteration(20000, setup.event.Get(), [&](unsigned) {
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        m_context->VSSetShader(setup.vs.Get(), nullptr, 0);
+        m_context->PSSetShader(setup.ps.Get(), nullptr, 0);
+        m_context->PSSetShaderResources(0, 2, srvs);
+        m_context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
+        m_context->ClearState();
+      }, &cycles);
+      std::printf("  clear state throughput: %.1f ns per bind set + ClearState, app thread %.0f cycles\n", ns, cycles);
+      return true;
+    }
+
+    // Binds and draws on a deferred context whose list discarded a dynamic
+    // buffer (the other buffers' binds look past the list's contents), its
+    // lists run on the immediate context.
+    bool testDeferredBindThroughput(std::string& error) {
+      BindBenchSetup setup;
+      if (!createBindBenchSetup(setup, error))
+        return false;
+      ComPtr<ID3D11DeviceContext> deferred;
+      HRESULT hr = m_device->CreateDeferredContext(0, deferred.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateDeferredContext failed: " + formatHResult(hr);
+        return false;
+      }
+      D3D11_BUFFER_DESC bufferDesc = {};
+      bufferDesc.ByteWidth = 64;
+      bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+      bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      std::array<ComPtr<ID3D11Buffer>, 4> constants;
+      for (auto& buffer : constants) {
+        if (!createBuffer(bufferDesc, nullptr, 0, buffer, error))
+          return false;
+      }
+      bufferDesc.Usage = D3D11_USAGE_DYNAMIC;
+      bufferDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+      bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      ComPtr<ID3D11Buffer> dynamicVertices;
+      if (!createBuffer(bufferDesc, nullptr, 0, dynamicVertices, error))
+        return false;
+
+      ID3D11RenderTargetView* rtv = setup.target.rtv.Get();
+      D3D11_VIEWPORT viewport = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+      auto beginList = [&] {
+        deferred->OMSetRenderTargets(1, &rtv, nullptr);
+        deferred->RSSetViewports(1, &viewport);
+        deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        deferred->VSSetShader(setup.vs.Get(), nullptr, 0);
+        deferred->PSSetShader(setup.ps.Get(), nullptr, 0);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(deferred->Map(dynamicVertices.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+          deferred->Unmap(dynamicVertices.Get(), 0);
+        const UINT stride = 16, offset = 0;
+        deferred->IASetVertexBuffers(0, 1, dynamicVertices.GetAddressOf(), &stride, &offset);
+      };
+      m_context->ClearState();
+      beginList();
+      constexpr unsigned kDrawsPerList = 256;
+      double cycles = 0.0;
+      const double ns = medianNsPerIteration(20480, setup.event.Get(), [&](unsigned i) {
+        ID3D11ShaderResourceView* srvs[2] = {
+          setup.textures[i % 24].srv.Get(), setup.textures[(i + 5) % 24].srv.Get() };
+        deferred->PSSetShaderResources(0, 2, srvs);
+        deferred->PSSetConstantBuffers(0, 1, constants[i % 4].GetAddressOf());
+        deferred->Draw(3, 0);
+        if (i % kDrawsPerList == kDrawsPerList - 1) {
+          ComPtr<ID3D11CommandList> list;
+          if (SUCCEEDED(deferred->FinishCommandList(FALSE, list.GetAddressOf())))
+            m_context->ExecuteCommandList(list.Get(), FALSE);
+          beginList();
+        }
+      }, &cycles);
+      ComPtr<ID3D11CommandList> rest;
+      if (SUCCEEDED(deferred->FinishCommandList(FALSE, rest.GetAddressOf())))
+        m_context->ExecuteCommandList(rest.Get(), FALSE);
+      std::printf("  deferred bind throughput: %.1f ns per bind set + draw (lists of %u draws executed), app thread %.0f cycles\n",
+        ns, kDrawsPerList, cycles);
+      return true;
+    }
+
+    // State the context keeps between calls to skip work: the graphics
+    // pipeline across dispatches and render targets of the same formats
+    // (but not of another sample count), and the scissor rects across
+    // rasterizer states, command lists and ClearState.
+    bool testPipelineAndScissorReuse(std::string& error) {
+      static const char* kGreenPs = R"(
+float4 main(float4 position : SV_Position) : SV_Target { return float4(0.0f, 1.0f, 0.0f, 1.0f); }
+)";
+      static const char* kRedPs = R"(
+float4 main(float4 position : SV_Position) : SV_Target { return float4(1.0f, 0.0f, 0.0f, 1.0f); }
+)";
+      static const char* kBluePs = R"(
+float4 main(float4 position : SV_Position) : SV_Target { return float4(0.0f, 0.0f, 1.0f, 1.0f); }
+)";
+      static const char* kCs = R"(
+RWBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { output[0] = output[0] + 7; }
+)";
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3DBlob> vsBytecode;
+      ComPtr<ID3D11PixelShader> greenPs, redPs, bluePs;
+      ComPtr<ID3D11ComputeShader> cs;
+      if (!createVertexShader(kFullscreenTriangleVs, "main", vs, vsBytecode, error)
+       || !createPixelShader(kGreenPs, "main", greenPs, error)
+       || !createPixelShader(kRedPs, "main", redPs, error)
+       || !createPixelShader(kBluePs, "main", bluePs, error)
+       || !createComputeShader(kCs, "main", cs, error))
+        return false;
+      TextureTarget a, b, c;
+      if (!createColorTarget(4, 4, D3D11_BIND_RENDER_TARGET, a, error)
+       || !createColorTarget(4, 4, D3D11_BIND_RENDER_TARGET, b, error)
+       || !createColorTarget(4, 4, D3D11_BIND_RENDER_TARGET, c, error))
+        return false;
+      D3D11_BUFFER_DESC bufferDesc = {};
+      bufferDesc.ByteWidth = 16;
+      bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+      bufferDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      ComPtr<ID3D11Buffer> buffer;
+      if (!createBuffer(bufferDesc, nullptr, 0, buffer, error))
+        return false;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+      uavDesc.Format = DXGI_FORMAT_R32_UINT;
+      uavDesc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+      uavDesc.Buffer.NumElements = 4;
+      ComPtr<ID3D11UnorderedAccessView> uav;
+      HRESULT hr = m_device->CreateUnorderedAccessView(buffer.Get(), &uavDesc, uav.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateUnorderedAccessView failed: " + formatHResult(hr);
+        return false;
+      }
+      const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+      const UINT zeros[4] = {};
+      m_context->ClearState();
+      m_context->ClearRenderTargetView(a.rtv.Get(), black);
+      m_context->ClearRenderTargetView(b.rtv.Get(), black);
+      m_context->ClearRenderTargetView(c.rtv.Get(), black);
+      m_context->ClearUnorderedAccessViewUint(uav.Get(), zeros);
+
+      auto expectPixel = [&](ID3D11Texture2D* texture, UINT x, UINT y, Rgba8 expected, const char* what) {
+        Rgba8 pixel;
+        if (!readBackPixel(texture, x, y, pixel, error))
+          return false;
+        if (!pixelNear(pixel, expected, 2)) {
+          error = formatString("%s: pixel (%u,%u) is %s, expected %s", what, x, y,
+            pixelToString(pixel).c_str(), pixelToString(expected).c_str());
+          return false;
+        }
+        return true;
+      };
+      const Rgba8 green = { 0, 255, 0, 255 }, red = { 255, 0, 0, 255 }, blue = { 0, 0, 255, 255 };
+      const Rgba8 blackPixel = { 0, 0, 0, 255 };
+
+      // Draw, dispatch, draw into another target of the same format, then a
+      // pixel shader change while the compute pipeline is bound.
+      ID3D11RenderTargetView* rtv = a.rtv.Get();
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      setViewport(4, 4);
+      m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      m_context->VSSetShader(vs.Get(), nullptr, 0);
+      m_context->PSSetShader(greenPs.Get(), nullptr, 0);
+      m_context->CSSetShader(cs.Get(), nullptr, 0);
+      m_context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+      m_context->Draw(3, 0);
+      m_context->Dispatch(1, 1, 1);
+      rtv = b.rtv.Get();
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      m_context->Draw(3, 0);
+      m_context->Dispatch(1, 1, 1);
+      if (!expectPixel(a.texture.Get(), 1, 1, green, "draw before dispatch")
+       || !expectPixel(b.texture.Get(), 1, 1, green, "draw after dispatch, other target"))
+        return false;
+      m_context->PSSetShader(redPs.Get(), nullptr, 0);
+      m_context->Draw(3, 0);
+      m_context->Dispatch(1, 1, 1);
+      m_context->Draw(3, 0);
+      if (!expectPixel(b.texture.Get(), 2, 2, red, "pixel shader changed after dispatch"))
+        return false;
+      std::vector<uint32_t> counter;
+      if (!readBackUints(buffer.Get(), 1, counter, error))
+        return false;
+      if (counter[0] != 21) {
+        error = formatString("dispatches between draws: counter %u, expected 21", counter[0]);
+        return false;
+      }
+
+      // Same format, four samples: another pipeline.
+      D3D11_TEXTURE2D_DESC msaaDesc = {};
+      msaaDesc.Width = 4;
+      msaaDesc.Height = 4;
+      msaaDesc.MipLevels = 1;
+      msaaDesc.ArraySize = 1;
+      msaaDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      msaaDesc.SampleDesc.Count = 4;
+      msaaDesc.Usage = D3D11_USAGE_DEFAULT;
+      msaaDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      ComPtr<ID3D11Texture2D> msaa;
+      ComPtr<ID3D11RenderTargetView> msaaRtv;
+      if (FAILED(hr = m_device->CreateTexture2D(&msaaDesc, nullptr, msaa.GetAddressOf()))
+       || FAILED(hr = m_device->CreateRenderTargetView(msaa.Get(), nullptr, msaaRtv.GetAddressOf()))) {
+        error = "multisampled target creation failed: " + formatHResult(hr);
+        return false;
+      }
+      rtv = msaaRtv.Get();
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      m_context->PSSetShader(bluePs.Get(), nullptr, 0);
+      m_context->Draw(3, 0);
+      m_context->ResolveSubresource(c.texture.Get(), 0, msaa.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+      if (!expectPixel(c.texture.Get(), 1, 1, blue, "multisampled target after single-sampled ones"))
+        return false;
+      rtv = a.rtv.Get();
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      m_context->Draw(3, 0);
+      if (!expectPixel(a.texture.Get(), 1, 1, blue, "single-sampled target after the multisampled one"))
+        return false;
+
+      // Scissoring: the left half on the immediate context, the right half
+      // in a command list that runs in between.
+      D3D11_RASTERIZER_DESC rsDesc = {};
+      rsDesc.FillMode = D3D11_FILL_SOLID;
+      rsDesc.CullMode = D3D11_CULL_NONE;
+      rsDesc.DepthClipEnable = TRUE;
+      rsDesc.ScissorEnable = TRUE;
+      ComPtr<ID3D11RasterizerState> scissorA, scissorB;
+      if (FAILED(hr = m_device->CreateRasterizerState(&rsDesc, scissorA.GetAddressOf()))) {
+        error = "CreateRasterizerState failed: " + formatHResult(hr);
+        return false;
+      }
+      rsDesc.FrontCounterClockwise = TRUE;
+      if (FAILED(hr = m_device->CreateRasterizerState(&rsDesc, scissorB.GetAddressOf()))) {
+        error = "CreateRasterizerState failed: " + formatHResult(hr);
+        return false;
+      }
+      const D3D11_RECT left = { 0, 0, 2, 4 }, rightHalf = { 2, 0, 4, 4 };
+      m_context->ClearRenderTargetView(c.rtv.Get(), black);
+      rtv = c.rtv.Get();
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      m_context->RSSetState(scissorA.Get());
+      m_context->RSSetScissorRects(1, &left);
+
+      ComPtr<ID3D11DeviceContext> deferred;
+      if (FAILED(hr = m_device->CreateDeferredContext(0, deferred.GetAddressOf()))) {
+        error = "CreateDeferredContext failed: " + formatHResult(hr);
+        return false;
+      }
+      D3D11_VIEWPORT viewport = { 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 1.0f };
+      deferred->OMSetRenderTargets(1, &rtv, nullptr);
+      deferred->RSSetViewports(1, &viewport);
+      deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      deferred->VSSetShader(vs.Get(), nullptr, 0);
+      deferred->PSSetShader(redPs.Get(), nullptr, 0);
+      deferred->RSSetState(scissorA.Get());
+      deferred->RSSetScissorRects(1, &rightHalf);
+      deferred->Draw(3, 0);
+      ComPtr<ID3D11CommandList> list;
+      if (FAILED(hr = deferred->FinishCommandList(FALSE, list.GetAddressOf()))) {
+        error = "FinishCommandList failed: " + formatHResult(hr);
+        return false;
+      }
+      m_context->ExecuteCommandList(list.Get(), TRUE);
+      // Same rects as before the list, through another rasterizer state.
+      m_context->RSSetState(scissorB.Get());
+      m_context->PSSetShader(greenPs.Get(), nullptr, 0);
+      m_context->Draw(3, 0);
+      if (!expectPixel(c.texture.Get(), 0, 0, green, "scissored draw after a command list")
+       || !expectPixel(c.texture.Get(), 3, 0, red, "command list's scissored draw"))
+        return false;
+
+      // After ClearState: scissoring off draws everywhere, on again only
+      // into the rects.
+      m_context->ClearState();
+      m_context->ClearRenderTargetView(c.rtv.Get(), black);
+      m_context->OMSetRenderTargets(1, &rtv, nullptr);
+      setViewport(4, 4);
+      m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      m_context->VSSetShader(vs.Get(), nullptr, 0);
+      m_context->PSSetShader(bluePs.Get(), nullptr, 0);
+      m_context->RSSetScissorRects(1, &left);
+      m_context->RSSetState(scissorA.Get());
+      m_context->Draw(3, 0);
+      if (!expectPixel(c.texture.Get(), 0, 0, blue, "scissored draw after ClearState")
+       || !expectPixel(c.texture.Get(), 3, 0, blackPixel, "outside the rects after ClearState"))
+        return false;
+      m_context->RSSetState(nullptr);
+      m_context->PSSetShader(greenPs.Get(), nullptr, 0);
+      m_context->Draw(3, 0);
+      m_context->RSSetState(scissorB.Get());
+      m_context->PSSetShader(redPs.Get(), nullptr, 0);
+      m_context->Draw(3, 0);
+      if (!expectPixel(c.texture.Get(), 0, 0, red, "scissoring on again")
+       || !expectPixel(c.texture.Get(), 3, 0, green, "scissoring off"))
+        return false;
+      m_context->ClearState();
       return true;
     }
 
