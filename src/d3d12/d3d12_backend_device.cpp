@@ -5951,6 +5951,7 @@ namespace dxup::d3d12 {
     SetThreadDescription(GetCurrentThread(), L"dxup-pso-writer");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     dropPsoBlobsOfOtherGpus();
+    prefetchPsoDiskBlobs();
 
     for (;;) {
       DeferredPsoDiskWrite write;
@@ -6126,6 +6127,84 @@ namespace dxup::d3d12 {
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
+#endif
+  }
+
+  void D3D12BackendDevice::prefetchPsoDiskBlobs() {
+#ifdef _WIN32
+    // The first draws of a run compile pipelines on the render thread, and
+    // each of them read its blob from disk there (a CreateFileW, a ReadFile).
+    // This thread is below them in priority and reaches the files before
+    // anything is drawn.
+    {
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      if (m_psoDiskFiles.empty())
+        return;
+    }
+    std::vector<uint64_t> preferred;
+    {
+      std::lock_guard<std::mutex> lock(m_stateCacheMutex);
+      // The pipelines a stored record names are the ones the application
+      // created in an earlier run, in that order: the shaders it makes again
+      // at the same point come first. The rest of the cache may be content
+      // of another run (or another program's, in a shared folder).
+      preferred.reserve(m_storedPipelineKeys.size() * 2);
+      for (const PsoCacheKey& stored : m_storedPipelineKeys) {
+        const uint64_t hash = PsoDiskKeyHash{}(stored) ^ kRootSignatureLayoutVersion;
+        preferred.push_back(hash);
+        // A pipeline whose shader outputs the targets mask has a file of
+        // its own.
+        preferred.push_back(hash ^ kPixelOutputMaskVersion);
+      }
+    }
+
+    std::vector<uint64_t> keys;
+    {
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      keys.reserve(m_psoDiskFiles.size() + preferred.size());
+      for (uint64_t hash : preferred) {
+        if (m_psoDiskFiles.count(hash))
+          keys.push_back(hash);
+      }
+      keys.insert(keys.end(), m_psoDiskFiles.begin(), m_psoDiskFiles.end());
+    }
+
+    // A cache a game filled over hours does not fit in memory. The files the
+    // budget does not reach stay listed: their pipelines read them.
+    constexpr size_t kPrefetchBudget = kSmallAddressSpace ? (8u << 20) : (32u << 20);
+    size_t bytes = 0, blobs = 0;
+    for (uint64_t hash : keys) {
+      if (bytes >= kPrefetchBudget)
+        break;
+      {
+        // The device's destruction waits for this thread: the next run goes on.
+        std::lock_guard<std::mutex> lock(m_psoDiskWriteMutex);
+        if (m_stopPsoDiskWriter)
+          break;
+      }
+      {
+        // Out of the list before the read: a pipeline compiling meanwhile
+        // reads the file itself instead of waiting for this one, and a key
+        // preferred twice is claimed once.
+        std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+        if (!m_psoDiskFiles.erase(hash))
+          continue;
+      }
+      std::vector<uint8_t> blob;
+      if (!readPsoFile(psoDiskPath(hash), blob))
+        continue;
+      if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
+        DeleteFileW(psoDiskPath(hash).c_str());
+        continue;
+      }
+      bytes += blob.size();
+      blobs++;
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      m_psoDiskBlobs.emplace(hash, std::move(blob));
+    }
+    if (blobs)
+      logMessage(LogLevel::Info, "PSO disk cache: %zu blobs (%zu KB) read before their pipelines",
+        blobs, bytes >> 10);
 #endif
   }
 

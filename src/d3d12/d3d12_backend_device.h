@@ -1755,8 +1755,9 @@ namespace dxup::d3d12 {
     // Pipelines are compiled from arbitrary threads (deferred contexts, shader
     // creation), so blobs are handed out under a lock and removed on use.
     std::unordered_map<uint64_t, std::vector<uint8_t>> m_psoDiskBlobs;
-    // The files are only listed at start and read when their pipeline
-    // compiles (mostly on a compiler thread).
+    // The files are only listed at start: the disk writer reads them ahead
+    // (prefetchPsoDiskBlobs), and a pipeline whose key it has not reached yet
+    // reads its own (mostly on a compiler thread).
     std::unordered_set<uint64_t> m_psoDiskFiles;
     std::mutex m_psoDiskBlobMutex;
     // A software adapter (WARP) keeps no blobs: they would replace those of
@@ -1781,6 +1782,9 @@ namespace dxup::d3d12 {
     bool m_stopPsoDiskWriter = false;
     void initPsoDiskCache();
     void loadPsoDiskCache();
+    // Reads the listed blobs into memory on the disk writer, the pipelines a
+    // stored record names first, up to a budget.
+    void prefetchPsoDiskBlobs();
     // Pipeline blobs are the driver's: those of another GPU or driver
     // version go (each would first fail a creation). driver.txt in the
     // cache names the adapter and driver the blobs came from; software
