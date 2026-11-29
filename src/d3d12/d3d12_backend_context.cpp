@@ -1291,6 +1291,10 @@ namespace dxup::d3d12 {
     // holds. The stencil reference for the same reason (the stencil pass sets
     // one), and the blend factor so that a pass which starts setting one
     // cannot leave it behind.
+    //
+    // The command list directly rather than the setters: they compare against
+    // the tracked value and skip a match, which is right everywhere else and
+    // wrong here, where the list holds what the pass set instead.
     m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
     m_cmdList->OMSetStencilRef(m_trackedStencilRef);
     m_cmdList->OMSetBlendFactor(m_trackedBlendFactor);
