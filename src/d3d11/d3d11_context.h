@@ -2924,7 +2924,7 @@ namespace dxup {
                   renamedBuffer->pinnedContents = true;
                   m_backendCtx->noteListContents(renamedBuffer.get());
                   m_recordedDiscards.emplace_back(trackedBuffer, renamedBuffer);
-                  m_bufferOverrides[trackedBuffer] = std::move(renamedBuffer);
+                  setBufferOverride(trackedBuffer, std::move(renamedBuffer));
                   if (bufferDesc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
                     rebindRenamedConstantBuffer(trackedBuffer);
                   if (bufferDesc.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER))
@@ -3612,7 +3612,7 @@ namespace dxup {
         if (m_isDeferred) {
           m_backendCtx->noteListContents(discard.contents().get());
           m_recordedDiscards.emplace_back(buffer, discard.contents());
-          m_bufferOverrides[buffer] = discard.contents();
+          setBufferOverride(buffer, discard.contents());
           continue;
         }
         auto previous = buffer->ReplaceBackendBuffer(discard.contents(), m_backendCtx.get());
@@ -4442,14 +4442,16 @@ namespace dxup {
     // command lists it executed), for its command list.
     std::vector<RecordedDiscard> m_recordedDiscards;
     // Deferred contexts: buffers discarded while recording, kept alive by
-    // m_recordedDiscards.
-    std::unordered_map<D3D11Buffer*, Rc<IBackendBuffer>> m_bufferOverrides;
+    // m_recordedDiscards. A command list holds a handful of them, so a flat
+    // list costs one amortised allocation where a hash table costs a node
+    // per discard, and the reads below scan it.
+    std::vector<std::pair<D3D11Buffer*, Rc<IBackendBuffer>>> m_bufferOverrides;
     // ExecuteCommandList: the discards of the list by buffer (kept to reuse
     // its memory).
     std::vector<std::pair<D3D11Buffer*, size_t>> m_discardOrder;
     // Deferred contexts: the memory the command list points buffer views at
     // from where it is recorded so far (see bufferSrvForBind).
-    std::unordered_map<IBackendBufferView*, IBackendBuffer*> m_retargetedViews;
+    std::vector<std::pair<IBackendBufferView*, IBackendBuffer*>> m_retargetedViews;
     // State object whose state is active; created on the first swap.
     D3D11DeviceChild<ID3DDeviceContextState>* m_activeContextState = nullptr;
 
@@ -7326,6 +7328,38 @@ namespace dxup {
       }
     }
 
+    // The memory this context holds for a buffer it discarded, replacing
+    // what an earlier discard gave it.
+    void setBufferOverride(D3D11Buffer* buffer, Rc<IBackendBuffer> contents) {
+      for (auto& entry : m_bufferOverrides) {
+        if (entry.first == buffer) {
+          entry.second = std::move(contents);
+          return;
+        }
+      }
+      m_bufferOverrides.emplace_back(buffer, std::move(contents));
+    }
+
+    IBackendBuffer* bufferOverride(D3D11Buffer* buffer) const {
+      for (const auto& entry : m_bufferOverrides) {
+        if (entry.first == buffer)
+          return entry.second.get();
+      }
+      return nullptr;
+    }
+
+    // Where the list points a view, kept for the views this context bound
+    // since the last discard: a few entries, so a scan and one allocation
+    // instead of a hash table's node per view.
+    IBackendBuffer*& retargetedViewTarget(IBackendBufferView* view) {
+      for (auto& entry : m_retargetedViews) {
+        if (entry.first == view)
+          return entry.second;
+      }
+      m_retargetedViews.emplace_back(view, nullptr);
+      return m_retargetedViews.back().second;
+    }
+
     // A deferred context's view of a buffer it discarded reads the memory
     // the discard gave the buffer: the command list points the view there
     // before it binds it. The commands of other contexts run before or
@@ -7339,13 +7373,13 @@ namespace dxup {
       auto* buffer = static_cast<D3D11Buffer*>(static_cast<ID3D11Buffer*>(resource));
       if (buffer->GetDescRef().Usage != D3D11_USAGE_DYNAMIC)
         return backendView;
-      auto it = m_bufferOverrides.find(buffer);
-      if (it == m_bufferOverrides.end())
+      IBackendBuffer* target = bufferOverride(buffer);
+      if (!target)
         return backendView;
-      IBackendBuffer*& target = m_retargetedViews[backendView];
-      if (target != it->second.get()) {
-        target = it->second.get();
-        m_backendCtx->retargetBufferViews(target, { backendView });
+      IBackendBuffer*& retargeted = retargetedViewTarget(backendView);
+      if (retargeted != target) {
+        retargeted = target;
+        m_backendCtx->retargetBufferViews(retargeted, { backendView });
       }
       return backendView;
     }
@@ -7747,9 +7781,8 @@ namespace dxup {
       // Only WRITE_DISCARD gives a buffer contents of the list's own, and
       // only dynamic buffers take it: the others skip the lookup.
       if (!m_bufferOverrides.empty() && buffer->GetDescRef().Usage == D3D11_USAGE_DYNAMIC) {
-        auto it = m_bufferOverrides.find(buffer);
-        if (it != m_bufferOverrides.end())
-          return it->second.get();
+        if (IBackendBuffer* contents = bufferOverride(buffer))
+          return contents;
       }
       return buffer->GetBackendBuffer();
     }
