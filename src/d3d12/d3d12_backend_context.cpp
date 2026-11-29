@@ -2984,6 +2984,12 @@ namespace dxup::d3d12 {
     // list and would keep the previous viewports: an empty one instead.
     if (!count)
       count = 1;
+    // The tracked viewports are on the command list: a reset, a flush and a
+    // pass of DXUP's own set them again from here. Rasterizer state changes
+    // resend the same ones.
+    if (count == m_trackedViewportCount
+     && !std::memcmp(m_trackedViewports, d3d12Viewports, count * sizeof(D3D12_VIEWPORT)))
+      return;
     m_trackedViewportCount = count;
     std::memcpy(m_trackedViewports, d3d12Viewports, count * sizeof(D3D12_VIEWPORT));
     m_cmdList->RSSetViewports(count, d3d12Viewports);
@@ -3030,6 +3036,10 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::setStencilRef(uint32_t ref) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
+    // The tracked reference is what a reset, a flush and a pass of DXUP's own
+    // set on the command list again.
+    if (ref == m_trackedStencilRef)
+      return;
     m_trackedStencilRef = ref;
     m_cmdList->OMSetStencilRef(ref);
 #endif
@@ -3038,6 +3048,9 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::setBlendFactor(const float factor[4]) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
+    // As the stencil reference: sent again from the tracked value.
+    if (!std::memcmp(m_trackedBlendFactor, factor, sizeof(float) * 4))
+      return;
     std::memcpy(m_trackedBlendFactor, factor, sizeof(float) * 4);
     m_cmdList->OMSetBlendFactor(factor);
 #endif
@@ -3068,6 +3081,10 @@ namespace dxup::d3d12 {
         default:                                 d3dTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED; break;
       }
     }
+    // As the stencil reference: sent again from the tracked value, and
+    // undefined is what a fresh list holds.
+    if (d3dTopology == m_trackedTopology)
+      return;
     m_trackedTopology = d3dTopology;
     m_cmdList->IASetPrimitiveTopology(d3dTopology);
 #endif
