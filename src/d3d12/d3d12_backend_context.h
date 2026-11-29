@@ -27,9 +27,15 @@ namespace dxup::d3d12 {
   constexpr uint32_t kMaxRenderTargets    = 8;
   constexpr uint32_t kMaxViewports        = 16;
   constexpr uint32_t kMaxQueriesPerHeap   = 4096;
-  // Applications flush several times a frame: enough allocators that a
-  // reused one belongs to an earlier frame.
-  constexpr uint32_t kCommandAllocatorRingSize = 8;
+  // Applications flush several times a frame, and this layer submits early
+  // every 64 draws besides the partition flushes: a frame of 3000 draws
+  // makes more than 24 command lists, so a ring of 8 handed a slot back
+  // while the GPU still ran the list of the slot before it, and
+  // resetCommandList waited for it mid-frame. Enough slots that a reused
+  // allocator belongs to an earlier frame, and few enough that the upload
+  // scratch each of them carries (kDefaultUploadScratchCapacity) stays
+  // affordable.
+  constexpr uint32_t kCommandAllocatorRingSize = 24;
   // Shader-visible descriptor heaps are split into partitions that are
   // filled one after the other across submissions.
   constexpr uint32_t kDescriptorPartitionCount = 3;
@@ -71,11 +77,14 @@ namespace dxup::d3d12 {
   // Upload buffers a command list may collect before it is submitted (less
   // in a 32-bit process: their memory is address space).
   constexpr uint64_t kPendingUploadFlushThreshold = (sizeof(void*) == 4 ? 32ull : 128ull) * 1024ull * 1024ull;
-  // The upload ring's slot per command allocator: 8 MB each keeps the ring
-  // at the memory three 16 MB slots took; larger requests grow their slot.
-  // 2 MB in a 32-bit process, where upload memory is address space, and a
-  // grown slot goes back to that once its allocator comes round again.
-  constexpr uint64_t kDefaultUploadScratchCapacity = (sizeof(void*) == 4 ? 2ull : 8ull) * 1024ull * 1024ull;
+  // The upload ring's slot per command allocator: the ring is what this is
+  // multiplied by, so 24 slots of 4 MB come to 96 MB where 8 slots of 8 MB
+  // came to 64. One slot holds what the updates between two early
+  // submissions add up to, which for an interval of draws rarely reaches
+  // 1 MB. A request larger than the slot grows it. 2 MB in a 32-bit process,
+  // where upload memory is address space, and a grown slot goes back to that
+  // once its allocator comes round again.
+  constexpr uint64_t kDefaultUploadScratchCapacity = (sizeof(void*) == 4 ? 2ull : 4ull) * 1024ull * 1024ull;
 
   // ============================================================
   // D3D12 Backend Context
