@@ -1211,23 +1211,41 @@ namespace dxup::d3d12 {
     }
   }
 
-  const D3D12BackendImage::CopyableLayout* D3D12BackendImage::getCopyableLayout(ID3D12Device* device) {
-    const uint8_t state = m_copyableLayoutState.load(std::memory_order_acquire);
-    if (state)
-      return state == 1 ? &m_copyableLayout : nullptr;
+  bool D3D12BackendImage::getCopyableLayout(ID3D12Device* device, UINT subresource,
+                                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                                            UINT& numRows, UINT64& rowSizeBytes, UINT64& totalBytes) const {
     std::lock_guard<std::mutex> lock(m_copyableLayoutMutex);
-    if (!m_copyableLayoutState.load(std::memory_order_relaxed))
-      m_copyableLayoutState.store(fillCopyableLayout(device) ? 1 : 2, std::memory_order_release);
-    return m_copyableLayoutState.load(std::memory_order_relaxed) == 1 ? &m_copyableLayout : nullptr;
+    if (!m_copyableLayoutState) {
+      // Without a device there is nothing to ask and nothing to remember: the
+      // layout stays open for the next copy. A device that has no layout for
+      // the image is not asked again.
+      if (!device)
+        return false;
+      m_copyableLayoutState = fillCopyableLayout(device) ? 1 : 2;
+    }
+    const CopyableLayout& layout = m_copyableLayout;
+    if (m_copyableLayoutState != 1 || subresource >= layout.footprints.size())
+      return false;
+    footprint    = layout.footprints[subresource];
+    numRows      = layout.numRows[subresource];
+    rowSizeBytes = layout.rowSizes[subresource];
+    totalBytes   = layout.totalSizes[subresource];
+    return true;
   }
 
-  bool D3D12BackendImage::fillCopyableLayout(ID3D12Device* device) {
+  bool D3D12BackendImage::fillCopyableLayout(ID3D12Device* device) const {
     CopyableLayout& layout = m_copyableLayout;
     layout = CopyableLayout();
+    // Nothing to ask the device without one.
     if (!device)
       return false;
     const D3D12_RESOURCE_DESC desc = getTextureDesc();
-    const UINT subresources = getMipLevelCount() * getArraySubresourceCount() * getPlaneCount();
+    // A staging image holds its subresources the way createStagingImage laid
+    // them out, plane count and all: the layout has to name them the same or
+    // the second plane of a depth-stencil image is read as the wrong one.
+    const UINT subresources = isStaging()
+      ? static_cast<UINT>(m_staging.footprints.size())
+      : getMipLevelCount() * getArraySubresourceCount() * getPlaneCount();
     if (!subresources)
       return false;
     layout.footprints.resize(subresources);

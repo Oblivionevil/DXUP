@@ -544,10 +544,8 @@ namespace dxup::d3d12 {
     // the device lays them out. A resource's layout never changes, and a
     // texture uploaded a subresource at a time asked the device for the same
     // footprint at every upload; the layout is asked for once, on the first
-    // copy that takes a subresource from it. A copy places a subresource at
-    // the base offset it holds and takes the rest of the footprint from here;
-    // a copy of a region describes another resource and asks the device
-    // itself.
+    // copy that takes a subresource from it. A copy of a region describes
+    // another resource and keeps asking.
     struct CopyableLayout {
       // Offsets are from 0, the way the device lays the whole image out.
       std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
@@ -558,9 +556,17 @@ namespace dxup::d3d12 {
       // fits.
       std::vector<UINT64>                             totalSizes;
     };
-    // nullptr when the device has no layout for the image; the caller asks the
-    // device then.
-    const CopyableLayout* getCopyableLayout(ID3D12Device* device);
+    // What one copy of a subresource needs of that layout, copied out: the
+    // footprint with the layout's own offset (the caller puts its base there),
+    // the rows and row size of the subresource, and the room the layout
+    // reserves for it. False when the device has no layout for the image or
+    // the subresource is past the last one; the caller asks the device then.
+    // The values are copied while the cache's lock is held, which retarget
+    // takes to drop the layout: a caller never holds storage another thread
+    // frees.
+    bool getCopyableLayout(ID3D12Device* device, UINT subresource,
+                           D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                           UINT& numRows, UINT64& rowSizeBytes, UINT64& totalBytes) const;
 
     // What the last clear of a view left in the image while nothing wrote it
     // since: the context leaves out a clear that would write the same again,
@@ -673,14 +679,15 @@ namespace dxup::d3d12 {
     std::vector<uint8_t>      m_interleavedWritable;
     // The footprint layout of getCopyableLayout: copies come from the
     // application thread and the CS worker, the device is asked once.
-    std::mutex                m_copyableLayoutMutex;
-    CopyableLayout            m_copyableLayout;
-    std::atomic<uint8_t>      m_copyableLayoutState{ 0 };   // 0 not asked, 1 here, 2 none
-    bool fillCopyableLayout(ID3D12Device* device);
+    mutable std::mutex        m_copyableLayoutMutex;
+    mutable CopyableLayout    m_copyableLayout;
+    // 0 not asked, 1 held, 2 the device has none for the image.
+    mutable uint8_t           m_copyableLayoutState = 0;
+    bool fillCopyableLayout(ID3D12Device* device) const;
     void invalidateCopyableLayout() {
       std::lock_guard<std::mutex> lock(m_copyableLayoutMutex);
       m_copyableLayout = CopyableLayout();
-      m_copyableLayoutState.store(0, std::memory_order_release);
+      m_copyableLayoutState = 0;
     }
     // Whether a depth or stencil row of a staging image can be read and
     // written as words of the interleaved texel's size: its rows start on
