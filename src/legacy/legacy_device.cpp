@@ -5864,7 +5864,20 @@ namespace dxup::legacy {
       }
       return;
     }
-    // Parts: quads writing what is cleared, inside the viewport.
+    // Parts: quads writing what is cleared, inside the viewport. Rects the
+    // clamp leaves empty draw nothing (a viewport or scissor that misses
+    // them, rects off the target): a clear with none of them binds nothing,
+    // so the next draw has none of its bindings to set again.
+    const uint32_t rectCount = count ? count : 1;
+    uint32_t firstRect = 0;
+    while (firstRect < rectCount) {
+      const Rect r = count ? clipped(rects[firstRect]) : full;
+      if (r.left < r.right && r.top < r.bottom)
+        break;
+      firstRect++;
+    }
+    if (firstRect == rectCount)
+      return;
     const uint32_t depthKey = ((flags & ClearZBuffer) && dsv ? 1u : 0u) | ((flags & ClearStencil) && dsv ? 2u : 0u);
     Ref<ID3D11DepthStencilState>& depthState = m_clearDepthStates[depthKey];
     if (!depthState) {
@@ -5908,8 +5921,7 @@ namespace dxup::legacy {
     m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
     m_context->RSSetViewports(1, &vp);
     markQuadBinds(QuadTargets | QuadViewport | QuadStates);
-    const uint32_t rectCount = count ? count : 1;
-    for (uint32_t i = 0; i < rectCount; i++) {
+    for (uint32_t i = firstRect; i < rectCount; i++) {
       const Rect r = count ? clipped(rects[i]) : full;
       if (r.left >= r.right || r.top >= r.bottom)
         continue;
