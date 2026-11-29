@@ -18,6 +18,7 @@
 #include <fstream>
 #include <share.h>
 #include <set>
+#include <shared_mutex>
 
 #ifndef _WIN32
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -100,9 +101,11 @@ namespace dxup::d3d12 {
         ? hash ^ (static_cast<uint64_t>(bytecodeSize) * 0x9e3779b97f4a7c15ull)
         : dxbc::contentHash(bytecode, bytecodeSize) * 0xc2b2ae3d27d4eb4full;
       static std::unordered_map<uint64_t, ShaderResourceLimits> s_reflectCache;
-      static std::mutex s_reflectMutex;
+      // Hits only read it, and a new pipeline looks up to five stages up at
+      // once from up to twelve compiler threads and the render thread.
+      static std::shared_mutex s_reflectMutex;
       {
-        std::lock_guard<std::mutex> lk(s_reflectMutex);
+        std::shared_lock<std::shared_mutex> lk(s_reflectMutex);
         auto it = s_reflectCache.find(cacheKey);
         if (it != s_reflectCache.end())
           return it->second;
@@ -185,7 +188,7 @@ namespace dxup::d3d12 {
       std::array<uint16_t, 64> uavAccess;
       const bool haveUavAccess = limits.uavCount && dxbc::uavAccess(bytecode, bytecodeSize, uavAccess.data());
       {
-        std::lock_guard<std::mutex> lk(s_reflectMutex);
+        std::unique_lock<std::shared_mutex> lk(s_reflectMutex);
         if (haveDimensions) {
           static std::set<std::array<uint8_t, 192>> s_dimensions;
           limits.dimensions = s_dimensions.insert(dimensions).first->data();
@@ -3928,6 +3931,8 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
     if (!bytecode || !size)
       return;
+    if (!m_hasIcbs.load(std::memory_order_relaxed))
+      return;
     std::lock_guard<std::mutex> lock(m_icbMutex);
     if (m_icbBuffers.empty())
       return;
@@ -3980,6 +3985,8 @@ namespace dxup::d3d12 {
     if (shader->getIcbSlot() != UINT32_MAX) {
       std::lock_guard<std::mutex> lock(m_icbMutex);
       auto& entry = m_icbBuffers[shader->getBytecodeHash()];
+      // attachIcb reads the map from now on.
+      m_hasIcbs.store(true, std::memory_order_relaxed);
       if (!entry.buffer) {
         const auto& data = shader->getIcbData();
         std::vector<uint8_t> padded(((data.size() * 4) + 255) & ~size_t(255), 0);
@@ -4128,8 +4135,8 @@ namespace dxup::d3d12 {
     // The job keeps the shader (the application may destroy it meanwhile)
     // rather than a copy of its code.
     job->run = [this, stage, shader, traits, perPixel, perSample] {
-      compileStageProbe(stage, static_cast<const uint8_t*>(shader->getBytecode()), shader->getBytecodeSize(), traits,
-                        perPixel, perSample);
+      compileStageProbe(stage, static_cast<const uint8_t*>(shader->getBytecode()), shader->getBytecodeSize(),
+                        shader->getBytecodeHash(), traits, perPixel, perSample);
     };
     enqueueCompile(std::move(job), false);
   }
@@ -4183,7 +4190,7 @@ namespace dxup::d3d12 {
     return code;
   }
 
-  void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize,
+  void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint64_t hash,
                                              uint32_t pixelShaderTraits, bool perPixel, bool perSample) {
     if (m_stopCompileThreads || FAILED(knownRemovedReason()))
       return;
@@ -4198,13 +4205,13 @@ namespace dxup::d3d12 {
     for (auto& target : desc.BlendState.RenderTarget)
       target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     std::vector<D3D12_INPUT_ELEMENT_DESC> inputs;
-    dxbc::Signature signature;
+    const dxbc::Signature* signature = nullptr;
     ProbeBytecode partner;
 
     if (stage == ShaderStage::Vertex) {
       // Every attribute from one buffer as four 32-bit components.
-      if (dxbc::readSignature(code, codeSize, false, signature)) {
-        for (const auto& element : signature.elements) {
+      if ((signature = shaderSignature(code, codeSize, hash, false))) {
+        for (const auto& element : signature->elements) {
           if (element.systemValue != D3D_NAME_UNDEFINED)
             continue;
           D3D12_INPUT_ELEMENT_DESC input = {};
@@ -4234,16 +4241,15 @@ namespace dxup::d3d12 {
       desc.NumRenderTargets = 1;
       desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     } else {
-      if (!dxbc::readSignature(code, codeSize, false, signature)
-       || !(partner = probePartnerVs(signature)))
+      if (!(signature = shaderSignature(code, codeSize, hash, false))
+       || !(partner = probePartnerVs(*signature)))
         return;
       desc.VS = { partner->data(), partner->size() };
       desc.PS = { code, codeSize };
       // Targets of the output types the shader writes, a depth buffer for
       // depth and stencil reference outputs.
-      dxbc::Signature outputs;
-      if (dxbc::readSignature(code, codeSize, true, outputs)) {
-        for (const auto& element : outputs.elements) {
+      if (const dxbc::Signature* outputs = shaderSignature(code, codeSize, hash, true)) {
+        for (const auto& element : outputs->elements) {
           // The signature names targets SV_Target with no system value.
           const bool target = element.systemValue == D3D_NAME_TARGET
             || (element.systemValue == D3D_NAME_UNDEFINED && _stricmp(element.name.c_str(), "SV_Target") == 0);
@@ -4795,6 +4801,50 @@ namespace dxup::d3d12 {
     return pipeline;
   }
 
+  // The signature a stage of this code declares, parsed once per code (and
+  // direction): the elements and their names do not change. hash must be the
+  // hash of these bytes, not of a patched copy of them.
+  const dxbc::Signature* D3D12BackendDevice::shaderSignature(const void* code, size_t size, uint64_t hash,
+                                                             bool output) {
+    if (!code || !size)
+      return nullptr;
+    // The shader's hash names its code; without one the contents do (another
+    // key space, as in the reflection cache).
+    const uint64_t key = (hash ? hash : dxbc::contentHash(code, size)) ^ (uint64_t(size) * 0x9e3779b97f4a7c15ull);
+    {
+      std::lock_guard<std::mutex> lock(m_signatureMutex);
+      auto it = m_signatures.find(key);
+      if (it != m_signatures.end()) {
+        const SignatureSlot& slot = it->second;
+        const bool read = output ? slot.outputRead : slot.inputRead;
+        const bool ok = output ? slot.outputOk : slot.inputOk;
+        if (read)
+          return ok ? (output ? &slot.output : &slot.input) : nullptr;
+      }
+    }
+    dxbc::Signature signature;
+    const bool ok = dxbc::readSignature(code, size, output, signature);
+    std::lock_guard<std::mutex> lock(m_signatureMutex);
+    SignatureSlot& slot = m_signatures[key];
+    // Another thread may have read it meanwhile, and the caller it answered
+    // walks the elements in that slot: a slot read once keeps its parse (of
+    // the same code) rather than moving a new one over it.
+    if (output ? slot.outputRead : slot.inputRead) {
+      const bool alreadyOk = output ? slot.outputOk : slot.inputOk;
+      return alreadyOk ? (output ? &slot.output : &slot.input) : nullptr;
+    }
+    if (output) {
+      slot.output = std::move(signature);
+      slot.outputRead = true;
+      slot.outputOk = ok;
+      return ok ? &slot.output : nullptr;
+    }
+    slot.input = std::move(signature);
+    slot.inputRead = true;
+    slot.inputOk = ok;
+    return ok ? &slot.input : nullptr;
+  }
+
   // The vertex and pixel shader as a pipeline of this description compiles
   // them: linked by register, run per sample, outputs nothing takes masked.
   // The same shaders and state give the same code; rebuilding it (signature
@@ -4817,13 +4867,14 @@ namespace dxup::d3d12 {
     // in their registers.
     const void* lastStageCode = desc.gsBytecode ? desc.gsBytecode : desc.dsBytecode ? desc.dsBytecode : desc.vsBytecode;
     const size_t lastStageSize = desc.gsBytecode ? desc.gsBytecodeSize : desc.dsBytecode ? desc.dsBytecodeSize : desc.vsBytecodeSize;
-    dxbc::Signature psInputs, lastOutputs;
-    if (desc.psBytecode && lastStageCode
-     && dxbc::readSignature(desc.psBytecode, desc.psBytecodeSize, false, psInputs)
-     && dxbc::readSignature(lastStageCode, lastStageSize, true, lastOutputs)) {
+    const uint64_t lastStageHash = desc.gsBytecode ? desc.gsBytecodeHash
+                                 : desc.dsBytecode ? desc.dsBytecodeHash : desc.vsBytecodeHash;
+    const dxbc::Signature* psInputs = shaderSignature(desc.psBytecode, desc.psBytecodeSize, desc.psBytecodeHash, false);
+    const dxbc::Signature* lastOutputs = shaderSignature(lastStageCode, lastStageSize, lastStageHash, true);
+    if (psInputs && lastOutputs) {
       const uint32_t stream = desc.gsBytecode && desc.rasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM
         ? desc.rasterizedStream : 0u;
-      dxbc::Signature linked = psInputs;
+      dxbc::Signature linked = *psInputs;
       bool changed = false;
       std::vector<dxbc::SignatureElement> constantOutputs;
       for (auto& input : linked.elements) {
@@ -4831,7 +4882,7 @@ namespace dxup::d3d12 {
           continue;
         const dxbc::SignatureElement* source = nullptr;
         bool registerWritten = false;
-        for (const auto& output : lastOutputs.elements) {
+        for (const auto& output : lastOutputs->elements) {
           registerWritten |= output.stream == stream && output.reg == input.reg;
           if (!source && output.stream == stream && output.reg == input.reg && (output.mask & input.mask))
             source = &output;
@@ -4935,22 +4986,38 @@ namespace dxup::d3d12 {
     {
       std::lock_guard<std::mutex> lock(m_patchMutex);
       auto it = m_patchedStages.find(key);
-      if (it != m_patchedStages.end())
-        return it->second;
+      if (it != m_patchedStages.end()) {
+        // To the front: what is drawn with now outlives the rest.
+        m_patchedStageLru.splice(m_patchedStageLru.begin(), m_patchedStageLru, it->second.lru);
+        return it->second.stages;
+      }
     }
     std::shared_ptr<const PatchedStages> patched = patchStages(desc, (key.flags & 16u) ? key.outputMasks : nullptr);
     const size_t bytes = patched->linkedVs.size() + patched->linkedPs.size() + patched->sampleFrequencyPs.size()
-                       + patched->maskedPs.size() + patched->maskedVs.size() + sizeof(PatchedStages) + sizeof(PatchKey);
+                       + patched->maskedPs.size() + patched->maskedVs.size() + sizeof(PatchedStages)
+                       + 2 * sizeof(PatchKey) + 2 * sizeof(void*);   // the key in the map and in the list
+    // One combination larger than the whole budget is not cached: the cache
+    // stays within it.
+    if (bytes > kPatchedStageBudget)
+      return patched;
     std::lock_guard<std::mutex> lock(m_patchMutex);
-    // Kept for the device's life up to a budget: past it, new combinations
-    // are rewritten for every pipeline as before.
-    if (m_patchedStageBytes + bytes <= kPatchedStageBudget) {
-      auto [it, added] = m_patchedStages.emplace(key, patched);
-      if (added)
-        m_patchedStageBytes += bytes;
-      else
-        patched = it->second;
+    auto cached = m_patchedStages.find(key);
+    if (cached != m_patchedStages.end()) {
+      // Another thread patched the same combination meanwhile.
+      m_patchedStageLru.splice(m_patchedStageLru.begin(), m_patchedStageLru, cached->second.lru);
+      return cached->second.stages;
     }
+    while (m_patchedStageBytes + bytes > kPatchedStageBudget && !m_patchedStageLru.empty()) {
+      auto oldest = m_patchedStages.find(m_patchedStageLru.back());
+      if (oldest != m_patchedStages.end()) {
+        m_patchedStageBytes -= oldest->second.bytes;
+        m_patchedStages.erase(oldest);
+      }
+      m_patchedStageLru.pop_back();
+    }
+    m_patchedStageLru.push_front(key);
+    m_patchedStages.emplace(key, PatchedStageEntry{ patched, m_patchedStageLru.begin(), bytes });
+    m_patchedStageBytes += bytes;
     return patched;
   }
 
@@ -5016,12 +5083,13 @@ namespace dxup::d3d12 {
     // Vertex shader inputs the input layout lacks read (0, 0, 0, 1) in
     // D3D11; D3D12 refuses such pipelines. They read a vertex buffer slot
     // the layout leaves free, which the context keeps unbound for them.
-    dxbc::Signature vsInputs;
-    if (desc.vsBytecode && dxbc::readSignature(desc.vsBytecode, desc.vsBytecodeSize, false, vsInputs)) {
+    const dxbc::Signature* vsInputs = shaderSignature(desc.vsBytecode, desc.vsBytecodeSize, desc.vsBytecodeHash,
+                                                      false);
+    if (vsInputs) {
       uint32_t usedSlots = 0;
       for (const auto& element : inputElements)
         usedSlots |= 1u << (element.InputSlot & 31);
-      for (const auto& input : vsInputs.elements) {
+      for (const auto& input : vsInputs->elements) {
         if (input.systemValue != 0)
           continue;
         bool provided = false;
@@ -5314,7 +5382,7 @@ namespace dxup::d3d12 {
         layoutText += item;
       }
       logMessage(LogLevel::Error, "  layout:%s", layoutText.c_str());
-      logMessage(LogLevel::Error, "  vs inputs:%s", describe(vsInputs).c_str());
+      logMessage(LogLevel::Error, "  vs inputs:%s", vsInputs ? describe(*vsInputs).c_str() : "");
       dxbc::Signature psInputs, lastOutputs;
       const void* lastStageCode = desc.gsBytecode ? desc.gsBytecode : desc.dsBytecode ? desc.dsBytecode : desc.vsBytecode;
       const size_t lastStageSize = desc.gsBytecode ? desc.gsBytecodeSize : desc.dsBytecode ? desc.dsBytecodeSize : desc.vsBytecodeSize;
@@ -6068,12 +6136,23 @@ namespace dxup::d3d12 {
         m_psoDiskBlobs.erase(it);
         return blob;
       }
-      if (!m_psoDiskFiles.erase(keyHash))
+      if (!m_psoDiskFiles.count(keyHash))
         return {};
     }
-    // Listed at start, read now (on a compiler thread, mostly).
+    // Listed at start, read now (on a compiler thread, mostly), and out of the
+    // list only once read: a file that cannot be read at this moment keeps its
+    // key, since a pipeline that failed to compile is not one that retries.
     std::vector<uint8_t> blob;
-    readPsoFile(psoDiskPath(keyHash), blob);
+    try {
+      if (!readPsoFile(psoDiskPath(keyHash), blob))
+        return {};
+    } catch (const std::exception&) {
+      return {};
+    }
+    {
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      m_psoDiskFiles.erase(keyHash);
+    }
     if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
       DeleteFileW(psoDiskPath(keyHash).c_str());
       blob.clear();
@@ -6113,6 +6192,7 @@ namespace dxup::d3d12 {
     SetThreadDescription(GetCurrentThread(), L"dxup-pso-writer");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     dropPsoBlobsOfOtherGpus();
+    prefetchPsoDiskBlobs();
 
     for (;;) {
       DeferredPsoDiskWrite write;
@@ -6288,6 +6368,131 @@ namespace dxup::d3d12 {
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
+#endif
+  }
+
+  void D3D12BackendDevice::prefetchPsoDiskBlobs() {
+#ifdef _WIN32
+    // The first draws of a run compile pipelines on the render thread, and
+    // each of them read its blob from disk there (a CreateFileW, a ReadFile).
+    // This thread is below them in priority and reaches the files before
+    // anything is drawn.
+    {
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      if (m_psoDiskFiles.empty())
+        return;
+    }
+    std::vector<uint64_t> preferred;
+    std::vector<uint64_t> keys;
+    bool loggedFailure = false;
+    // One line per run: a pathological cache must not fill the log.
+    auto logFailure = [&loggedFailure](const std::exception& e) {
+      if (loggedFailure)
+        return;
+      loggedFailure = true;
+      logMessage(LogLevel::Warn, "PSO disk cache: reading blobs ahead failed (%s), the rest is read when its pipeline compiles",
+        e.what());
+    };
+    // Everything here allocates, and this thread has no handler: a prefetch
+    // that cannot may not end the game, so a throw only costs the read-ahead.
+    try {
+      {
+        std::lock_guard<std::mutex> lock(m_stateCacheMutex);
+        // The pipelines a stored record names are ones the application created
+        // in an earlier run: they come first, since the rest of the cache may
+        // be content of another run (or another program's, in a shared folder).
+        // The order within them is the set's (its buckets), not the order the
+        // game asked for them then; that is not known until it asks again.
+        preferred.reserve(m_storedPipelineKeys.size() * 2);
+        for (const PsoCacheKey& stored : m_storedPipelineKeys) {
+          const uint64_t hash = PsoDiskKeyHash{}(stored) ^ kRootSignatureLayoutVersion;
+          preferred.push_back(hash);
+          // A pipeline whose shader outputs the targets mask has a file of
+          // its own.
+          preferred.push_back(hash ^ kPixelOutputMaskVersion);
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+        // The stored ones that are still listed first, once each, then the
+        // rest: a key of both lists is visited once.
+        std::unordered_set<uint64_t> storedKeys;
+        storedKeys.reserve(preferred.size());
+        keys.reserve(m_psoDiskFiles.size() + preferred.size());
+        for (uint64_t hash : preferred) {
+          if (m_psoDiskFiles.count(hash) && storedKeys.insert(hash).second)
+            keys.push_back(hash);
+        }
+        for (uint64_t hash : m_psoDiskFiles) {
+          if (!storedKeys.count(hash))
+            keys.push_back(hash);
+        }
+      }
+
+      // A cache a game filled over hours does not fit in memory. The files the
+      // budget does not reach stay listed: their pipelines read them.
+      constexpr size_t kPrefetchBudget = kSmallAddressSpace ? (8u << 20) : (32u << 20);
+      size_t bytes = 0, blobs = 0;
+      for (uint64_t hash : keys) {
+        if (bytes >= kPrefetchBudget)
+          break;
+        try {
+          {
+            // The device's destruction waits for this thread: the next run goes on.
+            std::lock_guard<std::mutex> lock(m_psoDiskWriteMutex);
+            if (m_stopPsoDiskWriter)
+              break;
+          }
+          {
+            // A pipeline may have taken it meanwhile: it read the file itself.
+            std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+            if (!m_psoDiskFiles.count(hash))
+              continue;
+          }
+          const size_t left = kPrefetchBudget - bytes;
+          // What the budget has left, before the read: a blob larger than that
+          // is not read at all (a 32-bit build has 8 MB, and a blob another
+          // build left behind may be larger than this process can hold).
+          WIN32_FILE_ATTRIBUTE_DATA attributes = {};
+          if (!GetFileAttributesExW(psoDiskPath(hash).c_str(), GetFileExInfoStandard, &attributes)
+           || attributes.nFileSizeHigh || attributes.nFileSizeLow > left)
+            continue;
+          std::vector<uint8_t> blob;
+          if (!readPsoFile(psoDiskPath(hash), blob))
+            continue;
+          if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
+            DeleteFileW(psoDiskPath(hash).c_str());
+            continue;
+          }
+          // It grew since, or the budget is not what it was: listed, not read
+          // ahead, which costs its pipeline the inline read and nothing else.
+          if (blob.size() > left)
+            continue;
+          const size_t blobSize = blob.size();
+          // Under one lock: the entry only once the blob is in memory, the key
+          // out of the list only after that (an allocation that fails in
+          // between leaves it listed), and no other thread sees the window.
+          std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+          m_psoDiskBlobs.emplace(hash, std::move(blob));
+          m_psoDiskFiles.erase(hash);
+          bytes += blobSize;
+          blobs++;
+        } catch (const std::exception& e) {
+          // The path, the read (which allocates the file's size) or the entry
+          // could not be made: this blob stays off memory, its pipeline reads
+          // it, where its callers catch, and the key stays listed.
+          logFailure(e);
+          continue;
+        }
+      }
+      if (blobs)
+        logMessage(LogLevel::Info, "PSO disk cache: %zu blobs (%zu KB) read before their pipelines",
+          blobs, bytes >> 10);
+    } catch (const std::exception& e) {
+      // The lists could not be made: nothing is read ahead this run.
+      logFailure(e);
+    }
 #endif
   }
 

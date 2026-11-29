@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <thread>
 #include <vector>
 #include <unordered_map>
@@ -1659,6 +1660,19 @@ namespace dxup::d3d12 {
       }
     };
     std::shared_ptr<const PatchedStages> patchedStages(const GraphicsPipelineDesc& desc);
+    // A code's signature, read once: readSignature allocates a string per
+    // element, and every new pipeline reads its vertex shader's inputs, the
+    // rewrites and the warm-ups their stages' again.
+    struct SignatureSlot {
+      dxbc::Signature input, output;
+      bool inputRead = false, inputOk = false;
+      bool outputRead = false, outputOk = false;
+    };
+    // Null when the code has no such signature (or none readable). hash names
+    // these bytes: the shader's hash, never that of a patched copy of them.
+    const dxbc::Signature* shaderSignature(const void* code, size_t size, uint64_t hash, bool output);
+    std::mutex m_signatureMutex;
+    std::unordered_map<uint64_t, SignatureSlot> m_signatures;
     // The shaders this device made, by bytecode hash and size, while they
     // live: pipeline descriptions queued for a compiler thread keep the
     // shader their code belongs to instead of copying the code.
@@ -1672,7 +1686,16 @@ namespace dxup::d3d12 {
     std::shared_ptr<const PatchedStages> patchStages(const GraphicsPipelineDesc& desc, const uint8_t* outputMasks);
     static constexpr size_t kPatchedStageBudget = kSmallAddressSpace ? (8u << 20) : (64u << 20);
     std::mutex m_patchMutex;
-    std::unordered_map<PatchKey, std::shared_ptr<const PatchedStages>, PatchKeyHash> m_patchedStages;
+    // Least recently used makes room, so the combinations drawn with now stay
+    // cached once the budget is full (before, none entered again and each of
+    // their pipelines redid the rewrites).
+    struct PatchedStageEntry {
+      std::shared_ptr<const PatchedStages> stages;
+      std::list<PatchKey>::iterator        lru;
+      size_t                               bytes = 0;
+    };
+    std::list<PatchKey> m_patchedStageLru;   // most recently used first
+    std::unordered_map<PatchKey, PatchedStageEntry, PatchKeyHash> m_patchedStages;
     size_t m_patchedStageBytes = 0;   // under m_patchMutex
     Rc<IBackendPipeline> buildComputePipeline(const ComputePipelineDesc& desc, const ComputePsoCacheKey& key);
 
@@ -1771,8 +1794,8 @@ namespace dxup::d3d12 {
     // Warms the stage (perPixel; a pixel shader's per-sample variant too when
     // supersampling may run it: perSample).
     void warmShaderStage(const std::shared_ptr<D3D12BackendShader>& shader, bool perPixel = true, bool perSample = true);
-    void compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint32_t pixelShaderTraits,
-                           bool perPixel, bool perSample);
+    void compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint64_t hash,
+                           uint32_t pixelShaderTraits, bool perPixel, bool perSample);
     // Copies, not the compiler's blobs: those count references without
     // atomics, and the compiler threads share these.
     using ProbeBytecode = std::shared_ptr<const std::vector<uint8_t>>;
@@ -1824,8 +1847,9 @@ namespace dxup::d3d12 {
     // Pipelines are compiled from arbitrary threads (deferred contexts, shader
     // creation), so blobs are handed out under a lock and removed on use.
     std::unordered_map<uint64_t, std::vector<uint8_t>> m_psoDiskBlobs;
-    // The files are only listed at start and read when their pipeline
-    // compiles (mostly on a compiler thread).
+    // The files are only listed at start: the disk writer reads them ahead
+    // (prefetchPsoDiskBlobs), and a pipeline whose key it has not reached yet
+    // reads its own (mostly on a compiler thread).
     std::unordered_set<uint64_t> m_psoDiskFiles;
     std::mutex m_psoDiskBlobMutex;
     // A software adapter (WARP) keeps no blobs: they would replace those of
@@ -1847,9 +1871,17 @@ namespace dxup::d3d12 {
     };
     std::mutex                                m_icbMutex;
     std::unordered_map<uint64_t, IcbBuffer>   m_icbBuffers;
+    // Set at the first entry in m_icbBuffers, and only so: nearly no game has
+    // an ICB shader, and its pipelines took the mutex five times each to find
+    // the map empty. A thread that reads false skips the lock; it can only
+    // miss a binding whose buffer did not exist when its pipeline was built.
+    std::atomic<bool>                         m_hasIcbs{false};
     bool m_stopPsoDiskWriter = false;
     void initPsoDiskCache();
     void loadPsoDiskCache();
+    // Reads the listed blobs into memory on the disk writer, the pipelines a
+    // stored record names first, up to a budget.
+    void prefetchPsoDiskBlobs();
     // Pipeline blobs are the driver's: those of another GPU or driver
     // version go (each would first fail a creation). driver.txt in the
     // cache names the adapter and driver the blobs came from; software
