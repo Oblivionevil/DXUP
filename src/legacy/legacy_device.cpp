@@ -824,12 +824,21 @@ namespace dxup::legacy {
         // Rows from the level's start: YUY2 and UYVY pairs share their chroma
         // with the texel beside them.
         const uint8_t* row = level.data.data() + size_t(box.front + z) * srcSlice + size_t(box.top + y) * srcPitch;
+        uint32_t* out = converted.data() + (size_t(z) * bh + y) * bw;
+        if (!yuv) {
+          rowToArgb(m_desc.format, row + size_t(box.left) * bpp, bw, m_palette.data(), out);
+          if (!keyed)
+            continue;
+          for (uint32_t x = 0; x < bw; x++)
+            if ((out[x] & 0x00ffffffu) == (m_colorKey & 0x00ffffffu))
+              out[x] = 0;
+          continue;
+        }
         for (uint32_t x = 0; x < bw; x++) {
-          const uint32_t texel = box.left + x;
-          uint32_t argb = yuv ? yuvToArgb(m_desc.format, row, texel) : toArgb(m_desc.format, row + size_t(texel) * bpp, m_palette.data());
+          uint32_t argb = yuvToArgb(m_desc.format, row, box.left + x);
           if (keyed && (argb & 0x00ffffffu) == (m_colorKey & 0x00ffffffu))
             argb = 0;
-          converted[(size_t(z) * bh + y) * bw + x] = argb;
+          out[x] = argb;
         }
       }
     }
@@ -839,8 +848,9 @@ namespace dxup::legacy {
     }
     // A direct format with a color key or alpha bit to fix: back to the format.
     std::vector<uint8_t> packed(converted.size() * bpp);
-    for (size_t i = 0; i < converted.size(); i++)
-      fromArgb(m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format, converted[i], packed.data() + i * bpp);
+    const Format packFormat = m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format;
+    for (size_t i = 0; i < converted.size(); i += bw)
+      rowFromArgb(packFormat, reinterpret_cast<const uint8_t*>(converted.data() + i), 4, bw, packed.data() + i * bpp);
     m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), bw * bpp, bw * bh * bpp);
     level.uploaded = true;
   }
@@ -951,11 +961,7 @@ namespace dxup::legacy {
           if (m_desc.format == FormatA2R10G10B10)
             swapRedBlue1010102(dst, w);
         } else {
-          for (uint32_t x = 0; x < w; x++) {
-            uint32_t argb;
-            std::memcpy(&argb, src + x * 4, 4);
-            fromArgb(m_desc.format, argb, dst + size_t(x) * bpp);
-          }
+          rowFromArgb(m_desc.format, src, 4, w, dst);
         }
       }
       m_device->context()->Unmap(copy, 0);

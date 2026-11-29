@@ -704,11 +704,9 @@ namespace dxup::ddraw {
     uint32_t pitch = 0;
     if (m_texture->lock(m_subresource, nullptr, true, &data, &pitch)) {
       const Format format = m_texture->desc().format;
-      const uint32_t bpp = legacy::formatInfo(format).bytesPerBlock;
       for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++)
-          static_cast<uint32_t*>(m_dcBits)[size_t(y) * w + x] =
-            legacy::toArgb(format, static_cast<const uint8_t*>(data) + size_t(y) * pitch + size_t(x) * bpp, nullptr);
+        legacy::rowToArgb(format, static_cast<const uint8_t*>(data) + size_t(y) * pitch, w, nullptr,
+                          static_cast<uint32_t*>(m_dcBits) + size_t(y) * w);
       m_texture->unlock(m_subresource);
     }
     m_dcOriginal.assign(static_cast<const uint32_t*>(m_dcBits), static_cast<const uint32_t*>(m_dcBits) + size_t(w) * h);
