@@ -506,7 +506,21 @@ namespace dxup::d3d12 {
       m_hoistHere = false;
     }
     bool m_hoistHere = false;
-    std::vector<ID3D12Resource*> m_hoistBound;
+    // What the draw or dispatch after a batch has bound: it keeps the states
+    // it asked for, so the learned transitions that would move those are left
+    // out. Sorted and binary-searched, that cost a sort of every bound slot
+    // per batch, and m_srvBindingEnd only grows across a frame. Built in a
+    // pass and answered in a probe, and nothing can be left stale.
+    struct HoistBoundSlot {
+      ID3D12Resource* resource = nullptr;
+      bool            occupied = false;
+    };
+    std::vector<HoistBoundSlot> m_hoistBoundSet;
+    // The slots in use, so that clearing it costs the bound resources.
+    std::vector<uint32_t> m_hoistBoundUsed;
+    void resetHoistBound(size_t boundCount);
+    void addHoistBound(ID3D12Resource* resource);
+    bool isHoistBound(ID3D12Resource* resource) const;
     // GPU profiler: why the batch before had no learned transitions to add.
     const char* m_hoistAnchorNote = nullptr;
     std::vector<ID3D12Resource*> m_hoistSkipped;

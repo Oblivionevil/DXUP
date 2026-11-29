@@ -4426,6 +4426,49 @@ namespace dxup::d3d12 {
     m_accessTracker.commit(!compute);
   }
 
+  void D3D12BackendContext::resetHoistBound(size_t boundCount) {
+    for (const uint32_t slot : m_hoistBoundUsed)
+      m_hoistBoundSet[slot].occupied = false;
+    m_hoistBoundUsed.clear();
+    // A slot per resource added, at most half of them in use: the probe stays
+    // short, and the table is a power of two that only grows.
+    size_t capacity = 64;
+    while (capacity < boundCount * 2)
+      capacity <<= 1;
+    if (m_hoistBoundSet.size() < capacity)
+      m_hoistBoundSet.resize(capacity);
+  }
+
+  void D3D12BackendContext::addHoistBound(ID3D12Resource* resource) {
+    const size_t mask = m_hoistBoundSet.size() - 1;
+    size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) & mask;
+    for (;;) {
+      HoistBoundSlot& entry = m_hoistBoundSet[slot];
+      if (!entry.occupied) {
+        entry.occupied = true;
+        entry.resource = resource;
+        m_hoistBoundUsed.push_back(static_cast<uint32_t>(slot));
+        return;
+      }
+      if (entry.resource == resource)
+        return;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  bool D3D12BackendContext::isHoistBound(ID3D12Resource* resource) const {
+    const size_t mask = m_hoistBoundSet.size() - 1;
+    size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) & mask;
+    for (;;) {
+      const HoistBoundSlot& entry = m_hoistBoundSet[slot];
+      if (!entry.occupied)
+        return false;
+      if (entry.resource == resource)
+        return true;
+      slot = (slot + 1) & mask;
+    }
+  }
+
   uint64_t D3D12BackendContext::barrierBatchSignature() const {
     uint64_t hash = 1469598103934665603ull;
     auto mix = [&](uint64_t value) {
@@ -4502,27 +4545,33 @@ namespace dxup::d3d12 {
       if (it != m_hoistPlan.end()) {
         // Untouched: what this batch transitions and what the draw or
         // dispatch after it has bound keep the states it needs.
-        std::vector<ID3D12Resource*>& bound = m_hoistBound;
-        bound.clear();
         if (profiling)
           m_hoistSkipped.clear();
+        size_t boundCount = m_currentRenderTargetCount + 1;
         for (const auto& b : m_pendingBarriers) {
           if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
-            bound.push_back(b.Transition.pResource);
+            boundCount++;
+        }
+        for (uint32_t stage = 0; stage < kShaderStages; stage++)
+          boundCount += (std::min)(m_srvBindingEnd[stage], uint32_t(kMaxShaderResources))
+                      + (std::min)(m_uavBindingEnd[stage], uint32_t(kMaxUAVs));
+        resetHoistBound(boundCount);
+        for (const auto& b : m_pendingBarriers) {
+          if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            addHoistBound(b.Transition.pResource);
         }
         for (uint32_t i = 0; i < m_currentRenderTargetCount; i++)
-          bound.push_back(m_currentRenderTargetResources[i]);
-        bound.push_back(m_currentDepthStencilResource);
+          addHoistBound(m_currentRenderTargetResources[i]);
+        addHoistBound(m_currentDepthStencilResource);
         for (uint32_t stage = 0; stage < kShaderStages; stage++) {
           for (uint32_t slot = 0; slot < m_srvBindingEnd[stage] && slot < kMaxShaderResources; slot++)
-            bound.push_back(m_currentSrvResources[stage][slot]);
+            addHoistBound(m_currentSrvResources[stage][slot]);
           for (uint32_t slot = 0; slot < m_uavBindingEnd[stage] && slot < kMaxUAVs; slot++)
-            bound.push_back(m_currentUavResources[stage][slot]);
+            addHoistBound(m_currentUavResources[stage][slot]);
         }
-        std::sort(bound.begin(), bound.end());
         for (const HoistEntry& entry : it->second) {
           auto image = entry.image.lock();
-          if (!image || std::binary_search(bound.begin(), bound.end(), image->getResource())) {
+          if (!image || isHoistBound(image->getResource())) {
             if (image && profiling)
               m_hoistSkipped.push_back(image->getResource());
             continue;
