@@ -1115,15 +1115,18 @@ namespace dxup::d3d12 {
       return nullptr;
     m_stagingMaps++;
     const auto& footprint = m_staging.footprints[subresource];
-    if (!m_interleavedTexelSize) {
-      // Planar video formats follow plane after plane, as D3D11 maps them.
+    const uint32_t stencilIndex = subresource + subresources;
+    if (!m_interleavedTexelSize || stencilIndex >= m_staging.footprints.size()) {
+      // Planar video formats follow plane after plane, as D3D11 maps them, and
+      // a depth-stencil image whose device laid only one plane out holds its
+      // depth plane alone.
       layout.offset     = 0;
       layout.rowPitch   = footprint.Footprint.RowPitch;
       layout.depthPitch = footprint.Footprint.RowPitch * m_staging.numRows[subresource];
       return m_mappedData + footprint.Offset;
     }
 
-    const auto& stencil = m_staging.footprints[subresource + subresources];
+    const auto& stencil = m_staging.footprints[stencilIndex];
     const uint32_t width = footprint.Footprint.Width;
     const uint32_t height = footprint.Footprint.Height;
     const uint32_t rowPitch = width * m_interleavedTexelSize;
@@ -1168,6 +1171,11 @@ namespace dxup::d3d12 {
       return;
     m_interleavedWritable[subresource] = 0;
     const uint32_t subresources = getMipLevelCount() * getArraySubresourceCount();
+    // A device that laid a depth-stencil image out as one plane leaves the
+    // stencil plane without an entry: the memory holds the depth plane alone,
+    // and this image was never mapped interleaved.
+    if (subresource + subresources >= m_staging.footprints.size())
+      return;
     const auto& footprint = m_staging.footprints[subresource];
     const auto& stencil = m_staging.footprints[subresource + subresources];
     const uint32_t width = footprint.Footprint.Width;
