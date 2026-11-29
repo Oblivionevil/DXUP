@@ -62,6 +62,10 @@ namespace dxup::d3d12::dxbc {
     // Tokens of the instruction at `at` (custom data gives its length in the
     // next token); 0 when malformed or past the end.
     uint32_t instructionLength(size_t at) const {
+      // Ahead of the subtraction below, which wraps for an index past the
+      // end into a length that looks like an instruction.
+      if (at >= count())
+        return 0;
       const uint32_t opcode = word(at);
       uint32_t length = (opcode >> 24) & 0x7f;
       if ((opcode & 0x7ff) == 0x35)
