@@ -54,9 +54,9 @@ namespace dxup {
     }
   }
 
-  // Keys of the device's state object caches: the description copied
-  // field by field into zeroed memory, so that padding bytes compare equal,
-  // then compared and hashed as 32-bit words.
+  // Keys of the device's state object caches: the description copied into
+  // zeroed memory without the padding bytes it may have, so that equal
+  // descriptions compare equal, then compared and hashed as 32-bit words.
   template<typename Desc>
   struct StateCacheKey {
     static_assert(sizeof(Desc) % 4 == 0, "descriptions consist of 32-bit words");
@@ -68,35 +68,54 @@ namespace dxup {
   struct StateCacheKeyHash {
     template<typename Desc>
     size_t operator()(const StateCacheKey<Desc>& key) const {
-      uint32_t words[sizeof(Desc) / 4];
-      std::memcpy(words, &key.desc, sizeof(words));
-      uint64_t hash = 1469598103934665603ull;
-      for (uint32_t word : words) {
-        hash ^= word;
-        hash = fnv64Multiply(hash);
+      constexpr size_t kWords = sizeof(Desc) / 4;
+      static_assert(kWords > 0u, "a description has words");
+      const auto* bytes = reinterpret_cast<const uint8_t*>(&key.desc);
+      auto word = [bytes](size_t i) {
+        uint32_t w;
+        std::memcpy(&w, bytes + i * 4, 4);
+        return w;
+      };
+      // Four independent lanes, so the multiplies of consecutive words
+      // overlap instead of each waiting for the one before it, as the
+      // pipeline key hashes its words (a blend description is 82 of them).
+      uint32_t lane0 = 0x9e3779b9u, lane1 = 0x85ebca6bu, lane2 = 0xc2b2ae35u, lane3 = 0x27d4eb2fu;
+      size_t i = 0;
+      for (; i + 4 <= kWords; i += 4) {
+        lane0 = (lane0 ^ word(i)) * 0xcc9e2d51u;
+        lane1 = (lane1 ^ word(i + 1)) * 0xcc9e2d51u;
+        lane2 = (lane2 ^ word(i + 2)) * 0xcc9e2d51u;
+        lane3 = (lane3 ^ word(i + 3)) * 0xcc9e2d51u;
       }
-      return size_t(hash ^ (hash >> 32));
+      // At most three words are left: at most three multiplies in a row.
+      for (; i < kWords; i++)
+        lane0 = (lane0 ^ word(i)) * 0xcc9e2d51u;
+      uint32_t low  = lane0 ^ ((lane1 >> 11) | (lane1 << 21));
+      uint32_t high = lane2 ^ ((lane3 >> 17) | (lane3 << 15));
+      low  ^= low >> 16;  low  *= 0x85ebca6bu; low  ^= low >> 13;
+      high ^= high >> 16; high *= 0xc2b2ae35u; high ^= high >> 13;
+      // 64 bits of hash where size_t has them, 32 where it does not.
+#if defined(_M_IX86)
+      return size_t(low ^ ((high >> 7) | (high << 25)));
+#else
+      return size_t(low) | (size_t(high) << 32);
+#endif
     }
   };
 
+  // A render target blend description is nine 32-bit words and a byte at a
+  // 40-byte stride: the three bytes after the write mask are padding, which
+  // the caller may leave anything in, so the fields are copied without them.
   inline StateCacheKey<D3D11_BLEND_DESC1> blendStateKey(const D3D11_BLEND_DESC1& desc) {
+    static_assert(sizeof(D3D11_RENDER_TARGET_BLEND_DESC1) == 40, "layout");
+    static_assert(offsetof(D3D11_RENDER_TARGET_BLEND_DESC1, RenderTargetWriteMask) == 36, "layout");
+    static_assert(offsetof(D3D11_BLEND_DESC1, RenderTarget) == 8, "layout");
+    constexpr size_t kTargetBytes = offsetof(D3D11_RENDER_TARGET_BLEND_DESC1, RenderTargetWriteMask) + sizeof(UINT8);
     StateCacheKey<D3D11_BLEND_DESC1> key;
-    key.desc.AlphaToCoverageEnable  = desc.AlphaToCoverageEnable;
-    key.desc.IndependentBlendEnable = desc.IndependentBlendEnable;
-    for (int i = 0; i < 8; i++) {
-      const auto& from = desc.RenderTarget[i];
-      auto& to = key.desc.RenderTarget[i];
-      to.BlendEnable           = from.BlendEnable;
-      to.LogicOpEnable         = from.LogicOpEnable;
-      to.SrcBlend              = from.SrcBlend;
-      to.DestBlend             = from.DestBlend;
-      to.BlendOp               = from.BlendOp;
-      to.SrcBlendAlpha         = from.SrcBlendAlpha;
-      to.DestBlendAlpha        = from.DestBlendAlpha;
-      to.BlendOpAlpha          = from.BlendOpAlpha;
-      to.LogicOp               = from.LogicOp;
-      to.RenderTargetWriteMask = from.RenderTargetWriteMask;
-    }
+    std::memcpy(&key.desc.AlphaToCoverageEnable, &desc.AlphaToCoverageEnable,
+      offsetof(D3D11_BLEND_DESC1, RenderTarget));
+    for (int i = 0; i < 8; i++)
+      std::memcpy(&key.desc.RenderTarget[i], &desc.RenderTarget[i], kTargetBytes);
     return key;
   }
 
