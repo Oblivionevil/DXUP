@@ -18,6 +18,7 @@
 #include <fstream>
 #include <share.h>
 #include <set>
+#include <shared_mutex>
 
 #ifndef _WIN32
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -100,9 +101,11 @@ namespace dxup::d3d12 {
         ? hash ^ (static_cast<uint64_t>(bytecodeSize) * 0x9e3779b97f4a7c15ull)
         : dxbc::contentHash(bytecode, bytecodeSize) * 0xc2b2ae3d27d4eb4full;
       static std::unordered_map<uint64_t, ShaderResourceLimits> s_reflectCache;
-      static std::mutex s_reflectMutex;
+      // Hits only read it, and a new pipeline looks up to five stages up at
+      // once from up to twelve compiler threads and the render thread.
+      static std::shared_mutex s_reflectMutex;
       {
-        std::lock_guard<std::mutex> lk(s_reflectMutex);
+        std::shared_lock<std::shared_mutex> lk(s_reflectMutex);
         auto it = s_reflectCache.find(cacheKey);
         if (it != s_reflectCache.end())
           return it->second;
@@ -185,7 +188,7 @@ namespace dxup::d3d12 {
       std::array<uint16_t, 64> uavAccess;
       const bool haveUavAccess = limits.uavCount && dxbc::uavAccess(bytecode, bytecodeSize, uavAccess.data());
       {
-        std::lock_guard<std::mutex> lk(s_reflectMutex);
+        std::unique_lock<std::shared_mutex> lk(s_reflectMutex);
         if (haveDimensions) {
           static std::set<std::array<uint8_t, 192>> s_dimensions;
           limits.dimensions = s_dimensions.insert(dimensions).first->data();
