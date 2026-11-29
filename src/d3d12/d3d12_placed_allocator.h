@@ -96,6 +96,7 @@ namespace dxup::d3d12 {
          && entry.free.begin()->second == m_heapSize) {
           m_releasing.push_back(std::move(entry.heap));
           entry.free.clear();
+          entry.largestFree = 0;
           m_freeBytes -= m_heapSize;
           released++;
         }
@@ -203,7 +204,18 @@ namespace dxup::d3d12 {
       ComPtr<ID3D12Heap> heap;
       // Free ranges: offset -> size.
       std::map<uint64_t, uint64_t>       free;
+      // The largest of them, or a value no smaller: a heap that is full is
+      // passed over without walking its ranges, and the walk that finds
+      // nothing exacts it again.
+      uint64_t                            largestFree = 0;
     };
+
+    static uint64_t maxFreeRange(const std::map<uint64_t, uint64_t>& free) {
+      uint64_t largest = 0;
+      for (const auto& entry : free)
+        largest = entry.second > largest ? entry.second : largest;
+      return largest;
+    }
 
     class RangeReleaser final : public IUnknown {
     public:
@@ -320,14 +332,22 @@ namespace dxup::d3d12 {
       slot->heap = std::move(heap);
       slot->free.clear();
       slot->free[0] = m_heapSize;
+      slot->largestFree = m_heapSize;
       m_freeBytes += m_heapSize;
     }
 
-    // With m_mutex held.
+    // With m_mutex held. The heap that took the last range is asked first: a
+    // texture stream places its textures one after the other, and what fits in
+    // one heap this time fits in it again; a heap without room for the
+    // resource is passed over without walking its ranges.
     bool takeAny(uint64_t size, uint64_t alignment, Range& range) {
-      for (uint32_t i = 0; i < m_heaps.size(); i++) {
+      const uint32_t heaps = static_cast<uint32_t>(m_heaps.size());
+      const uint32_t start = m_preferredHeap < heaps ? m_preferredHeap : 0;
+      for (uint32_t step = 0; step < heaps; step++) {
+        const uint32_t i = step + start < heaps ? step + start : step + start - heaps;
         if (takeFrom(i, size, alignment, range)) {
           m_freeBytes -= size;
+          m_preferredHeap = i;
           return true;
         }
       }
@@ -373,28 +393,41 @@ namespace dxup::d3d12 {
 
     bool takeFrom(uint32_t heapIndex, uint64_t size, uint64_t alignment, Range& range) {
       auto& heap = m_heaps[heapIndex];
+      // No range of the heap is this large, so no offset in it holds the
+      // resource: the heap is passed over without walking its map.
+      if (heap.largestFree < size)
+        return false;
+      uint64_t largest = 0;
       for (auto it = heap.free.begin(); it != heap.free.end(); ++it) {
         const uint64_t start = it->first, length = it->second;
         const uint64_t aligned = (start + alignment - 1) & ~(alignment - 1);
-        if (aligned + size > start + length)
+        if (aligned + size > start + length) {
+          largest = length > largest ? length : largest;
           continue;
+        }
         heap.free.erase(it);
         if (aligned > start)
           heap.free[start] = aligned - start;
         if (aligned + size < start + length)
           heap.free[aligned + size] = start + length - aligned - size;
+        // The range that was the largest is gone; one of the others is now.
+        if (length >= heap.largestFree)
+          heap.largestFree = maxFreeRange(heap.free);
         range.heap = heap.heap.Get();
         range.heapIndex = heapIndex;
         range.offset = aligned;
         range.size = size;
         return true;
       }
+      // The walk saw every range: this is what the heap has left.
+      heap.largestFree = largest;
       return false;
     }
 
     void release(const Range& range) {
       std::lock_guard<std::mutex> lock(m_mutex);
-      auto& free = m_heaps[range.heapIndex].free;
+      auto& heap = m_heaps[range.heapIndex];
+      auto& free = heap.free;
       uint64_t start = range.offset, length = range.size;
       // Merge with the neighbouring free ranges.
       auto next = free.lower_bound(start);
@@ -411,6 +444,10 @@ namespace dxup::d3d12 {
         }
       }
       free[start] = length;
+      // Merging only makes a range larger: the one that was the largest is
+      // still there, and this one may be.
+      if (length > heap.largestFree)
+        heap.largestFree = length;
       m_freeBytes += range.size;
     }
 
@@ -422,6 +459,8 @@ namespace dxup::d3d12 {
     std::mutex             m_mutex;
     std::vector<Heap>      m_heaps;
     uint64_t               m_freeBytes = 0;
+    // The heap the last range came from, asked first the next time.
+    uint32_t               m_preferredHeap = 0;
     // A heap is being made, in the background or by a resource.
     bool                   m_growing = false;
     std::atomic<uint64_t>  m_lastTrim{ 0 };
