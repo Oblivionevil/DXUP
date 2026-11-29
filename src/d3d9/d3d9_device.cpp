@@ -1869,16 +1869,29 @@ namespace dxup::d3d9 {
     m_recording = nullptr;
     // A state block holds up to 256 render states: applied as one call with
     // the mask of the ones it holds (256 recorded commands on the worker
-    // before, each a state the block may not even change).
-    std::array<uint32_t, 256> renderValues = {};
-    std::array<uint64_t, 4> renderMask = {};
-    for (uint32_t state = 0; state < 256; state++) {
-      renderValues[state] = s.renderStates[state];
-      if (s.renderStatesSet.test(state))
-        renderMask[state >> 6] |= 1ull << (state & 63);
-    }
-    if (renderMask[0] || renderMask[1] || renderMask[2] || renderMask[3])
+    // before, each a state the block may not even change). A block that holds
+    // only a few is cheaper one by one, since the command carries all 256
+    // values whether or not it uses them.
+    constexpr uint32_t kBulkRenderStates = 16;
+    uint32_t held = 0;
+    for (uint32_t state = 0; state < 256; state++)
+      held += s.renderStatesSet.test(state) ? 1u : 0u;
+    if (held >= kBulkRenderStates) {
+      std::array<uint32_t, 256> renderValues = {};
+      std::array<uint64_t, 4> renderMask = {};
+      for (uint32_t state = 0; state < 256; state++) {
+        renderValues[state] = s.renderStates[state];
+        if (s.renderStatesSet.test(state))
+          renderMask[state >> 6] |= 1ull << (state & 63);
+      }
       run([values = renderValues, mask = renderMask](legacy::Device& core) { core.setRenderStates(values.data(), mask.data()); });
+    } else {
+      for (uint32_t state = 0; state < 256; state++) {
+        if (!s.renderStatesSet.test(state))
+          continue;
+        run([state, value = s.renderStates[state]](legacy::Device& core) { core.setRenderState(state, value); });
+      }
+    }
     for (uint32_t stage = 0; stage < 8; stage++)
       for (uint32_t type = 0; type < 33; type++)
         if (s.stageStatesSet[stage].test(type))

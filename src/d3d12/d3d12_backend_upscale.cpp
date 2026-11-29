@@ -895,13 +895,15 @@ namespace dxup::d3d12 {
     m_cmdList->OMSetBlendFactor(m_trackedBlendFactor);
     if (m_trackedTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
       m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
-    if (m_trackedRTVCount || m_trackedDSVBound) {
-      m_cmdList->OMSetRenderTargets(
-        m_trackedRTVCount,
-        m_trackedRTVCount ? m_trackedRTVs : nullptr,
-        FALSE,
-        m_trackedDSVBound ? &m_trackedDSV : nullptr);
-    }
+    // Always, even with nothing bound: a pass of DXUP's own may have bound a
+    // target of its own (the copy pass does), and the flag below says the list
+    // holds what is tracked. With no render target tracked the list is put back
+    // to none, which is what the application's next draw has to see.
+    m_cmdList->OMSetRenderTargets(
+      m_trackedRTVCount,
+      m_trackedRTVCount ? m_trackedRTVs : nullptr,
+      FALSE,
+      m_trackedDSVBound ? &m_trackedDSV : nullptr);
     m_trackedOmBindingValid = true;
     if (m_soBufferCount)
       m_cmdList->SOSetTargets(0, m_soBufferCount, m_soViews);
