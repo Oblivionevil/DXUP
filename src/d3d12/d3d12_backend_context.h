@@ -1364,7 +1364,8 @@ namespace dxup::d3d12 {
     Rc<IBackendImage> m_scaleIntermediate;
     ID3D12PipelineState* getOrCreateScalePso(uint32_t pass, DXGI_FORMAT format);
     void drawScalePass(ID3D12PipelineState* pso, D3D12BackendImage* dst, DXGI_FORMAT dstFormat,
-                       D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant);
+                       D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant,
+                       bool bindHeaps = true);
     // A same-size copy of an image drawn as a quad: the source stays a
     // render target the driver reads compressed (AMD decompresses one read
     // in the copy source state). False where a quad cannot copy exactly.

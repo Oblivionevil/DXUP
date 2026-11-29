@@ -193,7 +193,8 @@ namespace dxup::d3d12 {
   }
 
   void D3D12BackendContext::drawScalePass(ID3D12PipelineState* pso, D3D12BackendImage* dst, DXGI_FORMAT dstFormat,
-                                          D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant) {
+                                          D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant,
+                                          bool bindHeaps) {
 #ifdef _WIN32
     holdBatchResource(dst->getResource());
     holdBatchResource(src->getResource());
@@ -227,8 +228,13 @@ namespace dxup::d3d12 {
     m_cmdList->SetPipelineState(pso);
     m_cmdList->SetGraphicsRootSignature(m_mipGenRootSignature.Get());
     invalidateRootTableCache();
-    ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
-    m_cmdList->SetDescriptorHeaps(2, heaps);
+    // A second pass of the same image sequence leaves the heaps the first
+    // one bound: nothing between the two sets them again, and a list
+    // submitted in between binds them when it is opened.
+    if (bindHeaps) {
+      ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
+      m_cmdList->SetDescriptorHeaps(2, heaps);
+    }
     m_cmdList->SetGraphicsRootDescriptorTable(0, gpuSrv);
     m_cmdList->SetGraphicsRoot32BitConstant(1, constant, 0);
     m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -241,7 +247,7 @@ namespace dxup::d3d12 {
     m_cmdList->RSSetScissorRects(1, &scissor);
     m_cmdList->DrawInstanced(3, 1, 0, 0);
 #else
-    (void)pso; (void)dst; (void)dstFormat; (void)src; (void)srcFormat; (void)constant;
+    (void)pso; (void)dst; (void)dstFormat; (void)src; (void)srcFormat; (void)constant; (void)bindHeaps;
 #endif
   }
 
@@ -387,7 +393,8 @@ namespace dxup::d3d12 {
     if (sharpen) {
       uint32_t bits;
       std::memcpy(&bits, &sharpness, sizeof(bits));
-      drawScalePass(sharpenPso, dst, dstFormat, scaled, dstFormat, bits);
+      // The heaps the first pass bound, still bound.
+      drawScalePass(sharpenPso, dst, dstFormat, scaled, dstFormat, bits, false);
     }
     // Left a render target: the command that reads the buffer next (the
     // overlay's copy, Present) transitions it from there itself. A copy
