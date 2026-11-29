@@ -328,6 +328,42 @@ namespace dxup::d3d12 {
       return desc;
     }
 
+    // The footprint of one subresource of an image: from the layout the image
+    // keeps once it has one, a copy asks the device for the same bytes every
+    // time otherwise. base is where the copy places the subresource, and the
+    // cached layout is measured from 0, so the base goes there; the device
+    // requires it to be a multiple of D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
+    // and every caller's is. The fallback asks the device for that subresource
+    // of desc, which is what the cache answers for the image's own layout.
+    inline void getCopyableFootprint(
+        const D3D12BackendImage*             image,
+        ID3D12Device*                       device,
+        const D3D12_RESOURCE_DESC&          desc,
+        UINT                                subresource,
+        uint64_t                            base,
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+        UINT&                               numRows,
+        UINT64&                             rowSizeBytes,
+        UINT64*                             slotBytes) {
+      footprint = {};
+      numRows = 0;
+      rowSizeBytes = 0;
+      if (slotBytes)
+        *slotBytes = 0;
+      UINT64 slot = 0;
+      if (image->getCopyableLayout(device, subresource, footprint, numRows, rowSizeBytes, slot)) {
+        constexpr uint64_t kAlignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        footprint.Offset = (base + kAlignment - 1) / kAlignment * kAlignment;
+        if (slotBytes)
+          *slotBytes = slot;
+        return;
+      }
+      device->GetCopyableFootprints(&desc, subresource, 1, base, &footprint, &numRows, &rowSizeBytes,
+        slotBytes ? &slot : nullptr);
+      if (slotBytes)
+        *slotBytes = slot;
+    }
+
     inline D3D12_RESOURCE_STATES getImageViewCurrentState(
         const D3D12BackendImage* image,
         const ImageViewDesc&     viewDesc) {
@@ -4941,17 +4977,21 @@ namespace dxup::d3d12 {
     srcLoc.pResource = srcRes;
     srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 
-    D3D12_RESOURCE_DESC footprintDesc = region
-      ? getCopyableRegionDesc(d3d12Dst, copyRegion)
-      : d3d12Dst->getTextureDesc();
-    UINT footprintSubresource = region ? 0u : calcImageSubresourceIndex(d3d12Dst, dstSubres);
+    D3D12_RESOURCE_DESC footprintDesc = d3d12Dst->getTextureDesc();
     UINT subresourceIdx = calcImageSubresourceIndex(d3d12Dst, dstSubres);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
     UINT numRows = 0;
     UINT64 rowSizeBytes = 0;
-    m_device->getDevice()->GetCopyableFootprints(
-      &footprintDesc, footprintSubresource, 1, d3d12Src->getOffset() + srcOffset,
-      &footprint, &numRows, &rowSizeBytes, nullptr);
+    if (region) {
+      // A region's layout is its own; the image's one is for the whole image.
+      footprintDesc = getCopyableRegionDesc(d3d12Dst, copyRegion);
+      m_device->getDevice()->GetCopyableFootprints(
+        &footprintDesc, 0, 1, d3d12Src->getOffset() + srcOffset,
+        &footprint, &numRows, &rowSizeBytes, nullptr);
+    } else {
+      getCopyableFootprint(d3d12Dst, m_device->getDevice(), footprintDesc, subresourceIdx,
+        d3d12Src->getOffset() + srcOffset, footprint, numRows, rowSizeBytes, nullptr);
+    }
 
     D3D12_BOX srcBox = {};
     const D3D12_BOX* srcBoxPtr = nullptr;
@@ -5050,16 +5090,15 @@ namespace dxup::d3d12 {
     dstLoc.pResource = d3d12Dst->getResource();
     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 
-    // Use GetCopyableFootprints to get the correct layout
+    // Use the image's copyable layout to get the correct footprint.
     D3D12_RESOURCE_DESC srcDesc = d3d12Src->getTextureDesc();
     UINT subresourceIdx = d3d12Src->calcSubresource(srcSubres.mipLevel, srcSubres.arrayLayer);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
     UINT numRows = 0;
     UINT64 rowSizeBytes = 0;
     // Suballocated buffers start at their offset in the resource.
-    m_device->getDevice()->GetCopyableFootprints(
-      &srcDesc, subresourceIdx, 1, d3d12Dst->getOffset() + dstOffset,
-      &footprint, &numRows, &rowSizeBytes, nullptr);
+    getCopyableFootprint(d3d12Src, m_device->getDevice(), srcDesc, subresourceIdx,
+      d3d12Dst->getOffset() + dstOffset, footprint, numRows, rowSizeBytes, nullptr);
     dstLoc.PlacedFootprint = footprint;
 
     if (d3d12Src->isStaging()) {
@@ -5273,8 +5312,8 @@ namespace dxup::d3d12 {
     UINT64 rowSizes[2] = {}, totalSizes[2] = {};
     for (UINT plane = 0; plane < planes; plane++) {
       subresources[plane] = image->calcSubresource(dstSubres.mipLevel, dstSubres.arrayLayer, plane);
-      m_device->getDevice()->GetCopyableFootprints(&desc, subresources[plane], 1, 0, &footprints[plane],
-        &numRows[plane], &rowSizes[plane], &totalSizes[plane]);
+      getCopyableFootprint(image, m_device->getDevice(), desc, subresources[plane], 0, footprints[plane],
+        numRows[plane], rowSizes[plane], &totalSizes[plane]);
       if (!totalSizes[plane] || totalSizes[plane] == UINT64_MAX || rowSizes[plane] > rowPitch)
         return false;
     }
@@ -9081,7 +9120,7 @@ namespace dxup::d3d12 {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
     UINT rows = 0;
     UINT64 rowSize = 0, total = 0;
-    device->GetCopyableFootprints(&dstDesc, subresource, 1, 0, &layout, &rows, &rowSize, &total);
+    getCopyableFootprint(dst, device, dstDesc, subresource, 0, layout, rows, rowSize, &total);
     const DXGI_FORMAT copyFormat = layout.Footprint.Format;
     if ((copyFormat != DXGI_FORMAT_R8_TYPELESS && copyFormat != DXGI_FORMAT_R8_UINT) || !total || total == UINT64(-1)
      || layout.Footprint.RowPitch % 4)
