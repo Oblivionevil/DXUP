@@ -27,24 +27,30 @@ namespace dxup::d3d12 {
   constexpr uint32_t kMaxRenderTargets    = 8;
   constexpr uint32_t kMaxViewports        = 16;
   constexpr uint32_t kMaxQueriesPerHeap   = 4096;
-  // Submissions are not one a frame. A descriptor partition switch submits
-  // the open list when the partition it moves to is still in it (three
-  // partitions a heap, and the switch then waits for that partition's fence:
-  // the stall this ring exists to keep off the recording thread), sampler
-  // tables submit it once they fill half their heap, and a staging readback
-  // and a present submit it too. kDrawOpsFlushThreshold draws is the only
-  // draw-count rule and is rarely reached; the early submission of
-  // submitIfGpuIdle waits for the GPU to be idle first, so it never deepens
-  // the ring. Each submission takes the next allocator, and resetCommandList
-  // hands one back only once the GPU ran the list that last used it: with 8,
-  // a busy frame came round to an allocator the GPU was still on and waited
-  // mid-frame. 24 keep a reused allocator an earlier frame's.
+  // Submissions are not one a frame, and the ones that matter here happen
+  // while the GPU is behind. A descriptor partition switch submits the open
+  // list when the partition it moves to is still in it, and then waits for
+  // that partition's fence: the stall this ring keeps off the recording
+  // thread. A sampler heap filled halfway, a fence waited for whose work is
+  // still being recorded (Map, a query result), the occlusion queries a pass
+  // change ends while the GPU is busy, the pending uploads past
+  // kPendingUploadFlushThreshold and a staging readback submit the list too,
+  // as does a present. kDrawOpsFlushThreshold draws is the one draw-count
+  // rule that always submits, and 8192 of them rarely accumulate in one list;
+  // the draw-count branch of submitIfGpuIdle submits only once the GPU has
+  // completed everything, so that one cannot deepen the ring, though its
+  // staging branch submits without waiting, once a frame. Each submission
+  // takes the next allocator, and resetCommandList hands one back only once
+  // the GPU ran the list that last used it: with 8, a busy frame came round
+  // to an allocator the GPU was still on and waited mid-frame. 24 keep a
+  // reused allocator an earlier frame's.
   //
   // A 32-bit process keeps 8: the upload scratch there is address space, and
   // the ring cannot grow without either raising that budget by as much as it
   // grows or shrinking the slot, which is also the size a large update is cut
   // into, so a smaller slot multiplies the submissions one update makes (an
-  // 8 MB update is 4 pieces and 3 submissions at 2 MB, 13 and 12 at 640 KB).
+  // 8 MB update is 4 pieces and 3 submissions at 2 MB, 13 and 12 at a quarter
+  // of that).
   constexpr uint32_t kCommandAllocatorRingSize = sizeof(void*) == 4 ? 8u : 24u;
   // Shader-visible descriptor heaps are split into partitions that are
   // filled one after the other across submissions.
