@@ -359,7 +359,11 @@ namespace dxup::d3d12 {
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc = colorDesc;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    // Drawn into where a copy of a render target is decompressed by the
+    // driver (drawCopyPass in the scale pass file), copied into everywhere
+    // else.
+    desc.Flags = m_device->getVendorId() == 0x1002 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                                   : D3D12_RESOURCE_FLAG_NONE;
     desc.Alignment = 0;
     desc.MipLevels = 1;
     desc.DepthOrArraySize = 1;
@@ -497,10 +501,16 @@ namespace dxup::d3d12 {
       m_velocityCalFence[slot] = m_fenceValue + 1;
       m_velocityCalSlot = (slot + 1) % 16;
     }
-    // This frame's color for the next frame.
-    transitionResource(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    flushBarriers();
-    m_cmdList->CopyResource(m_velocityCalPrevious.Get(), color->getResource());
+    // This frame's color for the next frame. AMD: a copy reads a render
+    // target in the copy source state, for which the driver decompresses
+    // it; a quad sampling it reads it compressed (as the Direct3D 9 front
+    // end's stretch does).
+    if (m_device->getVendorId() != 0x1002
+     || !drawCopyPass(color, colorFormat, m_velocityCalPrevious.Get(), colorFormat)) {
+      transitionResource(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      flushBarriers();
+      m_cmdList->CopyResource(m_velocityCalPrevious.Get(), color->getResource());
+    }
     restoreAfterForeignCommands();
   }
 
@@ -727,9 +737,14 @@ namespace dxup::d3d12 {
       m_velocityCalFence[slot] = m_fenceValue + 1;
       m_velocityCalSlot = (slot + 1) % 16;
     }
-    transitionResource(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    flushBarriers();
-    m_cmdList->CopyResource(m_velocityCalPrevious.Get(), color->getResource());
+    // This frame's color for the next frame, sampled rather than copied on
+    // AMD (calibrateVelocity says why).
+    if (m_device->getVendorId() != 0x1002
+     || !drawCopyPass(color, colorFormat, m_velocityCalPrevious.Get(), colorFormat)) {
+      transitionResource(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      flushBarriers();
+      m_cmdList->CopyResource(m_velocityCalPrevious.Get(), color->getResource());
+    }
     restoreAfterForeignCommands();
   }
 

@@ -92,6 +92,15 @@ namespace dxup::d3d12 {
       "  return c;\n"
       "}\n";
 
+    // The same texel of a same-sized source onto each pixel of the target:
+    // Load takes the texel at the pixel's centre, so nothing is resampled and
+    // no UV is computed to be rounded.
+    const char kCopyShader[] =
+      "Texture2D<float4> src : register(t0);\n"
+      "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+      "  return src.Load(int3(int2(pos.xy), 0));\n"
+      "}\n";
+
     DXGI_FORMAT unormOf(DXGI_FORMAT format) {
       switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -106,6 +115,32 @@ namespace dxup::d3d12 {
           || format == DXGI_FORMAT_R11G11B10_FLOAT;
     }
 
+    // The formats a quad copies without changing a byte: a texel of at most
+    // 16 bits of unorm (24 would still round back), or of float, is a value
+    // single-precision float holds exactly, and the same format written back
+    // rounds to the texel it came from. Others take the copy engine.
+    bool isCopyExactFormat(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+          return true;
+        default:
+          return false;
+      }
+    }
+
   }
 #endif
 
@@ -115,9 +150,10 @@ namespace dxup::d3d12 {
     auto it = m_scalePsoCache.find(key);
     if (it != m_scalePsoCache.end())
       return it->second.Get();
-    ComPtr<ID3DBlob>& blob = m_scalePassPs[pass < 3 ? pass : 0];
+    ComPtr<ID3DBlob>& blob = m_scalePassPs[pass < 4 ? pass : 0];
     if (!blob) {
-      const char* source = pass == 2 ? kConvertShader : pass ? kSharpenShader : kScaleShader;
+      const char* source = pass == 3 ? kCopyShader : pass == 2 ? kConvertShader
+        : pass ? kSharpenShader : kScaleShader;
       ComPtr<ID3DBlob> errors;
       const HRESULT hr = D3DCompile(source, strlen(source), "scale_pass_ps", nullptr, nullptr, "main", "ps_5_0",
         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob.ReleaseAndGetAddressOf(), errors.ReleaseAndGetAddressOf());
@@ -206,6 +242,96 @@ namespace dxup::d3d12 {
     m_cmdList->DrawInstanced(3, 1, 0, 0);
 #else
     (void)pso; (void)dst; (void)dstFormat; (void)src; (void)srcFormat; (void)constant;
+#endif
+  }
+
+  bool D3D12BackendContext::drawCopyPass(D3D12BackendImage* src, DXGI_FORMAT srcFormat,
+                                         ID3D12Resource* dst, DXGI_FORMAT dstFormat) {
+#ifdef _WIN32
+    if (!src || !dst || src->isStaging() || dst == src->getResource())
+      return false;
+    const ImageDesc& srcDesc = src->getDesc();
+    if (srcDesc.sampleCount > 1 || srcDesc.mipLevels > 1 || srcDesc.arraySize > 1)
+      return false;
+    const D3D12_RESOURCE_DESC dstDesc = dst->GetDesc();
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dstDesc.MipLevels != 1
+     || dstDesc.DepthOrArraySize != 1 || dstDesc.SampleDesc.Count != 1
+     || dstDesc.Width != srcDesc.width || dstDesc.Height != srcDesc.height)
+      return false;
+    // Read and written through the same view format, as their UNORM sibling
+    // where they are sRGB: neither side decodes, so the bits travel as they
+    // are.
+    const DXGI_FORMAT readFormat = unormOf(srcFormat);
+    const DXGI_FORMAT writeFormat = unormOf(dstFormat);
+    if (readFormat != writeFormat || !isCopyExactFormat(readFormat))
+      return false;
+    initMipGenResources();
+    if (!m_mipGenRootSignature || !m_mipGenVsBytecode)
+      return false;
+    ID3D12PipelineState* pso = getOrCreateScalePso(3, writeFormat);
+    if (!pso)
+      return false;
+    ensureDescriptorHeapSpace();
+
+    holdBatchResource(dst);
+    transitionResource(src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    flushBarriers();
+    // The target leaves and returns to the copy destination state it rests
+    // in between frames (the calibration passes read it from there).
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource   = dst;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    m_cmdList->ResourceBarrier(1, &barrier);
+
+    auto* device = m_device->getDevice();
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Format = readFormat;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuSrv = allocateShaderVisibleCbvSrvUav();
+    const uint32_t srvIndex = m_cbvSrvUavHeapOffset - 1;
+    device->CreateShaderResourceView(src->getResource(), &srvDesc, cpuSrv);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuSrv;
+    gpuSrv.ptr = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr
+      + srvIndex * m_cbvSrvUavDescSize;
+
+    if (!m_mipGenRtv.ptr)
+      m_mipGenRtv = m_device->getDescriptorHeapManager().allocateRtv();
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+    rtvDesc.Format = writeFormat;
+    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    m_cmdList.drain();
+    device->CreateRenderTargetView(dst, &rtvDesc, m_mipGenRtv);
+    m_cmdList->OMSetRenderTargets(1, &m_mipGenRtv, FALSE, nullptr);
+
+    m_cmdList->SetPipelineState(pso);
+    m_cmdList->SetGraphicsRootSignature(m_mipGenRootSignature.Get());
+    invalidateRootTableCache();
+    ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
+    m_cmdList->SetDescriptorHeaps(2, heaps);
+    m_cmdList->SetGraphicsRootDescriptorTable(0, gpuSrv);
+    m_cmdList->SetGraphicsRoot32BitConstant(1, 0, 0);
+    m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D12_VIEWPORT viewport = {};
+    viewport.Width = static_cast<float>(dstDesc.Width);
+    viewport.Height = static_cast<float>(dstDesc.Height);
+    viewport.MaxDepth = 1.0f;
+    m_cmdList->RSSetViewports(1, &viewport);
+    D3D12_RECT scissor = { 0, 0, static_cast<LONG>(dstDesc.Width), static_cast<LONG>(dstDesc.Height) };
+    m_cmdList->RSSetScissorRects(1, &scissor);
+    m_cmdList->DrawInstanced(3, 1, 0, 0);
+
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+    m_cmdList->ResourceBarrier(1, &barrier);
+    return true;
+#else
+    (void)src; (void)srcFormat; (void)dst; (void)dstFormat;
+    return false;
 #endif
   }
 
