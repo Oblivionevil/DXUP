@@ -985,22 +985,31 @@ namespace dxup {
 
       const bool newTargets = NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL;
       const bool newUavs = NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
-      auto overlaps = [&](ID3D11RenderTargetView* rtv, ID3D11UnorderedAccessView* uav) {
-        if (!rtv || !uav)
-          return false;
-        const D3D11ViewRange uavRange = unorderedAccessRange(uav);
-        return viewResource(rtv) == uavRange.resource && viewRangesOverlap(renderTargetRange(rtv), uavRange);
+      // What a view covers, computed once per view and not once per pair: a
+      // range costs more than the comparison it is used for, and the same
+      // render target is compared with every new UAV. A null view covers no
+      // part of any resource, like a range of no resource.
+      auto rtvRange = [](ID3D11RenderTargetView* view) {
+        return view ? renderTargetRange(view) : wholeResourceRange(nullptr);
+      };
+      auto uavRange = [](ID3D11UnorderedAccessView* view) {
+        return view ? unorderedAccessRange(view) : wholeResourceRange(nullptr);
       };
       // New render targets and new UAVs of the same part of a resource:
       // D3D11 ignores the call.
       if (newTargets && newUavs && NumUAVs && ppUnorderedAccessViews) {
         const UINT rtvCount = (std::min)(NumRTVs, UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX));
-        for (UINT i = 0; i < NumUAVs; i++)
+        D3D11ViewRange rtvRanges[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX];
+        for (UINT rt = 0; rt < rtvCount; rt++)
+          rtvRanges[rt] = rtvRange(ppRenderTargetViews ? ppRenderTargetViews[rt] : nullptr);
+        for (UINT i = 0; i < NumUAVs; i++) {
+          const D3D11ViewRange uav = uavRange(ppUnorderedAccessViews[i]);
           for (UINT rt = 0; rt < rtvCount; rt++)
-            if (overlaps(ppRenderTargetViews ? ppRenderTargetViews[rt] : nullptr, ppUnorderedAccessViews[i])) {
+            if (viewRangesOverlap(rtvRanges[rt], uav)) {
               logMessage(LogLevel::Warn, "OMSetRenderTargetsAndUnorderedAccessViews: render target and UAV overlap, call ignored");
               return;
             }
+        }
       }
 
       if (newTargets) {
@@ -1016,12 +1025,18 @@ namespace dxup {
         // Kept UAVs of the new targets' parts are unbound (native runtime).
         if (!newUavs) {
           const UINT uavEnd = m_state.om.uavSlotEnd;
-          for (UINT slot = 0; slot < uavEnd; slot++)
-            for (UINT rt = 0; rt < m_state.om.numRenderTargets; rt++)
-              if (overlaps(m_state.om.renderTargets[rt], m_state.om.uavs[slot])) {
+          const UINT rtvCount = m_state.om.numRenderTargets;
+          D3D11ViewRange rtvRanges[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX];
+          for (UINT rt = 0; rt < rtvCount; rt++)
+            rtvRanges[rt] = rtvRange(m_state.om.renderTargets[rt]);
+          for (UINT slot = 0; slot < uavEnd; slot++) {
+            const D3D11ViewRange uav = uavRange(m_state.om.uavs[slot]);
+            for (UINT rt = 0; rt < rtvCount; rt++)
+              if (viewRangesOverlap(rtvRanges[rt], uav)) {
                 clearPixelUnorderedAccessView(slot);
                 break;
               }
+          }
         }
       }
 
@@ -1033,11 +1048,16 @@ namespace dxup {
         // Kept render targets of the new UAVs' parts are unbound (native).
         if (ppUnorderedAccessViews) {
           ID3D11RenderTargetView* kept[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX] = {};
+          const UINT uavCount = (std::min)(NumUAVs, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
+          D3D11ViewRange uavRanges[D3D11_1_UAV_SLOT_COUNT_MAX];
+          for (UINT i = 0; i < uavCount; i++)
+            uavRanges[i] = uavRange(ppUnorderedAccessViews[i]);
           bool changed = false;
           for (UINT rt = 0; rt < m_state.om.numRenderTargets; rt++) {
             kept[rt] = m_state.om.renderTargets[rt];
-            for (UINT i = 0; i < NumUAVs && kept[rt]; i++)
-              if (overlaps(kept[rt], ppUnorderedAccessViews[i])) {
+            const D3D11ViewRange rtv = rtvRange(kept[rt]);
+            for (UINT i = 0; i < uavCount && kept[rt]; i++)
+              if (viewRangesOverlap(rtv, uavRanges[i])) {
                 kept[rt] = nullptr;
                 changed = true;
               }
