@@ -1132,12 +1132,12 @@ namespace dxup::d3d12 {
     const uint32_t rowPitch = width * m_interleavedTexelSize;
     auto& texels = m_interleaved[subresource];
     texels.resize(size_t(rowPitch) * height);
-    const bool texelRows = interleavedRowsAreTexels(footprint, rowPitch);
+    const bool wordRows = depthRowIsWordAligned(footprint);
     for (uint32_t y = 0; y < height; y++) {
       const auto* depthRow = reinterpret_cast<const uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       const uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       uint8_t* out = texels.data() + size_t(y) * rowPitch;
-      if (!texelRows) {
+      if (!wordRows) {
         for (uint32_t x = 0; x < width; x++) {
           if (m_interleavedTexelSize == 4) {
             const uint32_t value = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
@@ -1182,12 +1182,12 @@ namespace dxup::d3d12 {
     const uint32_t height = footprint.Footprint.Height;
     const uint32_t rowPitch = width * m_interleavedTexelSize;
     const auto& texels = m_interleaved[subresource];
-    const bool texelRows = interleavedRowsAreTexels(footprint, rowPitch);
+    const bool wordRows = depthRowIsWordAligned(footprint);
     for (uint32_t y = 0; y < height; y++) {
       auto* depthRow = reinterpret_cast<uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       const uint8_t* in = texels.data() + size_t(y) * rowPitch;
-      if (!texelRows) {
+      if (!wordRows) {
         for (uint32_t x = 0; x < width; x++) {
           if (m_interleavedTexelSize == 4) {
             uint32_t value = 0;

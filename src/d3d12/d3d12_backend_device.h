@@ -689,14 +689,13 @@ namespace dxup::d3d12 {
       m_copyableLayout = CopyableLayout();
       m_copyableLayoutState = 0;
     }
-    // Whether a depth or stencil row of a staging image can be read and
-    // written as words of the interleaved texel's size: its rows start on
-    // placement boundaries and the interleaved rows are whole texels. A row
-    // that cannot takes the byte-wise path instead.
-    bool interleavedRowsAreTexels(const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& plane, uint32_t rowPitch) const {
-      return !(plane.Offset % 4)
-          && !(plane.Footprint.RowPitch % 4)
-          && !(rowPitch % m_interleavedTexelSize);
+    // Whether a depth row of a staging image can be read as 32-bit words: the
+    // plane's offset and row pitch are multiples of four. That is all the fast
+    // path asks of the plane: its stencil row is read a byte at a time, and
+    // the interleaved rows it writes are whole texels of a buffer the allocator
+    // aligns. A row that fails takes the byte-wise path.
+    static bool depthRowIsWordAligned(const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& plane) {
+      return !(plane.Offset % 4) && !(plane.Footprint.RowPitch % 4);
     }
     D3D12_RESOURCE_STATES     m_currentState = D3D12_RESOURCE_STATE_COMMON;
     std::vector<D3D12_RESOURCE_STATES> m_subresourceStates;
