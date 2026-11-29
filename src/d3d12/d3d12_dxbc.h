@@ -48,6 +48,43 @@ namespace dxup::d3d12::dxbc {
     std::memcpy(p, &value, 4);
   }
 
+  // Hash of bytecode, eight bytes a step (a byte-wise FNV costs about four
+  // cycles a byte, and shaders are kilobytes).
+  inline uint64_t wordHash(const void* code, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(code);
+    uint64_t hash = 0x9e3779b97f4a7c15ull ^ (uint64_t(size) * 0xff51afd7ed558ccdull);
+    size_t at = 0;
+    for (; at + 8 <= size; at += 8) {
+      uint64_t word;
+      std::memcpy(&word, bytes + at, 8);
+      hash = (hash ^ word) * 0x100000001b3ull;
+      hash ^= hash >> 29;
+    }
+    uint64_t tail = 0;
+    if (at < size)
+      std::memcpy(&tail, bytes + at, size - at);
+    hash = (hash ^ tail) * 0xc4ceb9fe1a85ec53ull;
+    return hash ^ (hash >> 32);
+  }
+
+  // What identifies a container's contents: its checksum (bytes 4-19, the
+  // MD5 the runtime verifies and DXUP's rewrites set again) with its size,
+  // read instead of hashing kilobytes; containers without a checksum and
+  // other bytecode are hashed.
+  inline uint64_t contentHash(const void* code, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(code);
+    if (bytes && size >= 32 && readU32(bytes) == fourcc('D', 'X', 'B', 'C')) {
+      uint64_t digest[2];
+      std::memcpy(digest, bytes + 4, 16);
+      if (digest[0] | digest[1]) {
+        const uint64_t hash = (digest[0] ^ (digest[1] * 0x9e3779b97f4a7c15ull)) ^ (uint64_t(size) * 0xff51afd7ed558ccdull);
+        return hash ? hash : 1;
+      }
+    }
+    const uint64_t hash = bytes && size ? wordHash(code, size) : 0;
+    return hash ? hash : 1;
+  }
+
   // Chunk data of the first chunk of one of the given types.
   inline bool findChunk(const void* code, size_t size, const uint32_t* types, size_t typeCount,
                         uint32_t& type, const uint8_t*& data, uint32_t& dataSize) {

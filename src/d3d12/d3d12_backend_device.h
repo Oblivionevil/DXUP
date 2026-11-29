@@ -4,6 +4,7 @@
 #include "../util/util_types.h"
 #include "../util/util_thread.h"
 #include "d3d12_dxbc.h"
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <array>
@@ -54,6 +55,7 @@ namespace dxup::d3d12 {
   using PipelineResourceLimits = std::array<ShaderResourceLimits, kD3D12ShaderStageCount>;
 
   class D3D12DescriptorHeapManager;
+  struct OwnedGraphicsPipelineDesc;
 
   // ============================================================
   // Forward Declarations
@@ -158,6 +160,9 @@ namespace dxup::d3d12 {
       uint32_t               written = 0;
       // State of the block, for default blocks.
       D3D12_RESOURCE_STATES* state = nullptr;
+      // GPU address of the slice (the block's plus offset): a rename needs
+      // no call into the driver for it.
+      uint64_t               gpuAddress = 0;
     };
 
     bool allocate(ID3D12Device* device, uint64_t size, Slice& slice);
@@ -285,7 +290,7 @@ namespace dxup::d3d12 {
       m_slice = slice;
       m_resource = slice.resource;
       m_offset = slice.offset;
-      m_gpuAddress = slice.resource->GetGPUVirtualAddress() + slice.offset;
+      m_gpuAddress = slice.gpuAddress;
       m_persistentMappedData = slice.mapped;
       return previous;
     }
@@ -558,10 +563,13 @@ namespace dxup::d3d12 {
       m_currentState = state;
       m_isUniformState = true;
       m_uniformKnown = true;
-      for (auto& subresourceState : m_subresourceStates)
-        subresourceState = state;
+      // The list is written again only when a subresource leaves the state
+      // (a mipped array has hundreds; whole-image transitions are the most).
+      m_subresourceStatesStale = true;
     }
     bool hasUniformState() const {
+      if (m_subresourceStatesStale)
+        return true;
       if (!m_uniformKnown) {
         m_isUniformState = true;
         for (auto subresourceState : m_subresourceStates) {
@@ -588,7 +596,7 @@ namespace dxup::d3d12 {
         + planeSlice * getMipLevelCount() * getArraySubresourceCount();
     }
     D3D12_RESOURCE_STATES getSubresourceState(uint32_t subresource) const {
-      return subresource < m_subresourceStates.size()
+      return subresource < m_subresourceStates.size() && !m_subresourceStatesStale
         ? m_subresourceStates[subresource]
         : m_currentState;
     }
@@ -599,6 +607,10 @@ namespace dxup::d3d12 {
       }
       if (m_uniformKnown && m_isUniformState && state == m_currentState)
         return;
+      if (m_subresourceStatesStale) {
+        std::fill(m_subresourceStates.begin(), m_subresourceStates.end(), m_currentState);
+        m_subresourceStatesStale = false;
+      }
       m_subresourceStates[subresource] = state;
       if (subresource == 0)
         m_currentState = state;
@@ -640,6 +652,9 @@ namespace dxup::d3d12 {
     uint32_t                  m_planeCount = 1;
     mutable bool              m_isUniformState = true;
     mutable bool              m_uniformKnown = true;     // m_isUniformState is current
+    // Every subresource is in m_currentState and m_subresourceStates was
+    // not written since (setCurrentState).
+    bool                      m_subresourceStatesStale = false;
     bool                      m_simultaneousAccess = false;
     bool                      m_retargetable = false;
     std::shared_ptr<D3D12SharedSync> m_sharedSync;
@@ -1167,6 +1182,14 @@ namespace dxup::d3d12 {
   IDXGIAdapter1* getAdapter() const { return m_adapter.Get(); }
     void* getNativeCommandQueue() override { return m_commandQueue.Get(); }
     HRESULT lostReason() const override { return m_submitQueue.lostReason(); }
+    // The device's removal as far as known without asking the driver: a
+    // failed call found it (queryRemovedReason), or the submit thread did.
+    HRESULT knownRemovedReason() const {
+      const HRESULT removed = m_removedReason.load(std::memory_order_relaxed);
+      return FAILED(removed) ? removed : m_submitQueue.lostReason();
+    }
+    // Asks the driver (after a call failed) and remembers a removal.
+    HRESULT queryRemovedReason();
     std::shared_ptr<BackendRetireQueue> getRetireQueue() const override { return m_retireQueue; }
     ID3D12RootSignature* getCommonRootSignature() const { return m_graphicsRootSignature.Get(); }
     ID3D12RootSignature* getGraphicsRootSignature() const { return m_graphicsRootSignature.Get(); }
@@ -1210,6 +1233,12 @@ namespace dxup::d3d12 {
     uint64_t                     m_fenceValue = 0;
     // Stopped before the queue and the fences go.
     SubmitQueue                  m_submitQueue;
+    // What GetDeviceRemovedReason gave after a failed call, once it failed.
+    std::atomic<HRESULT>         m_removedReason{S_OK};
+    // Pipeline creation unless the device is known to be removed; a failure
+    // asks the driver why.
+    HRESULT createGraphicsPso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** pso);
+    HRESULT createComputePso(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, ID3D12PipelineState** pso);
 
     ComPtr<ID3D12RootSignature>  m_graphicsRootSignature;
     ComPtr<ID3D12Resource>       m_zeroConstantBuffer;
@@ -1527,21 +1556,84 @@ namespace dxup::d3d12 {
                                                bool masksLater = true, uint32_t* knownStages = nullptr);
     void queueMaskedPipeline(const GraphicsPipelineDesc& desc, const PsoCacheKey& key,
                              const std::shared_ptr<D3D12BackendGraphicsPipeline>& pipeline);
+    // A pipeline's vertex and pixel shader as DXUP rewrites them: linked by
+    // register to the stage before, per sample (supersampling), outputs no
+    // target takes masked. Empty: that step changed nothing.
+    struct PatchedStages {
+      std::vector<uint8_t> linkedVs, linkedPs, sampleFrequencyPs, maskedPs, maskedVs;
+    };
+    struct PatchKey {
+      uint64_t vs, ps, gs, ds;
+      uint32_t vsSize, psSize, gsSize, dsSize;
+      uint32_t stream;
+      uint32_t flags;
+      uint8_t  outputMasks[8];
+      bool operator==(const PatchKey& o) const {
+        return vs == o.vs && ps == o.ps && gs == o.gs && ds == o.ds && vsSize == o.vsSize && psSize == o.psSize
+            && gsSize == o.gsSize && dsSize == o.dsSize && stream == o.stream && flags == o.flags
+            && std::memcmp(outputMasks, o.outputMasks, sizeof(outputMasks)) == 0;
+      }
+    };
+    struct PatchKeyHash {
+      size_t operator()(const PatchKey& k) const {
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        auto mix = [&h](uint64_t value) {
+          h = (h ^ value) * 0xff51afd7ed558ccdull;
+          h ^= h >> 32;
+        };
+        uint64_t masks;
+        std::memcpy(&masks, k.outputMasks, sizeof(masks));
+        mix(k.vs); mix(k.ps); mix(k.gs); mix(k.ds);
+        mix((uint64_t(k.vsSize) << 32) | k.psSize); mix((uint64_t(k.gsSize) << 32) | k.dsSize);
+        mix((uint64_t(k.stream) << 32) | k.flags); mix(masks);
+        return static_cast<size_t>(h);
+      }
+    };
+    std::shared_ptr<const PatchedStages> patchedStages(const GraphicsPipelineDesc& desc);
+    // The shaders this device made, by bytecode hash and size, while they
+    // live: pipeline descriptions queued for a compiler thread keep the
+    // shader their code belongs to instead of copying the code.
+    std::mutex m_liveShaderMutex;
+    std::unordered_map<uint64_t, std::weak_ptr<D3D12BackendShader>> m_liveShaders;
+    size_t m_liveShaderSweepAt = 4096;   // under m_liveShaderMutex
+    void registerShader(const std::shared_ptr<D3D12BackendShader>& shader);
+    // Under m_liveShaderMutex: the shader whose code this is, or null.
+    std::shared_ptr<D3D12BackendShader> findLiveShader(const void* code, size_t size, uint64_t hash);
+    std::shared_ptr<OwnedGraphicsPipelineDesc> ownPipelineDesc(const GraphicsPipelineDesc& desc);
+    std::shared_ptr<const PatchedStages> patchStages(const GraphicsPipelineDesc& desc, const uint8_t* outputMasks);
+    static constexpr size_t kPatchedStageBudget = kSmallAddressSpace ? (8u << 20) : (64u << 20);
+    std::mutex m_patchMutex;
+    std::unordered_map<PatchKey, std::shared_ptr<const PatchedStages>, PatchKeyHash> m_patchedStages;
+    size_t m_patchedStageBytes = 0;   // under m_patchMutex
     Rc<IBackendPipeline> buildComputePipeline(const ComputePipelineDesc& desc, const ComputePsoCacheKey& key);
 
     // Background compiler threads (d3d11.asyncShaders, precompiled pipelines).
     // A queued job is run by whoever claims it first: a compiler thread, or
     // a thread that needs the pipeline now instead of waiting behind the
     // queue.
+    // A compiler thread: its handle (for a waiter to raise its priority),
+    // its own priority, and whether a waiter raised it.
+    struct CompileThreadState {
+      std::atomic<HANDLE> handle{nullptr};
+      int                 basePriority = 0;
+      std::atomic<bool>   boosted{false};
+    };
     struct CompileJob {
       std::atomic<bool> claimed{false};
       // Queued again in front because a draw waits for it.
       std::atomic<bool> bumped{false};
+      // The compiler thread that runs it (null: none, or another thread).
+      std::atomic<CompileThreadState*> claimer{nullptr};
       std::function<void()> run;
     };
+    // Under m_psoCacheMutex, for a job some thread runs: raises the compiler
+    // thread running it to the calling thread's priority. False while the
+    // thread is not known yet.
+    bool boostCompileJob(const CompileJob& job);
     std::unordered_map<PsoCacheKey, std::shared_ptr<CompileJob>, PsoCacheHash> m_queuedPsoJobs;
     std::unordered_map<ComputePsoCacheKey, std::shared_ptr<CompileJob>, ComputePsoCacheHash> m_queuedComputeJobs;
     std::vector<Thread> m_compileThreads;
+    std::vector<std::unique_ptr<CompileThreadState>> m_compileThreadStates;
     std::deque<std::shared_ptr<CompileJob>> m_compileJobs;
     std::mutex m_compileMutex;
     std::condition_variable m_compileCv;   // the regular threads
@@ -1553,9 +1645,17 @@ namespace dxup::d3d12 {
     D3D12_CPU_DESCRIPTOR_HANDLE m_nullUavs[13] = {};
     D3D12_CPU_DESCRIPTOR_HANDLE m_defaultSampler = {};
     void createNullDescriptors();
+    // The null descriptor image views of this kind stand in with (a slot
+    // whose view cannot be bound reads zero): one per dimension, format,
+    // plane and component mapping, kept as long as the device, instead of
+    // one per view.
+    D3D12_CPU_DESCRIPTOR_HANDLE internNullSrv(const D3D12_SHADER_RESOURCE_VIEW_DESC& viewDesc);
+    D3D12_CPU_DESCRIPTOR_HANDLE internNullUav(const D3D12_UNORDERED_ACCESS_VIEW_DESC& viewDesc);
+    std::mutex m_nullViewMutex;
+    std::unordered_map<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE> m_nullViews;
     // Started with the device; the list does not change afterwards.
     void startCompileThreads();
-    void runCompileThread(bool burst);
+    void runCompileThread(bool burst, CompileThreadState* state);
     // Compiler threads of their own; the burst ones take jobs only while
     // many wait (loading screens create shaders by the thousand).
     static constexpr size_t kBurstBacklog = 32;
@@ -1602,7 +1702,7 @@ namespace dxup::d3d12 {
     // Warms the stage (perPixel; a pixel shader's per-sample variant too when
     // supersampling may run it: perSample).
     void warmShaderStage(const std::shared_ptr<D3D12BackendShader>& shader, bool perPixel = true, bool perSample = true);
-    void compileStageProbe(ShaderStage stage, const std::vector<uint8_t>& bytecode, uint32_t pixelShaderTraits,
+    void compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint32_t pixelShaderTraits,
                            bool perPixel, bool perSample);
     // Copies, not the compiler's blobs: those count references without
     // atomics, and the compiler threads share these.
