@@ -399,7 +399,15 @@ namespace dxup::d3d12 {
     }
 
     bool decode(const std::vector<uint8_t>& record) {
-      RecordReader r(record.data(), record.size());
+      // The record as the file keeps it, its length and then its body: the
+      // form storePipelineRecord encodes and StoredPipeline holds.
+      if (record.size() < sizeof(uint32_t))
+        return false;
+      uint32_t length = 0;
+      std::memcpy(&length, record.data(), sizeof(length));
+      if (length != record.size() - sizeof(uint32_t))
+        return false;
+      RecordReader r(record.data() + sizeof(uint32_t), length);
       return decodeRecord(r, desc, elements, soEntries, soStrides, *this);
     }
     // Where the names go: here they have to outlive the record, which the
@@ -478,7 +486,9 @@ namespace dxup::d3d12 {
       const size_t sizes[5] = { desc.vsBytecodeSize, desc.psBytecodeSize, desc.gsBytecodeSize,
                                 desc.hsBytecodeSize, desc.dsBytecodeSize };
       StoredPipeline stored;
-      stored.record.assign(recordData, recordData + size);
+      // The record as the file keeps it, length included: what a later
+      // append writes back is those bytes.
+      stored.record.assign(recordData - sizeof(uint32_t), recordData + size);
       const uint32_t index = static_cast<uint32_t>(m_storedPipelines.size());
       for (uint32_t stage = 0; stage < 5; stage++) {
         if (!sizes[stage])
