@@ -535,6 +535,7 @@ namespace dxup::d3d12 {
     // The slots in use, so that clearing it costs the bound resources.
     std::vector<uint32_t> m_hoistBoundUsed;
     void resetHoistBound(size_t boundCount);
+    void growHoistBound();
     void addHoistBound(ID3D12Resource* resource);
     bool isHoistBound(ID3D12Resource* resource) const;
     // GPU profiler: why the batch before had no learned transitions to add.

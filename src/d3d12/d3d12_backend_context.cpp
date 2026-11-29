@@ -4461,7 +4461,29 @@ namespace dxup::d3d12 {
       m_hoistBoundSet.resize(capacity);
   }
 
+  void D3D12BackendContext::growHoistBound() {
+    std::vector<HoistBoundSlot> grown(m_hoistBoundSet.size() * 2);
+    const size_t mask = grown.size() - 1;
+    m_hoistBoundUsed.clear();
+    for (const HoistBoundSlot& entry : m_hoistBoundSet) {
+      if (!entry.occupied)
+        continue;
+      size_t slot = (reinterpret_cast<uintptr_t>(entry.resource) >> 4) & mask;
+      while (grown[slot].occupied)
+        slot = (slot + 1) & mask;
+      grown[slot] = entry;
+      m_hoistBoundUsed.push_back(static_cast<uint32_t>(slot));
+    }
+    m_hoistBoundSet = std::move(grown);
+  }
+
   void D3D12BackendContext::addHoistBound(ID3D12Resource* resource) {
+    // resetHoistBound sizes the table for everything the batch adds; a caller
+    // that adds more grows it instead of probing on for a free slot forever.
+    if (m_hoistBoundSet.empty())
+      m_hoistBoundSet.resize(64);
+    else if (m_hoistBoundUsed.size() * 2 >= m_hoistBoundSet.size())
+      growHoistBound();
     const size_t mask = m_hoistBoundSet.size() - 1;
     size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) & mask;
     for (;;) {
@@ -4479,6 +4501,9 @@ namespace dxup::d3d12 {
   }
 
   bool D3D12BackendContext::isHoistBound(ID3D12Resource* resource) const {
+    // No table: nothing was bound, which is what an empty sorted list said.
+    if (m_hoistBoundSet.empty())
+      return false;
     const size_t mask = m_hoistBoundSet.size() - 1;
     size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) & mask;
     for (;;) {
