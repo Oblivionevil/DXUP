@@ -3972,8 +3972,8 @@ namespace dxup::d3d12 {
     // The job keeps the shader (the application may destroy it meanwhile)
     // rather than a copy of its code.
     job->run = [this, stage, shader, traits, perPixel, perSample] {
-      compileStageProbe(stage, static_cast<const uint8_t*>(shader->getBytecode()), shader->getBytecodeSize(), traits,
-                        perPixel, perSample);
+      compileStageProbe(stage, static_cast<const uint8_t*>(shader->getBytecode()), shader->getBytecodeSize(),
+                        shader->getBytecodeHash(), traits, perPixel, perSample);
     };
     enqueueCompile(std::move(job), false);
   }
@@ -4027,7 +4027,7 @@ namespace dxup::d3d12 {
     return code;
   }
 
-  void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize,
+  void D3D12BackendDevice::compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint64_t hash,
                                              uint32_t pixelShaderTraits, bool perPixel, bool perSample) {
     if (m_stopCompileThreads || FAILED(knownRemovedReason()))
       return;
@@ -4042,13 +4042,13 @@ namespace dxup::d3d12 {
     for (auto& target : desc.BlendState.RenderTarget)
       target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     std::vector<D3D12_INPUT_ELEMENT_DESC> inputs;
-    dxbc::Signature signature;
+    const dxbc::Signature* signature = nullptr;
     ProbeBytecode partner;
 
     if (stage == ShaderStage::Vertex) {
       // Every attribute from one buffer as four 32-bit components.
-      if (dxbc::readSignature(code, codeSize, false, signature)) {
-        for (const auto& element : signature.elements) {
+      if ((signature = shaderSignature(code, codeSize, hash, false))) {
+        for (const auto& element : signature->elements) {
           if (element.systemValue != D3D_NAME_UNDEFINED)
             continue;
           D3D12_INPUT_ELEMENT_DESC input = {};
@@ -4078,16 +4078,15 @@ namespace dxup::d3d12 {
       desc.NumRenderTargets = 1;
       desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     } else {
-      if (!dxbc::readSignature(code, codeSize, false, signature)
-       || !(partner = probePartnerVs(signature)))
+      if (!(signature = shaderSignature(code, codeSize, hash, false))
+       || !(partner = probePartnerVs(*signature)))
         return;
       desc.VS = { partner->data(), partner->size() };
       desc.PS = { code, codeSize };
       // Targets of the output types the shader writes, a depth buffer for
       // depth and stencil reference outputs.
-      dxbc::Signature outputs;
-      if (dxbc::readSignature(code, codeSize, true, outputs)) {
-        for (const auto& element : outputs.elements) {
+      if (const dxbc::Signature* outputs = shaderSignature(code, codeSize, hash, true)) {
+        for (const auto& element : outputs->elements) {
           // The signature names targets SV_Target with no system value.
           const bool target = element.systemValue == D3D_NAME_TARGET
             || (element.systemValue == D3D_NAME_UNDEFINED && _stricmp(element.name.c_str(), "SV_Target") == 0);
@@ -4639,6 +4638,44 @@ namespace dxup::d3d12 {
     return pipeline;
   }
 
+  // The signature a stage of this code declares, parsed once per code (and
+  // direction): the elements and their names do not change.
+  const dxbc::Signature* D3D12BackendDevice::shaderSignature(const void* code, size_t size, uint64_t hash,
+                                                             bool output) {
+    if (!code || !size)
+      return nullptr;
+    // The shader's hash names its code; without one the contents do (another
+    // key space, as in the reflection cache).
+    const uint64_t key = (hash ? hash : dxbc::contentHash(code, size)) ^ (uint64_t(size) * 0x9e3779b97f4a7c15ull);
+    {
+      std::lock_guard<std::mutex> lock(m_signatureMutex);
+      auto it = m_signatures.find(key);
+      if (it != m_signatures.end()) {
+        const SignatureSlot& slot = it->second;
+        const bool read = output ? slot.outputRead : slot.inputRead;
+        const bool ok = output ? slot.outputOk : slot.inputOk;
+        if (read)
+          return ok ? (output ? &slot.output : &slot.input) : nullptr;
+      }
+    }
+    dxbc::Signature signature;
+    const bool ok = dxbc::readSignature(code, size, output, signature);
+    std::lock_guard<std::mutex> lock(m_signatureMutex);
+    // Another thread may have parsed it meanwhile: either entry is a parse of
+    // this code.
+    SignatureSlot& slot = m_signatures[key];
+    if (output) {
+      slot.output = std::move(signature);
+      slot.outputRead = true;
+      slot.outputOk = ok;
+      return ok ? &slot.output : nullptr;
+    }
+    slot.input = std::move(signature);
+    slot.inputRead = true;
+    slot.inputOk = ok;
+    return ok ? &slot.input : nullptr;
+  }
+
   // The vertex and pixel shader as a pipeline of this description compiles
   // them: linked by register, run per sample, outputs nothing takes masked.
   // The same shaders and state give the same code; rebuilding it (signature
@@ -4661,13 +4698,14 @@ namespace dxup::d3d12 {
     // in their registers.
     const void* lastStageCode = desc.gsBytecode ? desc.gsBytecode : desc.dsBytecode ? desc.dsBytecode : desc.vsBytecode;
     const size_t lastStageSize = desc.gsBytecode ? desc.gsBytecodeSize : desc.dsBytecode ? desc.dsBytecodeSize : desc.vsBytecodeSize;
-    dxbc::Signature psInputs, lastOutputs;
-    if (desc.psBytecode && lastStageCode
-     && dxbc::readSignature(desc.psBytecode, desc.psBytecodeSize, false, psInputs)
-     && dxbc::readSignature(lastStageCode, lastStageSize, true, lastOutputs)) {
+    const uint64_t lastStageHash = desc.gsBytecode ? desc.gsBytecodeHash
+                                 : desc.dsBytecode ? desc.dsBytecodeHash : desc.vsBytecodeHash;
+    const dxbc::Signature* psInputs = shaderSignature(desc.psBytecode, desc.psBytecodeSize, desc.psBytecodeHash, false);
+    const dxbc::Signature* lastOutputs = shaderSignature(lastStageCode, lastStageSize, lastStageHash, true);
+    if (psInputs && lastOutputs) {
       const uint32_t stream = desc.gsBytecode && desc.rasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM
         ? desc.rasterizedStream : 0u;
-      dxbc::Signature linked = psInputs;
+      dxbc::Signature linked = *psInputs;
       bool changed = false;
       std::vector<dxbc::SignatureElement> constantOutputs;
       for (auto& input : linked.elements) {
@@ -4675,7 +4713,7 @@ namespace dxup::d3d12 {
           continue;
         const dxbc::SignatureElement* source = nullptr;
         bool registerWritten = false;
-        for (const auto& output : lastOutputs.elements) {
+        for (const auto& output : lastOutputs->elements) {
           registerWritten |= output.stream == stream && output.reg == input.reg;
           if (!source && output.stream == stream && output.reg == input.reg && (output.mask & input.mask))
             source = &output;
@@ -4876,12 +4914,13 @@ namespace dxup::d3d12 {
     // Vertex shader inputs the input layout lacks read (0, 0, 0, 1) in
     // D3D11; D3D12 refuses such pipelines. They read a vertex buffer slot
     // the layout leaves free, which the context keeps unbound for them.
-    dxbc::Signature vsInputs;
-    if (desc.vsBytecode && dxbc::readSignature(desc.vsBytecode, desc.vsBytecodeSize, false, vsInputs)) {
+    const dxbc::Signature* vsInputs = shaderSignature(desc.vsBytecode, desc.vsBytecodeSize, desc.vsBytecodeHash,
+                                                      false);
+    if (vsInputs) {
       uint32_t usedSlots = 0;
       for (const auto& element : inputElements)
         usedSlots |= 1u << (element.InputSlot & 31);
-      for (const auto& input : vsInputs.elements) {
+      for (const auto& input : vsInputs->elements) {
         if (input.systemValue != 0)
           continue;
         bool provided = false;
@@ -5168,7 +5207,7 @@ namespace dxup::d3d12 {
         layoutText += item;
       }
       logMessage(LogLevel::Error, "  layout:%s", layoutText.c_str());
-      logMessage(LogLevel::Error, "  vs inputs:%s", describe(vsInputs).c_str());
+      logMessage(LogLevel::Error, "  vs inputs:%s", vsInputs ? describe(*vsInputs).c_str() : "");
       dxbc::Signature psInputs, lastOutputs;
       const void* lastStageCode = desc.gsBytecode ? desc.gsBytecode : desc.dsBytecode ? desc.dsBytecode : desc.vsBytecode;
       const size_t lastStageSize = desc.gsBytecode ? desc.gsBytecodeSize : desc.dsBytecode ? desc.dsBytecodeSize : desc.vsBytecodeSize;

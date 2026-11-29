@@ -1591,6 +1591,18 @@ namespace dxup::d3d12 {
       }
     };
     std::shared_ptr<const PatchedStages> patchedStages(const GraphicsPipelineDesc& desc);
+    // A code's signature, read once: readSignature allocates a string per
+    // element, and every new pipeline reads its vertex shader's inputs, the
+    // rewrites and the warm-ups their stages' again.
+    struct SignatureSlot {
+      dxbc::Signature input, output;
+      bool inputRead = false, inputOk = false;
+      bool outputRead = false, outputOk = false;
+    };
+    // Null when the code has no such signature (or none readable).
+    const dxbc::Signature* shaderSignature(const void* code, size_t size, uint64_t hash, bool output);
+    std::mutex m_signatureMutex;
+    std::unordered_map<uint64_t, SignatureSlot> m_signatures;
     // The shaders this device made, by bytecode hash and size, while they
     // live: pipeline descriptions queued for a compiler thread keep the
     // shader their code belongs to instead of copying the code.
@@ -1712,8 +1724,8 @@ namespace dxup::d3d12 {
     // Warms the stage (perPixel; a pixel shader's per-sample variant too when
     // supersampling may run it: perSample).
     void warmShaderStage(const std::shared_ptr<D3D12BackendShader>& shader, bool perPixel = true, bool perSample = true);
-    void compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint32_t pixelShaderTraits,
-                           bool perPixel, bool perSample);
+    void compileStageProbe(ShaderStage stage, const uint8_t* code, size_t codeSize, uint64_t hash,
+                           uint32_t pixelShaderTraits, bool perPixel, bool perSample);
     // Copies, not the compiler's blobs: those count references without
     // atomics, and the compiler threads share these.
     using ProbeBytecode = std::shared_ptr<const std::vector<uint8_t>>;
