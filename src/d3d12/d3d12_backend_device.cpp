@@ -6251,13 +6251,19 @@ namespace dxup::d3d12 {
           break;
       }
       {
-        // Out of the list before the read: a pipeline compiling meanwhile
-        // reads the file itself instead of waiting for this one, and a key
-        // preferred twice is claimed once.
+        // A pipeline may have taken it meanwhile: it read the file itself.
         std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
-        if (!m_psoDiskFiles.erase(hash))
+        if (!m_psoDiskFiles.count(hash))
           continue;
       }
+      const size_t left = kPrefetchBudget - bytes;
+      // What the budget has left, before the read: a blob larger than that is
+      // not read at all (a 32-bit build has 8 MB, and a blob another build
+      // left behind may be larger than this process can hold).
+      WIN32_FILE_ATTRIBUTE_DATA attributes = {};
+      if (!GetFileAttributesExW(psoDiskPath(hash).c_str(), GetFileExInfoStandard, &attributes)
+       || attributes.nFileSizeHigh || attributes.nFileSizeLow > left)
+        continue;
       std::vector<uint8_t> blob;
       if (!readPsoFile(psoDiskPath(hash), blob))
         continue;
@@ -6265,9 +6271,17 @@ namespace dxup::d3d12 {
         DeleteFileW(psoDiskPath(hash).c_str());
         continue;
       }
+      // It grew since, or the budget is not what it was: listed, not read
+      // ahead, which costs its pipeline the inline read and nothing else.
+      if (blob.size() > left)
+        continue;
+      // Under one lock, and the entry only once the blob is in memory: a
+      // pipeline finds it in one container or the other, never in neither.
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      if (!m_psoDiskFiles.erase(hash))
+        continue;
       bytes += blob.size();
       blobs++;
-      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
       m_psoDiskBlobs.emplace(hash, std::move(blob));
     }
     if (blobs)
