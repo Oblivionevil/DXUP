@@ -27,9 +27,31 @@ namespace dxup::d3d12 {
   constexpr uint32_t kMaxRenderTargets    = 8;
   constexpr uint32_t kMaxViewports        = 16;
   constexpr uint32_t kMaxQueriesPerHeap   = 4096;
-  // Applications flush several times a frame: enough allocators that a
-  // reused one belongs to an earlier frame.
-  constexpr uint32_t kCommandAllocatorRingSize = 8;
+  // Submissions are not one a frame, and the ones that matter here happen
+  // while the GPU is behind. A descriptor partition switch submits the open
+  // list when the partition it moves to is still in it, and then waits for
+  // that partition's fence: the stall this ring keeps off the recording
+  // thread. A sampler heap filled halfway, a fence waited for whose work is
+  // still being recorded (Map, a query result), the occlusion queries a pass
+  // change ends while the GPU is busy, the pending uploads past
+  // kPendingUploadFlushThreshold and a staging readback submit the list too,
+  // as does a present. kDrawOpsFlushThreshold draws is the one draw-count
+  // rule that always submits, and 8192 of them rarely accumulate in one list;
+  // the draw-count branch of submitIfGpuIdle submits only once the GPU has
+  // completed everything, so that one cannot deepen the ring, though its
+  // staging branch submits without waiting, once a frame. Each submission
+  // takes the next allocator, and resetCommandList hands one back only once
+  // the GPU ran the list that last used it: with 8, a busy frame came round
+  // to an allocator the GPU was still on and waited mid-frame. 24 keep a
+  // reused allocator an earlier frame's.
+  //
+  // A 32-bit process keeps 8: the upload scratch there is address space, and
+  // the ring cannot grow without either raising that budget by as much as it
+  // grows or shrinking the slot, which is also the size a large update is cut
+  // into, so a smaller slot multiplies the submissions one update makes (an
+  // 8 MB update is 4 pieces and 3 submissions at 2 MB, 13 and 12 at a quarter
+  // of that).
+  constexpr uint32_t kCommandAllocatorRingSize = sizeof(void*) == 4 ? 8u : 24u;
   // Shader-visible descriptor heaps are split into partitions that are
   // filled one after the other across submissions.
   constexpr uint32_t kDescriptorPartitionCount = 3;
@@ -71,11 +93,16 @@ namespace dxup::d3d12 {
   // Upload buffers a command list may collect before it is submitted (less
   // in a 32-bit process: their memory is address space).
   constexpr uint64_t kPendingUploadFlushThreshold = (sizeof(void*) == 4 ? 32ull : 128ull) * 1024ull * 1024ull;
-  // The upload ring's slot per command allocator: 8 MB each keeps the ring
-  // at the memory three 16 MB slots took; larger requests grow their slot.
-  // 2 MB in a 32-bit process, where upload memory is address space, and a
-  // grown slot goes back to that once its allocator comes round again.
-  constexpr uint64_t kDefaultUploadScratchCapacity = (sizeof(void*) == 4 ? 2ull : 8ull) * 1024ull * 1024ull;
+  // The upload ring's slot per command allocator: 2 MB, which a large update
+  // in a 32-bit process is also cut into, so the ring multiplies it and the
+  // two are chosen together. 24 slots come to 48 MB where the 8 slots of 8 MB
+  // they replace came to 64, and the 8 slots a 32-bit process keeps stay the
+  // 16 MB of address space they were. A slot is made when it is first used
+  // and holds what the updates between two submissions add up to, which for
+  // an interval of draws rarely reaches a megabyte; a request larger than it
+  // grows it, and in a 32-bit process a grown slot goes back to this once its
+  // allocator comes round again.
+  constexpr uint64_t kDefaultUploadScratchCapacity = 2ull * 1024ull * 1024ull;
 
   // ============================================================
   // D3D12 Backend Context
@@ -506,7 +533,22 @@ namespace dxup::d3d12 {
       m_hoistHere = false;
     }
     bool m_hoistHere = false;
-    std::vector<ID3D12Resource*> m_hoistBound;
+    // What the draw or dispatch after a batch has bound: it keeps the states
+    // it asked for, so the learned transitions that would move those are left
+    // out. Sorted and binary-searched, that cost a sort of every bound slot
+    // per batch, and m_srvBindingEnd only grows across a frame. Built in a
+    // pass and answered in a probe, and nothing can be left stale.
+    struct HoistBoundSlot {
+      ID3D12Resource* resource = nullptr;
+      bool            occupied = false;
+    };
+    std::vector<HoistBoundSlot> m_hoistBoundSet;
+    // The slots in use, so that clearing it costs the bound resources.
+    std::vector<uint32_t> m_hoistBoundUsed;
+    void resetHoistBound(size_t boundCount);
+    void growHoistBound();
+    void addHoistBound(ID3D12Resource* resource);
+    bool isHoistBound(ID3D12Resource* resource) const;
     // GPU profiler: why the batch before had no learned transitions to add.
     const char* m_hoistAnchorNote = nullptr;
     std::vector<ID3D12Resource*> m_hoistSkipped;
@@ -739,7 +781,38 @@ namespace dxup::d3d12 {
     // flushBarriers' batches when a resource has several transitions.
     std::vector<D3D12_RESOURCE_BARRIER> m_barrierBatch;
     std::vector<std::pair<ID3D12Resource*, UINT>> m_barrierBatchResources;
-    void foldPendingBarriers();
+    // Both folding a batch and telling whether it can go in one
+    // ResourceBarrier call ask, for every barrier, which one before it last
+    // transitioned the same subresource: scanning the batch backwards per
+    // barrier is quadratic, and a render target bind leaves 64 and more
+    // pending. One open-addressing table answers it in a pass.
+    //
+    // A subresource's key holds its last transition. A resource's key holds
+    // the last whole-resource transition, the last transition of any of its
+    // subresources, and its last UAV barrier: a whole-resource transition
+    // folds only with the last transition of the resource and a subresource's
+    // only with one of its own or a whole one, so the two chains stay apart
+    // while the union is what a whole one meets first.
+    struct PendingBarrierKey {
+      ID3D12Resource* resource    = nullptr;
+      uint32_t        subresource = 0;   // a subresource, or kWholeResourceKey
+      uint32_t        foldIndex   = 0;   // + 1 the last transition of it that is still pending
+      uint32_t        anyIndex    = 0;   // kWholeResourceKey: + 1 that of any subresource
+      uint32_t        uavIndex    = 0;   // kWholeResourceKey: + 1 the resource's last UAV barrier
+      bool            occupied    = false;
+    };
+    static constexpr uint32_t kWholeResourceKey = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    std::vector<PendingBarrierKey> m_pendingBarrierKeys;
+    // The slots in use, so that clearing it costs the keys, not the table.
+    std::vector<uint32_t> m_pendingBarrierKeySlots;
+    // What the key of each pending barrier held before it, restored when a
+    // chain folds back onto where it started and takes both its barriers
+    // with it: the scans then reach the barrier before them.
+    std::vector<uint32_t> m_pendingBarrierFoldBefore, m_pendingBarrierAnyBefore;
+    PendingBarrierKey& pendingBarrierKey(ID3D12Resource* resource, uint32_t subresource);
+    void resetPendingBarrierKeys(size_t barrierCount);
+    bool foldPendingBarriers();
+    bool pendingBarriersRepeatTransitions();
     // The reflected limits of the bound shader of a stage; null without one.
     const ShaderResourceLimits* activeResourceLimits(uint32_t stageIdx) const {
       if (m_isComputePipeline)

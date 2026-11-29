@@ -1322,8 +1322,18 @@ namespace dxup::d3d12 {
       m_cmdList->RSSetViewports(m_trackedViewportCount, m_trackedViewports);
     if (m_trackedScissorCount)
       m_cmdList->RSSetScissorRects(m_trackedScissorCount, m_trackedScissors);
-    if (m_trackedTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
-      m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
+    // The topology whatever it is, undefined included: a pass sets a triangle
+    // list, and what the setters compare against has to be what the list
+    // holds. The stencil reference for the same reason (the stencil pass sets
+    // one), and the blend factor so that a pass which starts setting one
+    // cannot leave it behind.
+    //
+    // The command list directly rather than the setters: they compare against
+    // the tracked value and skip a match, which is right everywhere else and
+    // wrong here, where the list holds what the pass set instead.
+    m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
+    m_cmdList->OMSetStencilRef(m_trackedStencilRef);
+    m_cmdList->OMSetBlendFactor(m_trackedBlendFactor);
     // The pass's root signature dropped the application's root arguments.
     // The tracked root signature stays: a draw with the same pipeline binds
     // nothing, and a command list reset sets the tracked one again (a
@@ -3020,6 +3030,12 @@ namespace dxup::d3d12 {
     // list and would keep the previous viewports: an empty one instead.
     if (!count)
       count = 1;
+    // The tracked viewports are on the command list: a reset, a flush and a
+    // pass of DXUP's own set them again from here. Rasterizer state changes
+    // resend the same ones.
+    if (count == m_trackedViewportCount
+     && !std::memcmp(m_trackedViewports, d3d12Viewports, count * sizeof(D3D12_VIEWPORT)))
+      return;
     m_trackedViewportCount = count;
     std::memcpy(m_trackedViewports, d3d12Viewports, count * sizeof(D3D12_VIEWPORT));
     m_cmdList->RSSetViewports(count, d3d12Viewports);
@@ -3066,6 +3082,10 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::setStencilRef(uint32_t ref) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
+    // The tracked reference is what a reset, a flush and a pass of DXUP's own
+    // set on the command list again.
+    if (ref == m_trackedStencilRef)
+      return;
     m_trackedStencilRef = ref;
     m_cmdList->OMSetStencilRef(ref);
 #endif
@@ -3074,6 +3094,9 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::setBlendFactor(const float factor[4]) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
+    // As the stencil reference: sent again from the tracked value.
+    if (!std::memcmp(m_trackedBlendFactor, factor, sizeof(float) * 4))
+      return;
     std::memcpy(m_trackedBlendFactor, factor, sizeof(float) * 4);
     m_cmdList->OMSetBlendFactor(factor);
 #endif
@@ -3104,6 +3127,10 @@ namespace dxup::d3d12 {
         default:                                 d3dTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED; break;
       }
     }
+    // As the stencil reference: sent again from the tracked value, and
+    // undefined is what a fresh list holds.
+    if (d3dTopology == m_trackedTopology)
+      return;
     m_trackedTopology = d3dTopology;
     m_cmdList->IASetPrimitiveTopology(d3dTopology);
 #endif
@@ -4462,6 +4489,74 @@ namespace dxup::d3d12 {
     m_accessTracker.commit(!compute);
   }
 
+  void D3D12BackendContext::resetHoistBound(size_t boundCount) {
+    for (const uint32_t slot : m_hoistBoundUsed)
+      m_hoistBoundSet[slot].occupied = false;
+    m_hoistBoundUsed.clear();
+    // A slot per resource added, at most half of them in use: the probe stays
+    // short, and the table is a power of two that only grows.
+    size_t capacity = 64;
+    while (capacity < boundCount * 2)
+      capacity <<= 1;
+    if (m_hoistBoundSet.size() < capacity)
+      m_hoistBoundSet.resize(capacity);
+  }
+
+  void D3D12BackendContext::growHoistBound() {
+    std::vector<HoistBoundSlot> grown(m_hoistBoundSet.size() * 2);
+    const size_t mask = grown.size() - 1;
+    m_hoistBoundUsed.clear();
+    for (const HoistBoundSlot& entry : m_hoistBoundSet) {
+      if (!entry.occupied)
+        continue;
+      size_t slot = (reinterpret_cast<uintptr_t>(entry.resource) >> 4) & mask;
+      while (grown[slot].occupied)
+        slot = (slot + 1) & mask;
+      grown[slot] = entry;
+      m_hoistBoundUsed.push_back(static_cast<uint32_t>(slot));
+    }
+    m_hoistBoundSet = std::move(grown);
+  }
+
+  void D3D12BackendContext::addHoistBound(ID3D12Resource* resource) {
+    // resetHoistBound sizes the table for everything the batch adds; a caller
+    // that adds more grows it instead of probing on for a free slot forever.
+    if (m_hoistBoundSet.empty())
+      m_hoistBoundSet.resize(64);
+    else if (m_hoistBoundUsed.size() * 2 >= m_hoistBoundSet.size())
+      growHoistBound();
+    const size_t mask = m_hoistBoundSet.size() - 1;
+    size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) & mask;
+    for (;;) {
+      HoistBoundSlot& entry = m_hoistBoundSet[slot];
+      if (!entry.occupied) {
+        entry.occupied = true;
+        entry.resource = resource;
+        m_hoistBoundUsed.push_back(static_cast<uint32_t>(slot));
+        return;
+      }
+      if (entry.resource == resource)
+        return;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  bool D3D12BackendContext::isHoistBound(ID3D12Resource* resource) const {
+    // No table: nothing was bound, which is what an empty sorted list said.
+    if (m_hoistBoundSet.empty())
+      return false;
+    const size_t mask = m_hoistBoundSet.size() - 1;
+    size_t slot = (reinterpret_cast<uintptr_t>(resource) >> 4) & mask;
+    for (;;) {
+      const HoistBoundSlot& entry = m_hoistBoundSet[slot];
+      if (!entry.occupied)
+        return false;
+      if (entry.resource == resource)
+        return true;
+      slot = (slot + 1) & mask;
+    }
+  }
+
   uint64_t D3D12BackendContext::barrierBatchSignature() const {
     uint64_t hash = 1469598103934665603ull;
     auto mix = [&](uint64_t value) {
@@ -4538,27 +4633,33 @@ namespace dxup::d3d12 {
       if (it != m_hoistPlan.end()) {
         // Untouched: what this batch transitions and what the draw or
         // dispatch after it has bound keep the states it needs.
-        std::vector<ID3D12Resource*>& bound = m_hoistBound;
-        bound.clear();
         if (profiling)
           m_hoistSkipped.clear();
+        size_t boundCount = m_currentRenderTargetCount + 1;
         for (const auto& b : m_pendingBarriers) {
           if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
-            bound.push_back(b.Transition.pResource);
+            boundCount++;
+        }
+        for (uint32_t stage = 0; stage < kShaderStages; stage++)
+          boundCount += (std::min)(m_srvBindingEnd[stage], uint32_t(kMaxShaderResources))
+                      + (std::min)(m_uavBindingEnd[stage], uint32_t(kMaxUAVs));
+        resetHoistBound(boundCount);
+        for (const auto& b : m_pendingBarriers) {
+          if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+            addHoistBound(b.Transition.pResource);
         }
         for (uint32_t i = 0; i < m_currentRenderTargetCount; i++)
-          bound.push_back(m_currentRenderTargetResources[i]);
-        bound.push_back(m_currentDepthStencilResource);
+          addHoistBound(m_currentRenderTargetResources[i]);
+        addHoistBound(m_currentDepthStencilResource);
         for (uint32_t stage = 0; stage < kShaderStages; stage++) {
           for (uint32_t slot = 0; slot < m_srvBindingEnd[stage] && slot < kMaxShaderResources; slot++)
-            bound.push_back(m_currentSrvResources[stage][slot]);
+            addHoistBound(m_currentSrvResources[stage][slot]);
           for (uint32_t slot = 0; slot < m_uavBindingEnd[stage] && slot < kMaxUAVs; slot++)
-            bound.push_back(m_currentUavResources[stage][slot]);
+            addHoistBound(m_currentUavResources[stage][slot]);
         }
-        std::sort(bound.begin(), bound.end());
         for (const HoistEntry& entry : it->second) {
           auto image = entry.image.lock();
-          if (!image || std::binary_search(bound.begin(), bound.end(), image->getResource())) {
+          if (!image || isHoistBound(image->getResource())) {
             if (image && profiling)
               m_hoistSkipped.push_back(image->getResource());
             continue;
@@ -9357,8 +9458,7 @@ namespace dxup::d3d12 {
     }
     resumePredication(paused);
 
-    // Give the application its state back.
-    m_cmdList->OMSetStencilRef(m_trackedStencilRef);
+    // Give the application its state back (the stencil reference too).
     restoreAfterInternalPass();
     m_copyOpsSinceFlush++;
 #else
@@ -9826,46 +9926,198 @@ namespace dxup::d3d12 {
     }
   }
 
-  void D3D12BackendContext::foldPendingBarriers() {
-    auto& barriers = m_pendingBarriers;
-    for (size_t i = 1; i < barriers.size(); i++) {
-      auto& barrier = barriers[i];
-      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE)
+  D3D12BackendContext::PendingBarrierKey& D3D12BackendContext::pendingBarrierKey(
+      ID3D12Resource* resource,
+      uint32_t        subresource) {
+    const size_t mask = m_pendingBarrierKeys.size() - 1;
+    size_t slot = ((reinterpret_cast<uintptr_t>(resource) >> 4)
+      ^ (static_cast<uintptr_t>(subresource) * 0x9E3779B1u)) & mask;
+    for (;;) {
+      PendingBarrierKey& key = m_pendingBarrierKeys[slot];
+      if (!key.occupied) {
+        key.occupied    = true;
+        key.resource    = resource;
+        key.subresource = subresource;
+        key.foldIndex   = 0;
+        key.anyIndex    = 0;
+        key.uavIndex    = 0;
+        m_pendingBarrierKeySlots.push_back(static_cast<uint32_t>(slot));
+        return key;
+      }
+      if (key.resource == resource && key.subresource == subresource)
+        return key;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  void D3D12BackendContext::resetPendingBarrierKeys(size_t barrierCount) {
+    for (const uint32_t slot : m_pendingBarrierKeySlots)
+      m_pendingBarrierKeys[slot].occupied = false;
+    m_pendingBarrierKeySlots.clear();
+    // At most two keys a barrier, its subresource's and its resource's, and
+    // at most two thirds of the table in use keeps the probe short. The table
+    // is a power of two and only grows, as does what the keys replaced.
+    size_t capacity = 64;
+    while (capacity < barrierCount * 3)
+      capacity <<= 1;
+    if (m_pendingBarrierKeys.size() < capacity)
+      m_pendingBarrierKeys.resize(capacity);
+    if (m_pendingBarrierFoldBefore.size() < barrierCount) {
+      m_pendingBarrierFoldBefore.resize(barrierCount);
+      m_pendingBarrierAnyBefore.resize(barrierCount);
+    }
+  }
+
+  // D3D12 takes one transition per subresource in a ResourceBarrier call, and
+  // a whole-resource one covers every subresource of its resource.
+  bool D3D12BackendContext::pendingBarriersRepeatTransitions() {
+    const size_t count = m_pendingBarriers.size();
+    resetPendingBarrierKeys(count);
+    bool repeats = false;
+    for (size_t i = 0; i < count; i++) {
+      const D3D12_RESOURCE_BARRIER& barrier = m_pendingBarriers[i];
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
         continue;
-      ID3D12Resource* resource = barrier.Transition.pResource;
-      // The latest barrier before it that concerns the same resource.
-      for (size_t j = i; j-- > 0;) {
-        auto& earlier = barriers[j];
-        if (earlier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
-          if (!earlier.UAV.pResource || earlier.UAV.pResource == resource)
-            break;
-          continue;
+      const uint32_t subresource = barrier.Transition.Subresource;
+      if (barrier.Transition.StateBefore == barrier.Transition.StateAfter)
+        return true;
+      PendingBarrierKey& resourceKey = pendingBarrierKey(barrier.Transition.pResource, kWholeResourceKey);
+      PendingBarrierKey& exact = subresource == kWholeResourceKey
+        ? resourceKey
+        : pendingBarrierKey(barrier.Transition.pResource, subresource);
+      repeats |= subresource == kWholeResourceKey
+        ? resourceKey.anyIndex != 0
+        : (exact.foldIndex != 0 || resourceKey.foldIndex != 0);
+      exact.foldIndex = static_cast<uint32_t>(i) + 1;
+      resourceKey.anyIndex = static_cast<uint32_t>(i) + 1;
+    }
+    return repeats;
+  }
+
+  // Transitions of one subresource that follow each other fold into one:
+  // A->B then B->C becomes A->C, and A->A goes away. Every GPU command
+  // flushes the pending barriers first, so nothing in between needed B.
+  // Typical: a buffer block updated twice before the next draw.
+  //
+  // Returns whether two of what is left transition one subresource, which
+  // then does not go in a single ResourceBarrier call.
+  bool D3D12BackendContext::foldPendingBarriers() {
+    auto& barriers = m_pendingBarriers;
+    const size_t count = barriers.size();
+    resetPendingBarrierKeys(count);
+    std::vector<uint32_t>& foldBefore = m_pendingBarrierFoldBefore;
+    std::vector<uint32_t>& anyBefore = m_pendingBarrierAnyBefore;
+
+    bool repeats = false;
+    // A chain that folded back onto where it started erased a barrier an
+    // earlier one had already met: what is left of those repeats is settled
+    // by walking the batch once more below.
+    bool cancelled = false;
+    // The barrier after which nothing folds any more: a UAV barrier on a
+    // resource voids the folds of that resource, one on no resource, and a
+    // barrier that is not a transition at all (an aliasing one), every fold
+    // before it.
+    uint32_t limit = 0;
+
+    for (size_t i = 0; i < count; i++) {
+      D3D12_RESOURCE_BARRIER& barrier = barriers[i];
+      const uint32_t index = static_cast<uint32_t>(i) + 1;
+
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+        if (barrier.UAV.pResource)
+          pendingBarrierKey(barrier.UAV.pResource, kWholeResourceKey).uavIndex = index;
+        else
+          limit = index;
+        continue;
+      }
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        limit = index;
+        continue;
+      }
+      // A no-op goes, whatever its flags, and no scan sees it.
+      if (barrier.Transition.StateBefore == barrier.Transition.StateAfter)
+        continue;
+
+      ID3D12Resource* const resource = barrier.Transition.pResource;
+      const uint32_t subresource = barrier.Transition.Subresource;
+      PendingBarrierKey& resourceKey = pendingBarrierKey(resource, kWholeResourceKey);
+      PendingBarrierKey& exact = subresource == kWholeResourceKey
+        ? resourceKey
+        : pendingBarrierKey(resource, subresource);
+      const uint32_t foldLimit = limit > resourceKey.uavIndex ? limit : resourceKey.uavIndex;
+
+      // What the backwards scan stops at. A whole-resource transition folds
+      // with the last transition of its resource whatever that one's
+      // subresource, and only if it was whole itself; a subresource's with
+      // its own or with a whole one, the later of the two. Transitions of
+      // other subresources are passed over, except in front of a whole one.
+      uint32_t hit = 0;
+      bool hitFolds = false;
+      if (subresource == kWholeResourceKey) {
+        if (resourceKey.anyIndex > foldLimit) {
+          hit = resourceKey.anyIndex;
+          hitFolds = barriers[hit - 1].Transition.Subresource == kWholeResourceKey;
         }
-        if (earlier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
-          break;
-        // Folded away already (or a no-op from the start).
-        if (earlier.Transition.pResource != resource
-         || earlier.Transition.StateBefore == earlier.Transition.StateAfter)
-          continue;
-        if (earlier.Transition.Subresource != barrier.Transition.Subresource) {
-          // Whole-resource and single-subresource transitions stay apart.
-          if (earlier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
-           || barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-            break;
-          continue;
-        }
+      } else {
+        const uint32_t ownHit = exact.foldIndex > foldLimit ? exact.foldIndex : 0;
+        const uint32_t wholeHit = resourceKey.foldIndex > foldLimit ? resourceKey.foldIndex : 0;
+        hit = ownHit > wholeHit ? ownHit : wholeHit;
+        hitFolds = ownHit > wholeHit;
+      }
+
+      if (barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE && hitFolds) {
+        D3D12_RESOURCE_BARRIER& earlier = barriers[hit - 1];
         if (earlier.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE
          && earlier.Transition.StateAfter == barrier.Transition.StateBefore) {
+          // A->B and then B->C are A->C: the second barrier goes.
           earlier.Transition.StateAfter = barrier.Transition.StateAfter;
           barrier.Transition.StateBefore = barrier.Transition.StateAfter;
+          if (earlier.Transition.StateBefore == earlier.Transition.StateAfter) {
+            // The chain folded back onto where it started and takes its first
+            // barrier with it too: the keys hold what it showed before, unless
+            // a transition of another subresource of the resource came in
+            // between, which is the newer one for the resource and is what a
+            // whole-resource scan would stop at.
+            const uint32_t foldBeforeHit = foldBefore[hit - 1];
+            const uint32_t anyBeforeHit = anyBefore[hit - 1];
+            if (exact.foldIndex == hit)
+              exact.foldIndex = foldBeforeHit;
+            if (resourceKey.anyIndex == hit)
+              resourceKey.anyIndex = anyBeforeHit;
+            // What the barriers before this one would put back must lead to a
+            // barrier that is still there: one that named this one would put a
+            // scan back on an index that is about to be erased.
+            for (size_t k = 0; k < i; k++) {
+              if (foldBefore[k] == hit)
+                foldBefore[k] = foldBeforeHit;
+              if (anyBefore[k] == hit)
+                anyBefore[k] = anyBeforeHit;
+            }
+            cancelled = true;
+          }
+          continue;
         }
-        break;
       }
+
+      // It stays: what the next transition of its subresource, and of its
+      // resource, meets first. Two of them then transition one subresource,
+      // which a single ResourceBarrier call does not take.
+      repeats |= subresource == kWholeResourceKey
+        ? resourceKey.anyIndex != 0
+        : (exact.foldIndex != 0 || resourceKey.foldIndex != 0);
+      foldBefore[i] = exact.foldIndex;
+      anyBefore[i] = resourceKey.anyIndex;
+      exact.foldIndex = index;
+      resourceKey.anyIndex = index;
     }
+
     barriers.erase(std::remove_if(barriers.begin(), barriers.end(), [](const D3D12_RESOURCE_BARRIER& barrier) {
       return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
           && barrier.Transition.StateBefore == barrier.Transition.StateAfter;
     }), barriers.end());
+    if (cancelled)
+      return pendingBarriersRepeatTransitions();
+    return repeats;
   }
 
   void D3D12BackendContext::flushBarriers() {
@@ -9916,42 +10168,28 @@ namespace dxup::d3d12 {
     // Transitions of one subresource that follow each other fold into one:
     // A->B then B->C becomes A->C, and A->A goes away. Every GPU command
     // flushes the pending barriers first, so nothing in between needed B.
-    // Typical: a buffer block updated twice before the next draw.
+    // Typical: a buffer block updated twice before the next draw. The fold
+    // also tells whether two barriers still transition one subresource, which
+    // D3D12 does not take in a single call.
+    bool canSubmitDirectly = true;
     if (m_pendingBarriers.size() > 1)
-      foldPendingBarriers();
+      canSubmitDirectly = !foldPendingBarriers();
+    else if (!m_pendingBarriers.empty()) {
+      const auto& barrier = m_pendingBarriers.front();
+      canSubmitDirectly = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+        || barrier.Transition.StateBefore != barrier.Transition.StateAfter;
+    }
     if (m_pendingBarriers.empty())
       return;
+    const size_t foldedCount = m_pendingBarriers.size();
     if (!m_copyOnly && (accessTracking() || !m_hoistPlan.empty()))
       handleBarrierBatch();
     if (m_pendingBarriers.empty())
       return;
-
-    // Most barrier flushes contain only unique transitions and can be submitted
-    // directly from the retained pending vector. Avoid allocating and copying
-    // two temporary vectors on that common draw/copy hot path.
-    bool canSubmitDirectly = true;
-    for (size_t i = 0; i < m_pendingBarriers.size() && canSubmitDirectly; i++) {
-      const auto& barrier = m_pendingBarriers[i];
-      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
-        continue;
-      if (barrier.Transition.StateBefore == barrier.Transition.StateAfter) {
-        canSubmitDirectly = false;
-        break;
-      }
-
-      for (size_t j = 0; j < i; j++) {
-        const auto& previous = m_pendingBarriers[j];
-        if (previous.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
-         || previous.Transition.pResource != barrier.Transition.pResource)
-          continue;
-        if (previous.Transition.Subresource == barrier.Transition.Subresource
-         || previous.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
-         || barrier.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
-          canSubmitDirectly = false;
-          break;
-        }
-      }
-    }
+    // A hoisted transition chains with what the batch already holds for its
+    // subresource: the fold above did not see those.
+    if (m_pendingBarriers.size() != foldedCount)
+      canSubmitDirectly = !pendingBarriersRepeatTransitions();
 
     if (canSubmitDirectly) {
       DXUP_RECENT_OP("ResourceBarrier count=%u", static_cast<uint32_t>(m_pendingBarriers.size()));
