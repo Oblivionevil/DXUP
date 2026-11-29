@@ -54,18 +54,115 @@ namespace dxup {
     }
   }
 
-  inline uint64_t hashShaderBytecode(const void* bytecode, size_t bytecodeSize) {
-    if (!bytecode || !bytecodeSize)
-      return 0ull;
+  // Keys of the device's state object caches: the description copied
+  // field by field into zeroed memory, so that padding bytes compare equal,
+  // then compared and hashed as 32-bit words.
+  template<typename Desc>
+  struct StateCacheKey {
+    static_assert(sizeof(Desc) % 4 == 0, "descriptions consist of 32-bit words");
+    Desc desc;
+    StateCacheKey() { std::memset(&desc, 0, sizeof(desc)); }
+    bool operator==(const StateCacheKey& other) const { return !std::memcmp(&desc, &other.desc, sizeof(desc)); }
+  };
 
-    uint64_t hash = 1469598103934665603ull;
-    const auto* bytes = static_cast<const uint8_t*>(bytecode);
-    for (size_t i = 0; i < bytecodeSize; i++) {
-      hash ^= static_cast<uint64_t>(bytes[i]);
-      hash = fnv64Multiply(hash);
+  struct StateCacheKeyHash {
+    template<typename Desc>
+    size_t operator()(const StateCacheKey<Desc>& key) const {
+      uint32_t words[sizeof(Desc) / 4];
+      std::memcpy(words, &key.desc, sizeof(words));
+      uint64_t hash = 1469598103934665603ull;
+      for (uint32_t word : words) {
+        hash ^= word;
+        hash = fnv64Multiply(hash);
+      }
+      return size_t(hash ^ (hash >> 32));
     }
-    return hash;
+  };
+
+  inline StateCacheKey<D3D11_BLEND_DESC1> blendStateKey(const D3D11_BLEND_DESC1& desc) {
+    StateCacheKey<D3D11_BLEND_DESC1> key;
+    key.desc.AlphaToCoverageEnable  = desc.AlphaToCoverageEnable;
+    key.desc.IndependentBlendEnable = desc.IndependentBlendEnable;
+    for (int i = 0; i < 8; i++) {
+      const auto& from = desc.RenderTarget[i];
+      auto& to = key.desc.RenderTarget[i];
+      to.BlendEnable           = from.BlendEnable;
+      to.LogicOpEnable         = from.LogicOpEnable;
+      to.SrcBlend              = from.SrcBlend;
+      to.DestBlend             = from.DestBlend;
+      to.BlendOp               = from.BlendOp;
+      to.SrcBlendAlpha         = from.SrcBlendAlpha;
+      to.DestBlendAlpha        = from.DestBlendAlpha;
+      to.BlendOpAlpha          = from.BlendOpAlpha;
+      to.LogicOp               = from.LogicOp;
+      to.RenderTargetWriteMask = from.RenderTargetWriteMask;
+    }
+    return key;
   }
+
+  inline StateCacheKey<D3D11_DEPTH_STENCIL_DESC> depthStencilStateKey(const D3D11_DEPTH_STENCIL_DESC& desc) {
+    StateCacheKey<D3D11_DEPTH_STENCIL_DESC> key;
+    key.desc.DepthEnable      = desc.DepthEnable;
+    key.desc.DepthWriteMask   = desc.DepthWriteMask;
+    key.desc.DepthFunc        = desc.DepthFunc;
+    key.desc.StencilEnable    = desc.StencilEnable;
+    key.desc.StencilReadMask  = desc.StencilReadMask;
+    key.desc.StencilWriteMask = desc.StencilWriteMask;
+    key.desc.FrontFace        = desc.FrontFace;
+    key.desc.BackFace         = desc.BackFace;
+    return key;
+  }
+
+  // The rasterizer description has no padding: ConservativeRaster and
+  // ForcedSampleCount are part of the key.
+  inline StateCacheKey<D3D11_RASTERIZER_DESC2> rasterizerStateKey(const D3D11_RASTERIZER_DESC1& desc,
+      D3D11_CONSERVATIVE_RASTERIZATION_MODE conservativeRaster) {
+    static_assert(sizeof(D3D11_RASTERIZER_DESC2) == sizeof(D3D11_RASTERIZER_DESC1) + 4, "layout");
+    StateCacheKey<D3D11_RASTERIZER_DESC2> key;
+    std::memcpy(&key.desc, &desc, sizeof(desc));
+    key.desc.ConservativeRaster = conservativeRaster;
+    return key;
+  }
+
+  inline StateCacheKey<D3D11_SAMPLER_DESC> samplerStateKey(const D3D11_SAMPLER_DESC& desc) {
+    StateCacheKey<D3D11_SAMPLER_DESC> key;
+    std::memcpy(&key.desc, &desc, sizeof(desc));
+    return key;
+  }
+
+  // State objects by description. As in D3D11, an identical description
+  // returns the object that exists for it; objects leave the cache when
+  // they are destroyed.
+  template<typename Object, typename Desc>
+  class StateObjectCache {
+  public:
+    using Key = StateCacheKey<Desc>;
+
+    std::mutex& mutex() { return m_mutex; }
+
+    // A new public reference to the object for the key, unless there is none
+    // or it is being destroyed. Called with the mutex held.
+    Object* find(const Key& key) {
+      auto it = m_objects.find(key);
+      return it != m_objects.end() && it->second->tryAddRefFromCache() ? it->second : nullptr;
+    }
+
+    // Called with the mutex held.
+    void insert(const Key& key, Object* object) { m_objects[key] = object; }
+
+    // From the destructor: only the object itself leaves, not one that
+    // replaced it while it was being destroyed.
+    void forget(const Key& key, Object* object) {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      auto it = m_objects.find(key);
+      if (it != m_objects.end() && it->second == object)
+        m_objects.erase(it);
+    }
+
+  private:
+    std::mutex                                          m_mutex;
+    std::unordered_map<Key, Object*, StateCacheKeyHash> m_objects;
+  };
 
   inline void appendStableHash(uint64_t& hash, const void* data, size_t size) {
     const auto* bytes = static_cast<const uint8_t*>(data);
@@ -1139,6 +1236,9 @@ namespace dxup {
 
     void STDMETHODCALLTYPE GetDevice(ID3D11Device** ppDevice) final;
 
+    // The device, without a reference.
+    D3D11Device* parentDevice() const { return m_device; }
+
     HRESULT STDMETHODCALLTYPE GetPrivateData(
         REFGUID guid, UINT* pDataSize, void* pData) final {
       return m_privateData.getData(guid, pDataSize, pData);
@@ -1146,28 +1246,51 @@ namespace dxup {
 
     HRESULT STDMETHODCALLTYPE SetPrivateData(
         REFGUID guid, UINT DataSize, const void* pData) final {
-      return m_privateData.setData(guid, DataSize, pData);
+      const HRESULT hr = m_privateData.setData(guid, DataSize, pData);
+      // The swap chain marker as a GetPrivateData of a UINT reads it: data
+      // of up to four bytes, not all of them 0.
+      if (IsEqualGUID(guid, kDxupSwapChainBufferGuid)) {
+        bool marked = false;
+        if (pData && DataSize <= sizeof(UINT)) {
+          for (UINT i = 0; i < DataSize; i++)
+            marked |= static_cast<const uint8_t*>(pData)[i] != 0;
+        }
+        swapChainMarkerChanged(marked);
+      }
+      return hr;
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(
         REFGUID guid, const IUnknown* pData) final {
-      return m_privateData.setInterface(guid, pData);
+      const HRESULT hr = m_privateData.setInterface(guid, pData);
+      // An interface reads as a pointer, which fits a UINT on 32-bit only.
+      if (IsEqualGUID(guid, kDxupSwapChainBufferGuid))
+        swapChainMarkerChanged(pData && sizeof(IUnknown*) <= sizeof(UINT));
+      return hr;
     }
 
   protected:
     static void acquireDevice(D3D11Device* device);
     static void releaseDevice(D3D11Device* device);
 
+    // kDxupSwapChainBufferGuid was set; 2D textures remember it.
+    virtual void swapChainMarkerChanged(bool marked) { (void)marked; }
+
     // Contexts on several threads change these on every bind: a cache line
     // of their own keeps that from evicting what is read with them.
     alignas(64) std::atomic<ULONG> m_refCount;
     std::atomic<ULONG> m_refPrivate;
-    // What binding reads (the backend object, a view's resource), on the
-    // cache line binding changes anyway: one cache miss per bound object.
-    std::atomic<void*> m_bindData[2] = {};
+    // What binding reads (the backend object, a view's resource and its
+    // backend image or buffer view), on the cache line binding changes
+    // anyway: one cache miss per bound object.
+    std::atomic<void*> m_bindData[3] = {};
     void setBindData(void* first, void* second) {
       m_bindData[0].store(first, std::memory_order_relaxed);
       m_bindData[1].store(second, std::memory_order_relaxed);
+    }
+    void setBindData(void* first, void* second, void* third) {
+      setBindData(first, second);
+      m_bindData[2].store(third, std::memory_order_relaxed);
     }
     void* bindData(int index) const { return m_bindData[index].load(std::memory_order_relaxed); }
     alignas(64) D3D11Device* m_device;
@@ -1428,13 +1551,14 @@ namespace dxup {
       Rc<IBackendBuffer> oldBuffer = std::move(m_buffer);
       m_buffer = std::move(buffer);
       setBindData(m_buffer.get(), nullptr);
-      std::vector<IBackendBufferView*> views;
-      if (m_backendViewCount.load(std::memory_order_acquire)) {
+      // The views are handed over under the lock rather than copied first:
+      // the context takes what it keeps, and views are created and destroyed
+      // without holding any context lock, so no lock order is reversed.
+      if (context && m_backendViewCount.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(m_viewMutex);
-        views = m_backendViews;
+        if (!m_backendViews.empty())
+          context->retargetBufferViews(m_buffer.get(), m_backendViews);
       }
-      if (!views.empty() && context)
-        context->retargetBufferViews(m_buffer.get(), views);
       // Command lists recorded with the old one use the new one when they
       // run (BackendBufferIdentity).
       if (context && oldBuffer && m_buffer)
@@ -1670,6 +1794,10 @@ namespace dxup {
       , m_desc(desc)
       , m_image(std::move(image)) { }
 
+    // A buffer of a swap chain: the swap chain marks it with
+    // kDxupSwapChainBufferGuid, and view creation asks for every view.
+    bool IsSwapChainBuffer() const { return m_swapChainBuffer.load(std::memory_order_relaxed); }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
       if (!ppvObject) return E_POINTER;
       *ppvObject = nullptr;
@@ -1805,6 +1933,11 @@ namespace dxup {
     bool                 m_msaaCopyShadow = false;
     bool                 m_msaaImageStencilOld = false;
     bool                 m_msaaShadowStencilOld = false;
+    std::atomic<bool>    m_swapChainBuffer{false};
+
+    void swapChainMarkerChanged(bool marked) override {
+      m_swapChainBuffer.store(marked, std::memory_order_relaxed);
+    }
 
     D3D10Texture2D m_d3d10{this};
   };
@@ -1957,7 +2090,10 @@ namespace dxup {
       , m_resource(pResource)
       , m_bufferView(std::move(view)) {
       addResourcePrivateRef(m_resource);
-      this->setBindData(m_resource, nullptr);
+      // The backend view stays the same object when the buffer's memory is
+      // replaced (retargetBufferViews points it elsewhere), so the bind data
+      // never changes.
+      this->setBindData(m_resource, nullptr, m_bufferView.get());
       if (m_resource && m_bufferView)
         static_cast<D3D11Buffer*>(static_cast<ID3D11Buffer*>(m_resource))->RegisterBackendBufferView(m_bufferView.get());
     }
@@ -2030,7 +2166,7 @@ namespace dxup {
     }
 
     IBackendImageView* GetBackendView() const { return static_cast<IBackendImageView*>(this->bindData(1)); }
-    IBackendBufferView* GetBackendBufferView() const { return m_bufferView.get(); }
+    IBackendBufferView* GetBackendBufferView() const { return static_cast<IBackendBufferView*>(this->bindData(2)); }
     // The texture viewed when it has a forced multisampled copy.
     D3D11Texture2D* GetForcedMsaaTexture() const { return m_forcedMsaaTexture; }
     bool ReadsStencil() const {
@@ -2297,7 +2433,10 @@ namespace dxup {
       , m_resource(pResource)
       , m_bufferView(std::move(view)) {
       addResourcePrivateRef(m_resource);
-      this->setBindData(m_resource, nullptr);
+      // The backend view stays the same object when the buffer's memory is
+      // replaced (retargetBufferViews points it elsewhere), so the bind data
+      // never changes.
+      this->setBindData(m_resource, nullptr, m_bufferView.get());
       if (m_resource && m_bufferView)
         static_cast<D3D11Buffer*>(static_cast<ID3D11Buffer*>(m_resource))->RegisterBackendBufferView(m_bufferView.get());
     }
@@ -2357,7 +2496,7 @@ namespace dxup {
     }
 
     IBackendImageView* GetBackendView() const { return static_cast<IBackendImageView*>(this->bindData(1)); }
-    IBackendBufferView* GetBackendBufferView() const { return m_bufferView.get(); }
+    IBackendBufferView* GetBackendBufferView() const { return static_cast<IBackendBufferView*>(this->bindData(2)); }
 
   private:
     D3D11_UNORDERED_ACCESS_VIEW_DESC m_desc;
@@ -2722,6 +2861,9 @@ namespace dxup {
       , m_backendState(backendState)
       , m_backendHash(state_hash::blend(backendState)) { }
 
+    // Leaves the device's cache of blend states.
+    ~D3D11BlendState();
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
       if (!ppvObject) return E_POINTER;
       *ppvObject = nullptr;
@@ -2751,6 +2893,9 @@ namespace dxup {
       *pDesc = m_desc1;
     }
 
+    // The description the device's cache knows the state by.
+    const D3D11_BLEND_DESC1& GetCacheDesc() const { return m_desc1; }
+
     const BlendState& GetBackendState() const { return m_backendState; }
     uint64_t GetBackendHash() const { return m_backendHash; }
 
@@ -2772,6 +2917,9 @@ namespace dxup {
       , m_desc(desc)
       , m_backendState(backendState)
       , m_backendHash(state_hash::depthStencil(backendState)) { }
+
+    // Leaves the device's cache of depth-stencil states.
+    ~D3D11DepthStencilState();
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
       if (!ppvObject) return E_POINTER;
@@ -2795,6 +2943,9 @@ namespace dxup {
     void STDMETHODCALLTYPE GetDesc(D3D11_DEPTH_STENCIL_DESC* pDesc) override {
       *pDesc = m_desc;
     }
+
+    // The description the device's cache knows the state by.
+    const D3D11_DEPTH_STENCIL_DESC& GetCacheDesc() const { return m_desc; }
 
     const DepthStencilState& GetBackendState() const { return m_backendState; }
     uint64_t GetBackendHash() const { return m_backendHash; }
@@ -2851,6 +3002,13 @@ namespace dxup {
       m_desc = downgradeRasterizerDesc1(&m_desc1);
       m_conservativeRaster = desc.ConservativeRaster;
     }
+
+    // Leaves the device's cache of rasterizer states.
+    ~D3D11RasterizerState();
+
+    // The description the device's cache knows the state by.
+    const D3D11_RASTERIZER_DESC1& GetCacheDesc() const { return m_desc1; }
+    D3D11_CONSERVATIVE_RASTERIZATION_MODE GetConservativeRaster() const { return m_conservativeRaster; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
       if (!ppvObject) return E_POINTER;
@@ -3257,6 +3415,11 @@ namespace dxup {
     std::atomic<bool>       m_protected{false};
   };
 
+  // The swap chain marker of a DXUP texture, from its flag.
+  inline bool isSwapChainBufferTexture(ID3D11Texture2D* texture) {
+    return static_cast<D3D11Texture2D*>(texture)->IsSwapChainBuffer();
+  }
+
   class D3D11Device : public ID3D11Device5, public ID3D11On12Device {
   public:
     D3D11Device(BackendType backendType, D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0,
@@ -3430,14 +3593,52 @@ namespace dxup {
     // wrong, each distinct one once (16 per check) - the application goes
     // on without the object, which shows as rendering errors.
     static HRESULT rejectInvalidCall(const char* check, HRESULT hr, const std::string& detail = std::string()) {
+      // Checks that log nothing more, by the address of their name (a string
+      // literal): those past their 16 lines, and those whose line without a
+      // detail is out already. A game that repeats a refused call every frame
+      // then neither takes the lock nor builds strings. A name at another
+      // address only misses these and takes the lock as before.
+      static std::atomic<const char*> s_exhausted[32] = {};
+      static std::atomic<const char*> s_seenPlain[64] = {};
+      static std::atomic<bool> s_full{false};
+      auto listed = [check](const auto& names) {
+        for (const auto& entry : names) {
+          const char* name = entry.load(std::memory_order_relaxed);
+          if (!name)
+            return false;
+          if (name == check)
+            return true;
+        }
+        return false;
+      };
+      // Entries are added under the lock only, each into the first free one.
+      auto list = [check](auto& names) {
+        for (auto& entry : names) {
+          if (!entry.load(std::memory_order_relaxed)) {
+            entry.store(check, std::memory_order_relaxed);
+            return;
+          }
+        }
+      };
+      if (s_full.load(std::memory_order_relaxed) || listed(s_exhausted) || (detail.empty() && listed(s_seenPlain)))
+        return hr;
+
       static std::mutex s_mutex;
       static std::unordered_map<std::string, uint32_t> s_lines;
       static std::unordered_set<std::string> s_seen;
       std::lock_guard<std::mutex> lock(s_mutex);
       uint32_t& lines = s_lines[check];
-      if (lines >= 16 || s_seen.size() >= 4096 || !s_seen.insert(std::string(check) + detail).second)
+      if (s_seen.size() >= 4096) {
+        s_full.store(true, std::memory_order_relaxed);
+        return hr;
+      }
+      if (lines >= 16 || !s_seen.insert(std::string(check) + detail).second)
         return hr;
       lines++;
+      if (lines == 16)
+        list(s_exhausted);
+      else if (detail.empty())
+        list(s_seenPlain);
       logMessage(LogLevel::Warn, "Invalid call refused by %s (hr=0x%08x)%s%s%s", check, static_cast<uint32_t>(hr),
         detail.empty() ? "" : ": ", detail.c_str(), lines == 16 ? " (no more such lines)" : "");
       return hr;
@@ -3479,11 +3680,10 @@ namespace dxup {
 
       // What the format supports; typeless formats take the bindings of
       // the formats they are viewed as.
-      D3D11_FEATURE_DATA_FORMAT_SUPPORT support = { format };
-      if (FAILED(CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
-       || !support.OutFormatSupport)
+      // Remembered per format: the D3D12 query costs a driver call.
+      const UINT formatSupport = getFormatSupport(format);
+      if (!formatSupport)
         return E_INVALIDARG;
-      const UINT formatSupport = support.OutFormatSupport;
       const UINT dimensionSupport = dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D ? D3D11_FORMAT_SUPPORT_TEXTURE1D
         : is3D ? D3D11_FORMAT_SUPPORT_TEXTURE3D : D3D11_FORMAT_SUPPORT_TEXTURE2D;
       if (!(formatSupport & dimensionSupport))
@@ -3764,15 +3964,16 @@ namespace dxup {
         ID3D11ShaderResourceView**             ppSRView) {
       clearOutput(ppSRView);
       if (!pResource) return E_INVALIDARG;
+      // Looked up once for the checks and the creation.
+      const ViewResourceInfo info = viewResourceInfo(pResource, isSwapChainBufferTexture);
       D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-      if (HRESULT hr = resolveSrvDesc(pResource, pDesc, formatSupportQuery(), srvDesc); FAILED(hr))
+      if (HRESULT hr = resolveSrvDesc(info, pDesc, formatSupportQuery(), srvDesc); FAILED(hr))
         return rejectInvalidView("resolveSrvDesc", hr, pResource, pDesc);
       if (!ppSRView)  return S_FALSE;
-      const D3D11_SHADER_RESOURCE_VIEW_DESC backendSrvDesc = getBackendSrvDesc(pResource, srvDesc);
+      const D3D11_SHADER_RESOURCE_VIEW_DESC backendSrvDesc = getBackendSrvDesc(info, srvDesc);
       pDesc = &backendSrvDesc;
 
-      D3D11_RESOURCE_DIMENSION dim;
-      pResource->GetType(&dim);
+      const D3D11_RESOURCE_DIMENSION dim = info.dimension;
 
       if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         auto* bufferResource = static_cast<D3D11Buffer*>(pResource);
@@ -3829,14 +4030,14 @@ namespace dxup {
         ID3D11UnorderedAccessView**             ppUAView) override {
       clearOutput(ppUAView);
       if (!pResource) return E_INVALIDARG;
+      const ViewResourceInfo info = viewResourceInfo(pResource, isSwapChainBufferTexture);
       D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-      if (HRESULT hr = resolveUavDesc(pResource, pDesc, formatSupportQuery(), uavDesc); FAILED(hr))
+      if (HRESULT hr = resolveUavDesc(info, pDesc, formatSupportQuery(), uavDesc); FAILED(hr))
         return rejectInvalidView("resolveUavDesc", hr, pResource, pDesc);
       if (!ppUAView)  return S_FALSE;
       pDesc = &uavDesc;
 
-      D3D11_RESOURCE_DIMENSION dim;
-      pResource->GetType(&dim);
+      const D3D11_RESOURCE_DIMENSION dim = info.dimension;
 
       if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         auto* bufferResource = static_cast<D3D11Buffer*>(pResource);
@@ -3894,15 +4095,15 @@ namespace dxup {
         pDesc ? pDesc->Format : -1);
       clearOutput(ppRTView);
       if (!pResource) return E_INVALIDARG;
+      const ViewResourceInfo info = viewResourceInfo(pResource, isSwapChainBufferTexture);
       D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-      if (HRESULT hr = resolveRtvDesc(pResource, pDesc, formatSupportQuery(), rtvDesc); FAILED(hr))
+      if (HRESULT hr = resolveRtvDesc(info, pDesc, formatSupportQuery(), rtvDesc); FAILED(hr))
         return rejectInvalidView("resolveRtvDesc", hr, pResource, pDesc);
       if (!ppRTView)  return S_FALSE;
       pDesc = &rtvDesc;
 
       IBackendImage* backendImage = nullptr;
-      D3D11_RESOURCE_DIMENSION dim;
-      pResource->GetType(&dim);
+      const D3D11_RESOURCE_DIMENSION dim = info.dimension;
 
       switch (dim) {
         case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
@@ -3954,15 +4155,15 @@ namespace dxup {
         ID3D11DepthStencilView**              ppDSView) override {
       clearOutput(ppDSView);
       if (!pResource) return E_INVALIDARG;
+      const ViewResourceInfo info = viewResourceInfo(pResource, isSwapChainBufferTexture);
       D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-      if (HRESULT hr = resolveDsvDesc(pResource, pDesc, formatSupportQuery(), dsvDesc); FAILED(hr))
+      if (HRESULT hr = resolveDsvDesc(info, pDesc, formatSupportQuery(), dsvDesc); FAILED(hr))
         return rejectInvalidView("resolveDsvDesc", hr, pResource, pDesc);
       if (!ppDSView)  return S_FALSE;
       pDesc = &dsvDesc;
 
       IBackendImage* backendImage = nullptr;
-      D3D11_RESOURCE_DIMENSION dim;
-      pResource->GetType(&dim);
+      const D3D11_RESOURCE_DIMENSION dim = info.dimension;
 
       if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
         backendImage = static_cast<D3D11Texture2D*>(pResource)->GetBackendImage();
@@ -4056,7 +4257,10 @@ namespace dxup {
         return E_FAIL;
       }
 
-      uint64_t shaderHash = hashShaderBytecode(pShaderBytecode, BytecodeLength);
+      // The hash names the shader in the final-pass trace only. The backend
+      // hashed its bytecode already; hashing the caller's bytes again here
+      // cost about a microsecond per kilobyte on every shader creation.
+      const uint64_t shaderHash = shader->getBytecodeHash();
       // For the final-pass trace only: reflection loads d3dcompiler per shader.
       const bool traced = d3d11FinalPassTraceEnabled();
       std::string bindingSummary = traced ? summarizeShaderBindings(pShaderBytecode, BytecodeLength) : std::string();
@@ -4084,7 +4288,8 @@ namespace dxup {
         return E_FAIL;
       }
 
-      uint64_t shaderHash = hashShaderBytecode(pShaderBytecode, BytecodeLength);
+      // The trace's name for the shader, hashed by the backend already.
+      const uint64_t shaderHash = shader->getBytecodeHash();
       std::string bindingSummary = d3d11FinalPassTraceEnabled()
         ? summarizeShaderBindings(pShaderBytecode, BytecodeLength) : std::string();
 
@@ -4420,8 +4625,18 @@ namespace dxup {
       if (HRESULT hr = validateBlendDesc(*pBlendStateDesc); FAILED(hr)) return rejectInvalidCall("validateBlendDesc", hr);
       if (!ppBlendState) return S_FALSE;
 
+      // As in D3D11, an identical description returns the same object:
+      // rebinding it then costs nothing (the context compares pointers).
+      const auto key = blendStateKey(upgradeBlendDesc1(pBlendStateDesc));
+      std::lock_guard<std::mutex> lock(m_blendStates.mutex());
+      if (D3D11BlendState* cached = m_blendStates.find(key)) {
+        *ppBlendState = cached;
+        return S_OK;
+      }
       BlendState backendState = convertBlendDesc(pBlendStateDesc);
-      *ppBlendState = new D3D11BlendState(this, *pBlendStateDesc, backendState);
+      auto* state = new D3D11BlendState(this, *pBlendStateDesc, backendState);
+      m_blendStates.insert(key, state);
+      *ppBlendState = state;
       return S_OK;
     }
 
@@ -4433,8 +4648,16 @@ namespace dxup {
       if (HRESULT hr = validateDepthStencilDesc(*pDepthStencilDesc); FAILED(hr)) return rejectInvalidCall("validateDepthStencilDesc", hr);
       if (!ppDepthStencilState) return S_FALSE;
 
+      const auto key = depthStencilStateKey(*pDepthStencilDesc);
+      std::lock_guard<std::mutex> lock(m_depthStencilStates.mutex());
+      if (D3D11DepthStencilState* cached = m_depthStencilStates.find(key)) {
+        *ppDepthStencilState = cached;
+        return S_OK;
+      }
       DepthStencilState backendState = convertDepthStencilDesc(pDepthStencilDesc);
-      *ppDepthStencilState = new D3D11DepthStencilState(this, *pDepthStencilDesc, backendState);
+      auto* state = new D3D11DepthStencilState(this, *pDepthStencilDesc, backendState);
+      m_depthStencilStates.insert(key, state);
+      *ppDepthStencilState = state;
       return S_OK;
     }
 
@@ -4446,8 +4669,17 @@ namespace dxup {
       if (HRESULT hr = validateRasterizerDesc(*pRasterizerDesc); FAILED(hr)) return rejectInvalidCall("validateRasterizerDesc", hr);
       if (!ppRasterizerState) return S_FALSE;
 
+      const auto key = rasterizerStateKey(upgradeRasterizerDesc1(pRasterizerDesc),
+        D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+      std::lock_guard<std::mutex> lock(m_rasterizerStates.mutex());
+      if (D3D11RasterizerState* cached = m_rasterizerStates.find(key)) {
+        *ppRasterizerState = cached;
+        return S_OK;
+      }
       RasterizerState backendState = convertRasterizerDesc(pRasterizerDesc);
-      *ppRasterizerState = new D3D11RasterizerState(this, *pRasterizerDesc, backendState);
+      auto* state = new D3D11RasterizerState(this, *pRasterizerDesc, backendState);
+      m_rasterizerStates.insert(key, state);
+      *ppRasterizerState = state;
       return S_OK;
     }
 
@@ -4467,11 +4699,10 @@ namespace dxup {
       if (!ppSamplerState) return S_FALSE;
 
       // As in D3D11, an identical description returns the same object.
-      const std::string key(reinterpret_cast<const char*>(pSamplerDesc), sizeof(*pSamplerDesc));
-      std::lock_guard<std::mutex> lock(m_samplerCacheMutex);
-      auto cached = m_samplerCache.find(key);
-      if (cached != m_samplerCache.end() && cached->second->tryAddRefFromCache()) {
-        *ppSamplerState = cached->second;
+      const auto key = samplerStateKey(*pSamplerDesc);
+      std::lock_guard<std::mutex> lock(m_samplerStates.mutex());
+      if (D3D11SamplerState* cached = m_samplerStates.find(key)) {
+        *ppSamplerState = cached;
         return S_OK;
       }
 
@@ -4479,17 +4710,24 @@ namespace dxup {
       if (!backendSampler) return E_FAIL;
 
       auto* sampler = new D3D11SamplerState(this, *pSamplerDesc, std::move(backendSampler));
-      m_samplerCache[key] = sampler;
+      m_samplerStates.insert(key, sampler);
       *ppSamplerState = sampler;
       return S_OK;
     }
 
-    void forgetSamplerState(const D3D11_SAMPLER_DESC& desc, D3D11SamplerState* sampler) {
-      const std::string key(reinterpret_cast<const char*>(&desc), sizeof(desc));
-      std::lock_guard<std::mutex> lock(m_samplerCacheMutex);
-      auto it = m_samplerCache.find(key);
-      if (it != m_samplerCache.end() && it->second == sampler)
-        m_samplerCache.erase(it);
+    // From the destructors of state objects.
+    void forgetSamplerState(const D3D11_SAMPLER_DESC& desc, D3D11SamplerState* state) {
+      m_samplerStates.forget(samplerStateKey(desc), state);
+    }
+    void forgetBlendState(const D3D11_BLEND_DESC1& desc, D3D11BlendState* state) {
+      m_blendStates.forget(blendStateKey(desc), state);
+    }
+    void forgetDepthStencilState(const D3D11_DEPTH_STENCIL_DESC& desc, D3D11DepthStencilState* state) {
+      m_depthStencilStates.forget(depthStencilStateKey(desc), state);
+    }
+    void forgetRasterizerState(const D3D11_RASTERIZER_DESC1& desc, D3D11_CONSERVATIVE_RASTERIZATION_MODE mode,
+                               D3D11RasterizerState* state) {
+      m_rasterizerStates.forget(rasterizerStateKey(desc, mode), state);
     }
 
     static bool translateQueryDesc(const D3D11_QUERY_DESC& d3dDesc, QueryDesc& desc) {
@@ -4616,6 +4854,18 @@ namespace dxup {
     void STDMETHODCALLTYPE GetImmediateContext(
         ID3D11DeviceContext** ppImmediateContext) override;
 
+    // The immediate context without a reference (it lives as long as the
+    // device), for the D3D10 wrappers: one load once the context exists.
+    ID3D11DeviceContext* immediateContextNoRef() {
+      ID3D11DeviceContext* context = m_immediateContextIface.load(std::memory_order_acquire);
+      if (!context) {
+        GetImmediateContext(&context);
+        if (context)
+          context->Release();
+      }
+      return context;
+    }
+
     void STDMETHODCALLTYPE GetImmediateContext1(
         ID3D11DeviceContext1** ppImmediateContext) override {
       GetImmediateContext(reinterpret_cast<ID3D11DeviceContext**>(ppImmediateContext));
@@ -4643,12 +4893,20 @@ namespace dxup {
       }
       if (!ppBlendState) return S_FALSE;
 
+      const auto key = blendStateKey(*pBlendStateDesc);
+      std::lock_guard<std::mutex> lock(m_blendStates.mutex());
+      if (D3D11BlendState* cached = m_blendStates.find(key)) {
+        *ppBlendState = cached;
+        return S_OK;
+      }
       BlendState backendState = convertBlendDesc(&baseDesc);
       for (uint32_t i = 0; i < 8; i++) {
         backendState.renderTargets[i].logicOpEnable = pBlendStateDesc->RenderTarget[i].LogicOpEnable == TRUE;
         backendState.renderTargets[i].logicOp = static_cast<uint8_t>(pBlendStateDesc->RenderTarget[i].LogicOp);
       }
-      *ppBlendState = new D3D11BlendState(this, *pBlendStateDesc, backendState);
+      auto* state = new D3D11BlendState(this, *pBlendStateDesc, backendState);
+      m_blendStates.insert(key, state);
+      *ppBlendState = state;
       return S_OK;
     }
 
@@ -4661,9 +4919,17 @@ namespace dxup {
       if (HRESULT hr = validateRasterizerDesc(baseDesc); FAILED(hr)) return rejectInvalidCall("validateRasterizerDesc", hr);
       if (!ppRasterizerState) return S_FALSE;
 
+      const auto key = rasterizerStateKey(*pRasterizerDesc, D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+      std::lock_guard<std::mutex> lock(m_rasterizerStates.mutex());
+      if (D3D11RasterizerState* cached = m_rasterizerStates.find(key)) {
+        *ppRasterizerState = cached;
+        return S_OK;
+      }
       RasterizerState backendState = convertRasterizerDesc(&baseDesc);
       backendState.forcedSampleCount = pRasterizerDesc->ForcedSampleCount;
-      *ppRasterizerState = new D3D11RasterizerState(this, *pRasterizerDesc, backendState);
+      auto* state = new D3D11RasterizerState(this, *pRasterizerDesc, backendState);
+      m_rasterizerStates.insert(key, state);
+      *ppRasterizerState = state;
       return S_OK;
     }
 
@@ -4732,11 +4998,10 @@ namespace dxup {
 
     // D3D11 has tiers 1 to 3, numbered like D3D12's: the GPU's tier.
     D3D11_TILED_RESOURCES_TIER gpuTiledResourcesTier() {
-      D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
-      ID3D12Device* device = nativeDevice();
-      if (!device || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))
+      const D3D12OptionsCache& cached = d3d12Options();
+      if (!cached.valid)
         return D3D11_TILED_RESOURCES_NOT_SUPPORTED;
-      const UINT tier = static_cast<UINT>(options.TiledResourcesTier);
+      const UINT tier = static_cast<UINT>(cached.options.TiledResourcesTier);
       return static_cast<D3D11_TILED_RESOURCES_TIER>(tier > 3 ? 3 : tier);
     }
 
@@ -4827,10 +5092,18 @@ namespace dxup {
       if (HRESULT hr = validateRasterizerDesc(baseDesc); FAILED(hr)) return rejectInvalidCall("validateRasterizerDesc", hr);
       if (!ppRasterizerState) return S_FALSE;
 
+      const auto key = rasterizerStateKey(desc1, pRasterizerDesc->ConservativeRaster);
+      std::lock_guard<std::mutex> lock(m_rasterizerStates.mutex());
+      if (D3D11RasterizerState* cached = m_rasterizerStates.find(key)) {
+        *ppRasterizerState = cached;
+        return S_OK;
+      }
       RasterizerState backendState = convertRasterizerDesc(&baseDesc);
       backendState.forcedSampleCount = desc1.ForcedSampleCount;
       backendState.conservativeRaster = conservative;
-      *ppRasterizerState = new D3D11RasterizerState(this, *pRasterizerDesc, backendState);
+      auto* state = new D3D11RasterizerState(this, *pRasterizerDesc, backendState);
+      m_rasterizerStates.insert(key, state);
+      *ppRasterizerState = state;
       return S_OK;
     }
 
@@ -5273,20 +5546,51 @@ namespace dxup {
     void sharedResourceRemoved() { m_sharedResources.fetch_sub(1, std::memory_order_relaxed); }
     bool hasSharedResources() const { return m_sharedResources.load(std::memory_order_relaxed) != 0; }
 
-    // CheckFormatSupport for view validation, remembered per format.
-    UINT getFormatSupport(DXGI_FORMAT format) {
+    // D3D11_FEATURE_FORMAT_SUPPORT as the D3D12 device answers it; false
+    // when the query fails.
+    bool queryFormatSupport(DXGI_FORMAT format, UINT& support1) {
+      support1 = 0;
+      ID3D12Device* device = nativeDevice();
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT support = { format };
+      if (!device || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
+        return false;
+      support1 = support.Support1;
+      // Bits D3D12 does not report: every format can back staging
+      // resources, and GenerateMips works for renderable, filterable
+      // formats with mips.
+      if (support1)
+        support1 |= D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+      const UINT autogen = D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_MIP;
+      if ((support1 & autogen) == autogen)
+        support1 |= D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
+      return true;
+    }
+
+    // D3D11_FEATURE_FORMAT_SUPPORT remembered per format, for texture and
+    // view validation and the public queries: each D3D12 query is a driver
+    // call, and texture creation asked twice per texture (four times on the
+    // D3D9 path). Bit 32 marks a known entry, bit 33 a failed query. The
+    // answer never changes, so racing threads store the same value.
+    bool cachedFormatSupport(DXGI_FORMAT format, UINT& support) {
       const UINT index = UINT(format);
       if (index < m_formatSupportCache.size()) {
         const uint64_t cached = m_formatSupportCache[index].load(std::memory_order_relaxed);
-        if (cached >> 32)
-          return UINT(cached);
+        if (cached >> 32) {
+          support = UINT(cached);
+          return !(cached & (uint64_t(1) << 33));
+        }
       }
-      UINT support = 0;
-      if (FAILED(CheckFormatSupport(format, &support)))
-        support = 0;
+      const bool ok = queryFormatSupport(format, support);
       if (index < m_formatSupportCache.size())
-        m_formatSupportCache[index].store((uint64_t(1) << 32) | support, std::memory_order_relaxed);
-      return support;
+        m_formatSupportCache[index].store((uint64_t(1) << 32) | (ok ? 0 : (uint64_t(1) << 33)) | support,
+          std::memory_order_relaxed);
+      return ok;
+    }
+
+    // CheckFormatSupport's answer, 0 for formats without support.
+    UINT getFormatSupport(DXGI_FORMAT format) {
+      UINT support = 0;
+      return cachedFormatSupport(format, support) ? support : 0;
     }
 
     FormatSupportQuery formatSupportQuery() {
@@ -5298,13 +5602,9 @@ namespace dxup {
         UINT*       pFormatSupport) override {
       if (!pFormatSupport) return E_INVALIDARG;
       // The feature query's answer; formats without support fail.
-      D3D11_FEATURE_DATA_FORMAT_SUPPORT support = { Format };
-      *pFormatSupport = 0;
-      if (FAILED(CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
-       || !support.OutFormatSupport)
-        return E_FAIL;
-      *pFormatSupport = support.OutFormatSupport;
-      return S_OK;
+      const UINT support = getFormatSupport(Format);
+      *pFormatSupport = support;
+      return support ? S_OK : E_FAIL;
     }
 
     HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(
@@ -5361,12 +5661,29 @@ namespace dxup {
 
     // A feature of level 11_1 and up, as the native runtime grants it.
     D3D12_CONSERVATIVE_RASTERIZATION_TIER conservativeRasterizationTier() {
-      D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
-      ID3D12Device* device = nativeDevice();
-      if (m_featureLevel < D3D_FEATURE_LEVEL_11_1 || !device
-       || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))
+      const D3D12OptionsCache& cached = d3d12Options();
+      if (m_featureLevel < D3D_FEATURE_LEVEL_11_1 || !cached.valid)
         return D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-      return options.ConservativeRasterizationTier;
+      return cached.options.ConservativeRasterizationTier;
+    }
+
+    // D3D12_FEATURE_D3D12_OPTIONS, queried once: CheckFeatureSupport asked
+    // the driver for it on every call, format queries included.
+    struct D3D12OptionsCache {
+      D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+      bool                             valid = false;
+    };
+
+    const D3D12OptionsCache& d3d12Options() {
+      std::call_once(m_d3d12OptionsOnce, [this] {
+        ID3D12Device* device = nativeDevice();
+        m_d3d12Options.valid = device
+          && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,
+               &m_d3d12Options.options, sizeof(m_d3d12Options.options)));
+        if (!m_d3d12Options.valid)
+          m_d3d12Options.options = {};
+      });
+      return m_d3d12Options;
     }
 
     D3D11Multithread& GetMultithread() { return m_multithread; }
@@ -5394,9 +5711,7 @@ namespace dxup {
         return E_INVALIDARG;
 
       ID3D12Device* device = nativeDevice();
-      D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
-      if (device)
-        device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+      const D3D12_FEATURE_DATA_D3D12_OPTIONS& options = d3d12Options().options;
       // Features the native runtime reports from feature level 11_0 or 11_1
       // on only, however capable the GPU (a device of level 11_0 has no
       // rasterizer ordered views, for one).
@@ -5428,30 +5743,24 @@ namespace dxup {
             return E_INVALIDARG;
           // Both structures start with the format.
           const DXGI_FORMAT format = *static_cast<const DXGI_FORMAT*>(pFeatureSupportData);
+          if (!second) {
+            UINT support1 = 0;
+            if (!cachedFormatSupport(format, support1))
+              return E_FAIL;
+            static_cast<D3D11_FEATURE_DATA_FORMAT_SUPPORT*>(pFeatureSupportData)->OutFormatSupport = support1;
+            return S_OK;
+          }
           D3D12_FEATURE_DATA_FORMAT_SUPPORT support = { format };
           if (!device || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
             return E_FAIL;
-          if (second) {
-            // Like D3D11, fail when the format has no second-level support.
-            if (!support.Support2)
-              return E_FAIL;
-            // Shared textures are not translated.
-            UINT support2 = support.Support2 & ~UINT(D3D11_FORMAT_SUPPORT2_SHAREABLE);
-            if (tiledResourcesTier() == D3D11_TILED_RESOURCES_NOT_SUPPORTED)
-              support2 &= ~UINT(D3D11_FORMAT_SUPPORT2_TILED);
-            static_cast<D3D11_FEATURE_DATA_FORMAT_SUPPORT2*>(pFeatureSupportData)->OutFormatSupport2 = support2;
-          } else {
-            UINT support1 = support.Support1;
-            // Bits D3D12 does not report: every format can back staging
-            // resources, and GenerateMips works for renderable, filterable
-            // formats with mips.
-            if (support1)
-              support1 |= D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
-            const UINT autogen = D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_MIP;
-            if ((support1 & autogen) == autogen)
-              support1 |= D3D11_FORMAT_SUPPORT_MIP_AUTOGEN;
-            static_cast<D3D11_FEATURE_DATA_FORMAT_SUPPORT*>(pFeatureSupportData)->OutFormatSupport = support1;
-          }
+          // Like D3D11, fail when the format has no second-level support.
+          if (!support.Support2)
+            return E_FAIL;
+          // Shared textures are not translated.
+          UINT support2 = support.Support2 & ~UINT(D3D11_FORMAT_SUPPORT2_SHAREABLE);
+          if (tiledResourcesTier() == D3D11_TILED_RESOURCES_NOT_SUPPORTED)
+            support2 &= ~UINT(D3D11_FORMAT_SUPPORT2_TILED);
+          static_cast<D3D11_FEATURE_DATA_FORMAT_SUPPORT2*>(pFeatureSupportData)->OutFormatSupport2 = support2;
           return S_OK;
         }
         case D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS: {
@@ -6104,9 +6413,13 @@ namespace dxup {
     std::atomic<uint32_t>    m_sharedResources{0};
     // Format support per format, with bit 32 set once known.
     std::array<std::atomic<uint64_t>, 256> m_formatSupportCache = {};
+    std::once_flag           m_d3d12OptionsOnce;
+    D3D12OptionsCache        m_d3d12Options;
     D3D_FEATURE_LEVEL        m_featureLevel;
-    std::mutex               m_samplerCacheMutex;
-    std::unordered_map<std::string, D3D11SamplerState*> m_samplerCache;
+    StateObjectCache<D3D11SamplerState, D3D11_SAMPLER_DESC>             m_samplerStates;
+    StateObjectCache<D3D11BlendState, D3D11_BLEND_DESC1>                m_blendStates;
+    StateObjectCache<D3D11DepthStencilState, D3D11_DEPTH_STENCIL_DESC>  m_depthStencilStates;
+    StateObjectCache<D3D11RasterizerState, D3D11_RASTERIZER_DESC2>      m_rasterizerStates;
     D3D11Multithread         m_multithread{ reinterpret_cast<IUnknown*>(static_cast<ID3D11Device5*>(this)) };
     // ID3D10Device1, for devices Windows' d3d10.dll creates.
     D3D10Device              m_d3d10Device{ static_cast<ID3D11Device5*>(this) };
@@ -6115,6 +6428,9 @@ namespace dxup {
     DWORD                    m_removedEventCookie = 0;
     std::vector<std::pair<DWORD, ComPtr<ID3D12Fence>>> m_removedEventFences;
     D3D11ImmediateContext*   m_immediateContext = nullptr;
+    // The same context, published once created: GetImmediateContext reads it
+    // without the mutex from then on.
+    std::atomic<ID3D11DeviceContext*> m_immediateContextIface{nullptr};
     std::mutex               m_immediateContextMutex;   // its creation on first use
     DXGIDevice*              m_dxgiDevice = nullptr;
     std::mutex               m_dxgiDeviceMutex;
@@ -6138,6 +6454,24 @@ namespace dxup {
     if (ppDevice) {
       *ppDevice = reinterpret_cast<ID3D11Device*>(m_device);
       if (m_device) reinterpret_cast<ID3D11Device*>(m_device)->AddRef();
+    }
+  }
+
+  namespace d3d10 {
+    inline ID3D11DeviceContext* immediateContext(ID3D11Buffer* child) {
+      return static_cast<D3D11Buffer*>(child)->parentDevice()->immediateContextNoRef();
+    }
+    inline ID3D11DeviceContext* immediateContext(ID3D11Texture1D* child) {
+      return static_cast<D3D11Texture1D*>(child)->parentDevice()->immediateContextNoRef();
+    }
+    inline ID3D11DeviceContext* immediateContext(ID3D11Texture2D* child) {
+      return static_cast<D3D11Texture2D*>(child)->parentDevice()->immediateContextNoRef();
+    }
+    inline ID3D11DeviceContext* immediateContext(ID3D11Texture3D* child) {
+      return static_cast<D3D11Texture3D*>(child)->parentDevice()->immediateContextNoRef();
+    }
+    inline ID3D11DeviceContext* immediateContext(ID3D11Query* child) {
+      return static_cast<D3D11Query*>(child)->parentDevice()->immediateContextNoRef();
     }
   }
 
@@ -6167,9 +6501,25 @@ namespace dxup {
       device->Release();
   }
 
+
   inline D3D11SamplerState::~D3D11SamplerState() {
     if (m_device)
       m_device->forgetSamplerState(m_desc, this);
+  }
+
+  inline D3D11BlendState::~D3D11BlendState() {
+    if (m_device)
+      m_device->forgetBlendState(GetCacheDesc(), this);
+  }
+
+  inline D3D11DepthStencilState::~D3D11DepthStencilState() {
+    if (m_device)
+      m_device->forgetDepthStencilState(GetCacheDesc(), this);
+  }
+
+  inline D3D11RasterizerState::~D3D11RasterizerState() {
+    if (m_device)
+      m_device->forgetRasterizerState(GetCacheDesc(), GetConservativeRaster(), this);
   }
 
   inline void D3D11Buffer::allocateDeferredBuffer() const {
@@ -6411,8 +6761,7 @@ namespace dxup {
       default: result |= DXGI_CPU_ACCESS_NONE; break;
     }
     // A swap chain's buffers say so, as with DXGI.
-    UINT marker = 0, markerSize = sizeof(marker);
-    if (SUCCEEDED(m_resource->GetPrivateData(kDxupSwapChainBufferGuid, &markerSize, &marker)) && marker)
+    if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D && isSwapChainBufferTexture(static_cast<ID3D11Texture2D*>(m_resource)))
       result |= DXGI_USAGE_BACK_BUFFER;
     *pUsage = result;
     return S_OK;

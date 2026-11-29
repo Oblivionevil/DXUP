@@ -94,19 +94,21 @@ namespace dxup {
 
     void STDMETHODCALLTYPE VSSetShaderResources(UINT StartSlot, UINT NumViews,
                                                 ID3D10ShaderResourceView* const* ppShaderResourceViews) override {
-      ID3D11ShaderResourceView* views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+      // Only the NumViews entries are filled and read: the context reads no
+      // slot past 128, so clearing all 128 pointers (1 KB) was wasted work.
+      ID3D11ShaderResourceView* views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
       d3d10::unwrapArray<D3D10ShaderResourceView>(views, NumViews, ppShaderResourceViews);
       ctx()->VSSetShaderResources(StartSlot, NumViews, views);
     }
     void STDMETHODCALLTYPE PSSetShaderResources(UINT StartSlot, UINT NumViews,
                                                 ID3D10ShaderResourceView* const* ppShaderResourceViews) override {
-      ID3D11ShaderResourceView* views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+      ID3D11ShaderResourceView* views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
       d3d10::unwrapArray<D3D10ShaderResourceView>(views, NumViews, ppShaderResourceViews);
       ctx()->PSSetShaderResources(StartSlot, NumViews, views);
     }
     void STDMETHODCALLTYPE GSSetShaderResources(UINT StartSlot, UINT NumViews,
                                                 ID3D10ShaderResourceView* const* ppShaderResourceViews) override {
-      ID3D11ShaderResourceView* views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+      ID3D11ShaderResourceView* views[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
       d3d10::unwrapArray<D3D10ShaderResourceView>(views, NumViews, ppShaderResourceViews);
       ctx()->GSSetShaderResources(StartSlot, NumViews, views);
     }

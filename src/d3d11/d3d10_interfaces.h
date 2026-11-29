@@ -147,16 +147,16 @@ namespace dxup {
     }
 
     // The immediate context of a device child's device, without a reference
-    // (it lives as long as the device).
-    inline ID3D11DeviceContext* immediateContext(ID3D11DeviceChild* child) {
-      ID3D11Device* device = nullptr;
-      child->GetDevice(&device);
-      ID3D11DeviceContext* context = nullptr;
-      device->GetImmediateContext(&context);
-      context->Release();
-      device->Release();
-      return context;
-    }
+    // (it lives as long as the device). Defined in d3d11_device.h: they read
+    // the device pointer of the DXUP object and the context pointer the
+    // device keeps, where GetDevice and GetImmediateContext took a mutex and
+    // four reference count changes on every D3D10 Map, Unmap, Begin, End and
+    // GetData.
+    ID3D11DeviceContext* immediateContext(ID3D11Buffer* child);
+    ID3D11DeviceContext* immediateContext(ID3D11Texture1D* child);
+    ID3D11DeviceContext* immediateContext(ID3D11Texture2D* child);
+    ID3D11DeviceContext* immediateContext(ID3D11Texture3D* child);
+    ID3D11DeviceContext* immediateContext(ID3D11Query* child);
 
   }
 

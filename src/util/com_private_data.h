@@ -2,12 +2,12 @@
 
 #ifdef _WIN32
 
+#include <windows.h>
 #include <unknwn.h>
 #include <winerror.h>
 
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <vector>
 
 namespace dxup {
@@ -34,6 +34,9 @@ namespace dxup {
   // Replaced interfaces are released after the lock is dropped,
   // since the final Release may destroy the object owning this
   // store (e.g. an object that stored a reference to itself).
+  //
+  // Every device child embeds one, and private data is rare: a
+  // slim reader/writer lock takes 8 bytes where std::mutex took 80.
   // ============================================================
 
   class ComPrivateData {
@@ -55,7 +58,7 @@ namespace dxup {
       HRESULT hr = S_OK;
 
       {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        Lock lock(m_lock);
 
         if (!data) {
           hr = eraseEntry(guid, &released) ? S_OK : S_FALSE;
@@ -75,7 +78,7 @@ namespace dxup {
       IUnknown* released = nullptr;
 
       {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        Lock lock(m_lock);
 
         if (!iface) {
           eraseEntry(guid, &released);
@@ -97,7 +100,7 @@ namespace dxup {
       if (!pSize)
         return E_INVALIDARG;
 
-      std::lock_guard<std::mutex> lock(m_mutex);
+      Lock lock(m_lock);
 
       Entry* entry = findEntry(guid);
       if (!entry) {
@@ -137,7 +140,18 @@ namespace dxup {
       IUnknown*            iface = nullptr;
     };
 
-    std::mutex         m_mutex;
+    // Exclusive SRWLOCK ownership for the duration of a scope.
+    class Lock {
+    public:
+      explicit Lock(SRWLOCK& lock) : m_lock(lock) { AcquireSRWLockExclusive(&m_lock); }
+      ~Lock() { ReleaseSRWLockExclusive(&m_lock); }
+      Lock(const Lock&) = delete;
+      Lock& operator=(const Lock&) = delete;
+    private:
+      SRWLOCK& m_lock;
+    };
+
+    SRWLOCK            m_lock = SRWLOCK_INIT;
     std::vector<Entry> m_entries;
 
     Entry* findEntry(REFGUID guid) {
@@ -150,7 +164,7 @@ namespace dxup {
 
     // Returns an empty entry for the GUID. A previously stored
     // interface is handed back through pReleased for the caller
-    // to release once m_mutex is no longer held.
+    // to release once m_lock is no longer held.
     Entry& acquireEntry(REFGUID guid, IUnknown** pReleased) {
       Entry* entry = findEntry(guid);
       if (entry) {
