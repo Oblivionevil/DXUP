@@ -59,6 +59,12 @@ namespace dxup::d3d12::dxbc {
     bool complete() const { return m_size >= 8 && !(m_size & 3) && word(1) == count(); }
     uint32_t count() const { return m_size / 4; }
     uint32_t word(size_t at) const { return at < count() ? readU32(m_data + at * 4) : 0u; }
+    // The bytes of the token at `at`; past the end the chunk's last token,
+    // never a pointer past the chunk.
+    const uint8_t* bytes(size_t at) const {
+      const uint32_t last = count() ? count() - 1 : 0;
+      return m_data + (at < count() ? at : last) * 4;
+    }
     // Tokens of the instruction at `at` (custom data gives its length in the
     // next token); 0 when malformed or past the end.
     uint32_t instructionLength(size_t at) const {
@@ -72,6 +78,10 @@ namespace dxup::d3d12::dxbc {
         length = at + 1 < count() ? word(at + 1) : 0;
       return length <= count() - at ? length : 0;
     }
+    // The tokens the operand at `at` takes, which end at `end`; 0 when they
+    // are not there. The same read as operandLengthCode, bounded by the chunk
+    // this view was made over.
+    uint32_t operandLength(size_t at, size_t end) const;
   private:
     const uint8_t* m_data;
     uint32_t       m_size;
@@ -660,6 +670,13 @@ namespace dxup::d3d12::dxbc {
     return operandLengthCode(reinterpret_cast<const uint8_t*>(tokens), available);
   }
 
+  inline uint32_t CodeTokens::operandLength(size_t at, size_t end) const {
+    if (at >= count())
+      return 0;
+    const size_t available = (end < count() ? end : count()) - at;
+    return operandLengthCode(bytes(at), uint32_t(available));
+  }
+
   inline uint16_t uavAccessOfOpcode(uint32_t opcode) {
     switch (opcode) {
       case 0x3d: // resinfo
@@ -715,7 +732,7 @@ namespace dxup::d3d12::dxbc {
           extended = (tokens.word(operandAt++) >> 31) != 0;
         const uint32_t end = uint32_t(at + length);
         while (operandAt < end) {
-          const uint32_t operandSize = operandLengthCode(data + size_t(operandAt) * 4, end - operandAt);
+          const uint32_t operandSize = tokens.operandLength(operandAt, end);
           if (!operandSize)
             return false;
           const uint32_t operand = tokens.word(operandAt);
