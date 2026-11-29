@@ -1082,8 +1082,13 @@ namespace dxup::d3d12 {
       std::lock_guard<std::mutex> registryLock(m_spareRegistry->mutex);
       m_spareRegistry->images.push_back(weak_from_this());
     }
-    logMessage(LogLevel::Info, "renameStaging: image %p, %llu bytes, %zu spares", static_cast<void*>(this),
-      static_cast<unsigned long long>(size), spares);
+    // An application streaming textures renames them all the while: the first
+    // ones tell the story, the rest would only queue on the log's mutex.
+    static std::atomic<uint32_t> s_renameStagingLogCount{ 0 };
+    if (++s_renameStagingLogCount <= 64) {
+      logMessage(LogLevel::Info, "renameStaging: image %p, %llu bytes, %zu spares", static_cast<void*>(this),
+        static_cast<unsigned long long>(size), spares);
+    }
     return true;
   }
 
@@ -3508,42 +3513,10 @@ namespace dxup::d3d12 {
     if (shared)
       image->setSharedSync(std::make_shared<D3D12SharedSync>());
 
-    auto isTrackedDebugFormat = [](DXGI_FORMAT format) {
-      switch (format) {
-        case DXGI_FORMAT_BC1_TYPELESS:
-        case DXGI_FORMAT_BC1_UNORM:
-        case DXGI_FORMAT_BC1_UNORM_SRGB:
-        case DXGI_FORMAT_BC2_TYPELESS:
-        case DXGI_FORMAT_BC2_UNORM:
-        case DXGI_FORMAT_BC2_UNORM_SRGB:
-        case DXGI_FORMAT_BC3_TYPELESS:
-        case DXGI_FORMAT_BC3_UNORM:
-        case DXGI_FORMAT_BC3_UNORM_SRGB:
-        case DXGI_FORMAT_BC4_TYPELESS:
-        case DXGI_FORMAT_BC4_UNORM:
-        case DXGI_FORMAT_BC4_SNORM:
-        case DXGI_FORMAT_BC5_TYPELESS:
-        case DXGI_FORMAT_BC5_UNORM:
-        case DXGI_FORMAT_BC5_SNORM:
-        case DXGI_FORMAT_BC6H_TYPELESS:
-        case DXGI_FORMAT_BC6H_UF16:
-        case DXGI_FORMAT_BC6H_SF16:
-        case DXGI_FORMAT_BC7_TYPELESS:
-        case DXGI_FORMAT_BC7_UNORM:
-        case DXGI_FORMAT_BC7_UNORM_SRGB:
-          return true;
-
-        default:
-          return false;
-      }
-    };
-
     // Images are created on any thread: each takes a number of its own.
     static std::atomic<uint32_t> s_imageCreateLogCount{ 0 };
     const uint32_t imageLogId = ++s_imageCreateLogCount;
-    if (imageLogId <= 256
-     || isTrackedDebugFormat(desc.format)
-     || isTrackedDebugFormat(resourceDesc.Format)) {
+    if (imageLogId <= 256) {
       logMessage(LogLevel::Info,
         "createImage-ok: id=%u img=%p res=%p %ux%ux%u mip=%u array=%u sample=%u origFmt=%u resFmt=%u bind=0x%x usage=%u cpu=0x%x misc=0x%x flags=0x%x state=0x%x",
         imageLogId,
@@ -5062,12 +5035,17 @@ namespace dxup::d3d12 {
     psoDesc.DepthStencilState.FrontFace = convertStencilOp(desc.depthStencilState.frontFace);
     psoDesc.DepthStencilState.BackFace  = convertStencilOp(desc.depthStencilState.backFace);
 
-    logMessage(LogLevel::Info, "createGfxPSO-step6: render targets numRT=%u rtvFmt[0]=%u rtvFmt[1]=%u rtvFmt[2]=%u rtvFmt[3]=%u",
-      desc.numRenderTargets,
-      desc.numRenderTargets > 0 ? static_cast<uint32_t>(desc.rtvFormats[0]) : 0u,
-      desc.numRenderTargets > 1 ? static_cast<uint32_t>(desc.rtvFormats[1]) : 0u,
-      desc.numRenderTargets > 2 ? static_cast<uint32_t>(desc.rtvFormats[2]) : 0u,
-      desc.numRenderTargets > 3 ? static_cast<uint32_t>(desc.rtvFormats[3]) : 0u);
+    // Compiler threads build these by the thousand during a load: the first
+    // ones tell the state apart, the rest would only queue on the log's mutex.
+    static std::atomic<uint32_t> s_psoTargetsLogCount{ 0 };
+    if (++s_psoTargetsLogCount <= 128) {
+      logMessage(LogLevel::Info, "createGfxPSO-step6: render targets numRT=%u rtvFmt[0]=%u rtvFmt[1]=%u rtvFmt[2]=%u rtvFmt[3]=%u",
+        desc.numRenderTargets,
+        desc.numRenderTargets > 0 ? static_cast<uint32_t>(desc.rtvFormats[0]) : 0u,
+        desc.numRenderTargets > 1 ? static_cast<uint32_t>(desc.rtvFormats[1]) : 0u,
+        desc.numRenderTargets > 2 ? static_cast<uint32_t>(desc.rtvFormats[2]) : 0u,
+        desc.numRenderTargets > 3 ? static_cast<uint32_t>(desc.rtvFormats[3]) : 0u);
+    }
     // Render targets
     psoDesc.NumRenderTargets = desc.numRenderTargets;
     for (uint32_t i = 0; i < desc.numRenderTargets; i++)
@@ -5150,9 +5128,10 @@ namespace dxup::d3d12 {
     }
 
     ComPtr<ID3D12PipelineState> pso;
-    logMessage(LogLevel::Info, "createGfxPSO-step9: calling CreateGraphicsPipelineState device=%p rootSig=%p sampleMask=0x%X",
-      m_device.Get(), psoDesc.pRootSignature, psoDesc.SampleMask);
-    {
+    static std::atomic<uint32_t> s_psoCallLogCount{ 0 };
+    if (++s_psoCallLogCount <= 128) {
+      logMessage(LogLevel::Info, "createGfxPSO-step9: calling CreateGraphicsPipelineState device=%p rootSig=%p sampleMask=0x%X",
+        m_device.Get(), psoDesc.pRootSignature, psoDesc.SampleMask);
       // The whole fixed state, to compare pipelines of two programs.
       const D3D12_RENDER_TARGET_BLEND_DESC& b = psoDesc.BlendState.RenderTarget[0];
       const D3D12_RASTERIZER_DESC& r = psoDesc.RasterizerState;
