@@ -338,6 +338,86 @@ namespace {
     return expectPixel(c, 32, 32, 0xff7f3f, "directional light on the material", error, 4);
   }
 
+  // Light changes the device compares: the same light again, a disabled
+  // light set and changed, enabled, changed while enabled, and a spot light
+  // whose cone narrows (its cosines).
+  bool lightUpdates(Context& c, std::string& error) {
+    struct Vertex { float x, y, z, nx, ny, nz; };
+    D3DMATRIX identity = {};
+    identity._11 = identity._22 = identity._33 = identity._44 = 1.0f;
+    c.device->SetTransform(D3DTRANSFORMSTATE_WORLD, &identity);
+    c.device->SetTransform(D3DTRANSFORMSTATE_VIEW, &identity);
+    c.device->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &identity);
+    c.device->SetRenderState(D3DRENDERSTATE_LIGHTING, TRUE);
+    c.device->SetRenderState(D3DRENDERSTATE_AMBIENT, 0);
+    D3DMATERIAL7 material = {};
+    material.diffuse.r = 1.0f; material.diffuse.g = 0.5f; material.diffuse.b = 0.25f; material.diffuse.a = 1.0f;
+    c.device->SetMaterial(&material);
+    auto directional = [](float r, float g, float b) {
+      D3DLIGHT7 light = {};
+      light.dltType = D3DLIGHT_DIRECTIONAL;
+      light.dcvDiffuse.r = r; light.dcvDiffuse.g = g; light.dcvDiffuse.b = b;
+      light.dvDirection.z = 1.0f;
+      return light;
+    };
+    D3DLIGHT7 dim = directional(0.5f, 0.5f, 0.5f);
+    c.device->SetLight(0, &dim);
+    c.device->LightEnable(0, TRUE);
+    c.device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    c.device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    // A small quad: its corners inside the spot light's inner cone below.
+    const Vertex v[4] = { { -0.1f, -0.1f, 0.5f, 0, 0, -1 }, { -0.1f, 0.1f, 0.5f, 0, 0, -1 }, { 0.1f, -0.1f, 0.5f, 0, 0, -1 },
+                          { 0.1f, 0.1f, 0.5f, 0, 0, -1 } };
+    auto draw = [&](DWORD expected, const char* what) {
+      c.device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000, 1.0f, 0);
+      c.device->BeginScene();
+      const HRESULT hr = c.device->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZ | D3DFVF_NORMAL, const_cast<Vertex*>(v), 4, 0);
+      c.device->EndScene();
+      if (FAILED(hr)) {
+        error = format("DrawPrimitive 0x%08lx", hr);
+        return false;
+      }
+      return expectPixel(c, 32, 32, expected, what, error, 4);
+    };
+    bool ok = draw(0x7f3f1f, "one light");
+    c.device->SetLight(0, &dim);
+    c.device->SetMaterial(&material);
+    c.device->SetTransform(D3DTRANSFORMSTATE_VIEW, &identity);
+    ok = ok && draw(0x7f3f1f, "the same light, material and view again");
+    D3DLIGHT7 green = directional(0.0f, 1.0f, 0.0f);
+    c.device->SetLight(1, &green);
+    ok = ok && draw(0x7f3f1f, "a second light not enabled");
+    c.device->LightEnable(1, TRUE);
+    ok = ok && draw(0x7fbf1f, "the second light enabled");
+    D3DLIGHT7 blue = directional(0.0f, 0.0f, 1.0f);
+    c.device->SetLight(1, &blue);
+    ok = ok && draw(0x7f3f5f, "the second light changed while enabled");
+    c.device->LightEnable(1, FALSE);
+    c.device->SetLight(1, &green);
+    ok = ok && draw(0x7f3f1f, "the second light disabled and changed");
+    D3DLIGHT7 spot = {};
+    spot.dltType = D3DLIGHT_SPOT;
+    spot.dcvDiffuse.r = spot.dcvDiffuse.g = spot.dcvDiffuse.b = 1.0f;
+    spot.dvPosition.z = -1.0f;
+    spot.dvDirection.z = 1.0f;
+    spot.dvRange = 10.0f;
+    spot.dvFalloff = 1.0f;
+    spot.dvAttenuation0 = 1.0f;
+    spot.dvTheta = 0.4f;
+    spot.dvPhi = 0.8f;
+    c.device->SetLight(2, &spot);
+    c.device->LightEnable(2, TRUE);
+    ok = ok && draw(0xffbf5f, "a spot light around the quad");
+    spot.dvTheta = 0.05f;
+    spot.dvPhi = 0.1f;
+    c.device->SetLight(2, &spot);
+    ok = ok && draw(0x7f3f1f, "the spot light narrowed past the quad");
+    c.device->LightEnable(2, FALSE);
+    c.device->LightEnable(0, FALSE);
+    c.device->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+    return ok;
+  }
+
   // Software transform and lighting into a vertex buffer of transformed
   // vertices, then drawn: as the transform_and_light quad, at half size.
   bool processVertices(Context& c, std::string& error) {
@@ -1305,6 +1385,7 @@ int main(int argc, char** argv) {
     { "alpha_blend", alphaBlend },
     { "depth_test", depthTest },
     { "transform_and_light", transformAndLight },
+    { "light_updates", lightUpdates },
     { "vertex_buffer_fan", vertexBufferFan },
     { "process_vertices", processVertices },
     { "fog_table", fogTable },

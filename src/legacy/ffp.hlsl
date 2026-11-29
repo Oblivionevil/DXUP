@@ -24,10 +24,14 @@ struct Light {
   float4 params1;    // attenuation 2, cos(theta / 2), cos(phi / 2), type (1 point, 2 spot, 3 directional)
 };
 
-// Changes with every object: a buffer of its own, written alone.
+// Changes with every object: a buffer of its own, written alone. Pairs
+// per blend matrix: draws upload the pairs vertex blending reads only.
+struct TransformPair {
+  float4x4 worldView;        // world matrix i * view
+  float4x4 normalMatrix;     // inverse transpose of worldView (3x3)
+};
 cbuffer FfpTransforms : register(b3) {
-  float4x4 worldView[4];     // world matrix i * view
-  float4x4 normalMatrix[4];  // inverse transpose of worldView (3x3)
+  TransformPair transforms[4];
 };
 
 cbuffer FfpVertex : register(b0) {
@@ -120,8 +124,8 @@ VSOutput vs_main(VSInput input) {
     const bool indexed = (vertexFlags.z >> 8) != 0;
     const float4 position = float4(input.position.xyz, 1.0f);
     if (blendCount == 0) {
-      viewPosition = mul(position, worldView[0]).xyz;
-      viewNormal = mul(input.normal, (float3x3)normalMatrix[0]);
+      viewPosition = mul(position, transforms[0].worldView).xyz;
+      viewNormal = mul(input.normal, (float3x3)transforms[0].normalMatrix);
     } else {
       float remaining = 1.0f;
       [loop]
@@ -129,8 +133,8 @@ VSOutput vs_main(VSInput input) {
         const float weight = i < blendCount ? input.weights[i] : remaining;
         remaining -= weight;
         const uint matrixIndex = indexed ? (input.indices[i] & 3u) : i;
-        viewPosition += weight * mul(position, worldView[matrixIndex]).xyz;
-        viewNormal += weight * mul(input.normal, (float3x3)normalMatrix[matrixIndex]);
+        viewPosition += weight * mul(position, transforms[matrixIndex].worldView).xyz;
+        viewNormal += weight * mul(input.normal, (float3x3)transforms[matrixIndex].normalMatrix);
       }
     }
     if (vertexFlags2.z != 0 && dot(viewNormal, viewNormal) > 0.0f)

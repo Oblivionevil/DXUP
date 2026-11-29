@@ -335,7 +335,8 @@ namespace dxup::d3d8 {
   // Device
   // ============================================================
 
-  Device8::Device8(Interface8* parent, IDirect3DDevice9* device) : m_parent(parent), m_device(device) {
+  Device8::Device8(Interface8* parent, IDirect3DDevice9* device, bool multithreaded)
+  : m_parent(parent), m_device(device), m_multithreaded(multithreaded) {
     m_parent->AddRef();
   }
 
@@ -888,7 +889,14 @@ namespace dxup::d3d8 {
   }
 
   HRESULT Device8::SetVertexShader(DWORD handle) {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    // Games name their flexible vertex format before each draw: the one
+    // set already changes nothing, without the lock of a device the
+    // application calls from one thread only.
+    std::unique_lock<std::recursive_mutex> lock(m_mutex, std::defer_lock);
+    if (m_multithreaded)
+      lock.lock();
+    if (!(handle & 1) && handle == m_vertexShaderHandle && !m_recording)
+      return D3D_OK;
     // While recording, the handle goes into the state block.
     DWORD& current = m_recording ? m_recording->vertexShader : m_vertexShaderHandle;
     if (m_recording)
@@ -1177,7 +1185,7 @@ namespace dxup::d3d8 {
     if (FAILED(hr))
       return hr;
     fromParams9(p, *params);
-    *device = new Device8(this, device9);
+    *device = new Device8(this, device9, (behavior & D3DCREATE_MULTITHREADED) != 0);
     return D3D_OK;
   }
 

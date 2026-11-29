@@ -35,6 +35,12 @@ namespace dxup::legacy {
                                         UINT mapping, ID3D11ShaderResourceView** view);
   HRESULT WINAPI directCreateSampler(IUnknown* device, const D3D11_SAMPLER_DESC* desc, ID3D11SamplerState** sampler);
   HRESULT WINAPI directWriteBuffer(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, const void* data, UINT size);
+  // A dynamic buffer's new memory (WRITE_DISCARD) with the bytes written into
+  // it, padded with zeros to whole 64-byte lines inside the buffer, in one
+  // call (Map, Unmap and DXUPWriteBuffer on DXUP's d3d11.dll). A null buffer
+  // answers S_OK.
+  HRESULT WINAPI directWriteBufferDiscard(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, const void* data,
+                                          UINT size);
   HRESULT WINAPI directWriteBufferWith(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, UINT size,
                                        void (*fn)(void*, uint8_t*, size_t, const void*, size_t), void* user,
                                        void (*pack)(void*, uint8_t*), void* packUser, UINT dataSize);

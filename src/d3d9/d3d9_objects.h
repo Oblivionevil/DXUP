@@ -293,6 +293,10 @@ namespace dxup::d3d9 {
     void addRefPrivateTexture() override { this->addRefPrivate(); }
     void releasePrivateTexture() override { this->releasePrivate(); }
     RefCounted& refCounted() override { return *this; }
+  protected:
+    // AddDirtyRect/AddDirtyBox: into the source's dirty region UpdateTexture
+    // copies (level 0's texels; null box: all of it).
+    HRESULT addDirtyRegion(uint32_t face, const legacy::Box* box);
   };
 
   class Texture2D final : public TextureCommon<IDirect3DTexture9> {
@@ -305,7 +309,7 @@ namespace dxup::d3d9 {
     HRESULT STDMETHODCALLTYPE GetSurfaceLevel(UINT level, IDirect3DSurface9** surface) override;
     HRESULT STDMETHODCALLTYPE LockRect(UINT level, D3DLOCKED_RECT* locked, const RECT* rect, DWORD flags) override;
     HRESULT STDMETHODCALLTYPE UnlockRect(UINT level) override;
-    HRESULT STDMETHODCALLTYPE AddDirtyRect(const RECT*) override { return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE AddDirtyRect(const RECT* rect) override;
     Surface* surface(UINT level) const { return level < m_surfaces.size() ? m_surfaces[level] : nullptr; }
   private:
     std::vector<Surface*> m_surfaces;
@@ -321,7 +325,7 @@ namespace dxup::d3d9 {
     HRESULT STDMETHODCALLTYPE GetCubeMapSurface(D3DCUBEMAP_FACES face, UINT level, IDirect3DSurface9** surface) override;
     HRESULT STDMETHODCALLTYPE LockRect(D3DCUBEMAP_FACES face, UINT level, D3DLOCKED_RECT* locked, const RECT* rect, DWORD flags) override;
     HRESULT STDMETHODCALLTYPE UnlockRect(D3DCUBEMAP_FACES face, UINT level) override;
-    HRESULT STDMETHODCALLTYPE AddDirtyRect(D3DCUBEMAP_FACES, const RECT*) override { return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE AddDirtyRect(D3DCUBEMAP_FACES face, const RECT* rect) override;
   private:
     std::vector<Surface*> m_surfaces;   // face * levels + level
   };
@@ -336,7 +340,7 @@ namespace dxup::d3d9 {
     HRESULT STDMETHODCALLTYPE GetVolumeLevel(UINT level, IDirect3DVolume9** volume) override;
     HRESULT STDMETHODCALLTYPE LockBox(UINT level, D3DLOCKED_BOX* locked, const D3DBOX* box, DWORD flags) override;
     HRESULT STDMETHODCALLTYPE UnlockBox(UINT level) override;
-    HRESULT STDMETHODCALLTYPE AddDirtyBox(const D3DBOX*) override { return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE AddDirtyBox(const D3DBOX* box) override;
   private:
     std::vector<Volume*> m_volumes;
   };
@@ -905,6 +909,10 @@ namespace dxup::d3d9 {
     Held<VertexDeclaration>         m_declaration;
     DWORD                           m_fvf = 0;
     std::map<DWORD, VertexDeclaration*> m_fvfDeclarations;
+    // The last format SetFVF looked up (Direct3D 8's SetVertexShader names
+    // its format before each draw).
+    DWORD                           m_lastFvf = 0;
+    VertexDeclaration*              m_lastFvfDeclaration = nullptr;
     Held<VertexShader>              m_vertexShader;
     Held<PixelShader>               m_pixelShader;
     // Private references to what draws bound (textures, buffers, shaders,

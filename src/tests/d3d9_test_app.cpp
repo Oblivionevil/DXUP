@@ -26,6 +26,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -2207,6 +2208,433 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy * 0.8 
     return true;
   }
 
+  void texturedRectUV(IDirect3DDevice9* d, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1) {
+    const TLTex1 quad[4] = {
+      { x0 - 0.5f, y0 - 0.5f, 0.5f, 1.0f, u0, v0 }, { x1 - 0.5f, y0 - 0.5f, 0.5f, 1.0f, u1, v0 },
+      { x0 - 0.5f, y1 - 0.5f, 0.5f, 1.0f, u0, v1 }, { x1 - 0.5f, y1 - 0.5f, 0.5f, 1.0f, u1, v1 },
+    };
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TLTex1));
+  }
+
+  void textureStageSampling(IDirect3DDevice9* d) {
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+  }
+
+  template<typename T>
+  void fillLocked(const D3DLOCKED_RECT& r, UINT width, UINT rows, T value) {
+    for (UINT y = 0; y < rows; y++)
+      for (UINT x = 0; x < width; x++)
+        reinterpret_cast<T*>(static_cast<BYTE*>(r.pBits) + y * r.Pitch)[x] = value;
+  }
+
+  // Locks of parts of textures between draws (each draw reads the texture
+  // as it was then): 32-bit, X1R5G5B5 (converted for its alpha bit), DXT1
+  // blocks, and a large texture whose locked part goes through a staging
+  // copy (1 MB and more).
+  bool scenePartialLocks(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+    textureStageSampling(d);
+    IDirect3DTexture9 *argb = nullptr, *x1 = nullptr, *dxt = nullptr, *large = nullptr;
+    if (FAILED(d->CreateTexture(16, 16, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &argb, nullptr))
+     || FAILED(d->CreateTexture(16, 16, 1, 0, D3DFMT_X1R5G5B5, D3DPOOL_MANAGED, &x1, nullptr))
+     || FAILED(d->CreateTexture(16, 16, 1, 0, D3DFMT_DXT1, D3DPOOL_MANAGED, &dxt, nullptr))
+     || FAILED(d->CreateTexture(1024, 512, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &large, nullptr)))
+      return false;
+    D3DLOCKED_RECT r;
+    argb->LockRect(0, &r, nullptr, 0);
+    fillLocked<DWORD>(r, 16, 16, 0xffff0000u);
+    argb->UnlockRect(0);
+    d->SetTexture(0, argb);
+    texturedRect(d, 0.0f, 0.0f, 16.0f, 16.0f);
+    const RECT middle = { 4, 4, 12, 12 };
+    argb->LockRect(0, &r, &middle, 0);
+    fillLocked<DWORD>(r, 8, 8, 0xff00ff00u);
+    argb->UnlockRect(0);
+    texturedRect(d, 16.0f, 0.0f, 32.0f, 16.0f);
+    // Two locks before the next draw.
+    const RECT bottom = { 0, 12, 16, 16 }, corner = { 12, 0, 16, 4 };
+    argb->LockRect(0, &r, &bottom, 0);
+    fillLocked<DWORD>(r, 16, 4, 0xff0000ffu);
+    argb->UnlockRect(0);
+    argb->LockRect(0, &r, &corner, 0);
+    fillLocked<DWORD>(r, 4, 4, 0xffffffffu);
+    argb->UnlockRect(0);
+    texturedRect(d, 32.0f, 0.0f, 48.0f, 16.0f);
+
+    x1->LockRect(0, &r, nullptr, 0);
+    fillLocked<WORD>(r, 16, 16, WORD(0x7c00));
+    x1->UnlockRect(0);
+    d->SetTexture(0, x1);
+    texturedRect(d, 48.0f, 0.0f, 64.0f, 16.0f);
+    const RECT quarter = { 8, 8, 16, 16 };
+    x1->LockRect(0, &r, &quarter, 0);
+    fillLocked<WORD>(r, 8, 8, WORD(0x03e0));
+    x1->UnlockRect(0);
+    texturedRect(d, 48.0f, 16.0f, 64.0f, 32.0f);
+
+    // DXT1 blocks of one color: both endpoints the color, indices 0.
+    auto blocks = [](const D3DLOCKED_RECT& lr, UINT columns, UINT rows, WORD color) {
+      for (UINT y = 0; y < rows; y++)
+        for (UINT x = 0; x < columns; x++) {
+          WORD* block = reinterpret_cast<WORD*>(static_cast<BYTE*>(lr.pBits) + y * lr.Pitch + x * 8);
+          block[0] = block[1] = color;
+          block[2] = block[3] = 0;
+        }
+    };
+    dxt->LockRect(0, &r, nullptr, 0);
+    blocks(r, 4, 4, WORD(0xf800));
+    dxt->UnlockRect(0);
+    d->SetTexture(0, dxt);
+    texturedRect(d, 0.0f, 16.0f, 16.0f, 32.0f);
+    const RECT blockRect = { 4, 8, 12, 16 };
+    dxt->LockRect(0, &r, &blockRect, 0);
+    blocks(r, 2, 2, WORD(0x001f));
+    dxt->UnlockRect(0);
+    texturedRect(d, 16.0f, 16.0f, 32.0f, 32.0f);
+
+    large->LockRect(0, &r, nullptr, 0);
+    fillLocked<DWORD>(r, 1024, 512, 0xffffff00u);
+    large->UnlockRect(0);
+    d->SetTexture(0, large);
+    // Texels 500-515 x 240-271 one to one: across the locked part's edge.
+    const float u0 = 500.0f / 1024.0f, u1 = 516.0f / 1024.0f, v0 = 240.0f / 512.0f, v1 = 272.0f / 512.0f;
+    texturedRectUV(d, 32.0f, 16.0f, 48.0f, 48.0f, u0, v0, u1, v1);
+    const RECT lower = { 0, 256, 1024, 512 };
+    large->LockRect(0, &r, &lower, 0);
+    fillLocked<DWORD>(r, 1024, 256, 0xff00ffffu);
+    large->UnlockRect(0);
+    texturedRectUV(d, 48.0f, 32.0f, 64.0f, 48.0f, u0, v0, u1, v1);
+    d->SetTexture(0, nullptr);
+    argb->Release();
+    x1->Release();
+    dxt->Release();
+    large->Release();
+    return true;
+  }
+
+  // UpdateTexture copies the source's dirty region: locks of level 0 (not
+  // of sublevels, nor with D3DLOCK_NO_DIRTY_UPDATE), AddDirtyRect; nothing
+  // when nothing changed since the last one. Each column shows the
+  // destination's two levels after one UpdateTexture.
+  bool sceneUpdateTextureDirty(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff202020u, 1.0f, 0);
+    textureStageSampling(d);
+    IDirect3DTexture9 *system = nullptr, *video = nullptr;
+    if (FAILED(d->CreateTexture(16, 16, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &system, nullptr))
+     || FAILED(d->CreateTexture(16, 16, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &video, nullptr)))
+      return false;
+    D3DLOCKED_RECT r;
+    system->LockRect(0, &r, nullptr, 0);
+    fillLocked<DWORD>(r, 16, 16, 0xffff0000u);
+    system->UnlockRect(0);
+    system->LockRect(1, &r, nullptr, 0);
+    fillLocked<DWORD>(r, 8, 8, 0xffffff00u);
+    system->UnlockRect(1);
+    d->SetTexture(0, video);
+    auto show = [&](float x) {
+      d->UpdateTexture(system, video);
+      texturedRect(d, x, 0.0f, x + 16.0f, 16.0f);
+      texturedRect(d, x, 20.0f, x + 8.0f, 28.0f);   // the second level
+    };
+    show(0.0f);
+    const RECT topLeft = { 0, 0, 8, 8 }, bottomRight = { 8, 8, 16, 16 }, sublevel = { 4, 0, 8, 4 };
+    system->LockRect(0, &r, &topLeft, 0);
+    fillLocked<DWORD>(r, 8, 8, 0xff00ff00u);
+    system->UnlockRect(0);
+    system->LockRect(0, &r, &bottomRight, D3DLOCK_NO_DIRTY_UPDATE);
+    fillLocked<DWORD>(r, 8, 8, 0xff0000ffu);
+    system->UnlockRect(0);
+    system->LockRect(1, &r, &sublevel, 0);
+    fillLocked<DWORD>(r, 4, 4, 0xff00ffffu);
+    system->UnlockRect(1);
+    show(16.0f);
+    system->AddDirtyRect(&bottomRight);
+    show(32.0f);
+    system->LockRect(0, &r, nullptr, D3DLOCK_NO_DIRTY_UPDATE);
+    fillLocked<DWORD>(r, 16, 16, 0xffffffffu);
+    system->UnlockRect(0);
+    show(48.0f);
+    // A volume's box, and AddDirtyBox.
+    IDirect3DVolumeTexture9 *systemVolume = nullptr, *videoVolume = nullptr;
+    if (SUCCEEDED(d->CreateVolumeTexture(8, 8, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &systemVolume, nullptr))
+     && SUCCEEDED(d->CreateVolumeTexture(8, 8, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &videoVolume, nullptr))) {
+      D3DLOCKED_BOX b;
+      auto fillBox = [&](UINT w, UINT h, UINT depth, DWORD color) {
+        for (UINT z = 0; z < depth; z++)
+          for (UINT y = 0; y < h; y++)
+            for (UINT x = 0; x < w; x++)
+              reinterpret_cast<DWORD*>(static_cast<BYTE*>(b.pBits) + z * b.SlicePitch + y * b.RowPitch)[x] = color;
+      };
+      systemVolume->LockBox(0, &b, nullptr, 0);
+      fillBox(8, 8, 4, 0xff800000u);
+      systemVolume->UnlockBox(0);
+      d->UpdateTexture(systemVolume, videoVolume);
+      const D3DBOX part = { 0, 0, 4, 4, 1, 3 }, other = { 4, 4, 8, 8, 0, 4 };
+      systemVolume->LockBox(0, &b, &part, 0);
+      fillBox(4, 4, 2, 0xff008000u);
+      systemVolume->UnlockBox(0);
+      systemVolume->LockBox(0, &b, &other, D3DLOCK_NO_DIRTY_UPDATE);
+      fillBox(4, 4, 4, 0xff000080u);
+      systemVolume->UnlockBox(0);
+      d->UpdateTexture(systemVolume, videoVolume);
+      const D3DBOX lastSlice = { 4, 4, 8, 8, 3, 4 };
+      systemVolume->AddDirtyBox(&lastSlice);
+      d->UpdateTexture(systemVolume, videoVolume);
+      // Each slice 8x8 one to one: w through the middle of slice z.
+      d->SetTexture(0, videoVolume);
+      struct TLTex3 { float x, y, z, rhw; float u, v, w; };
+      for (UINT slice = 0; slice < 4; slice++) {
+        const float x0 = 8.0f * slice, w = (slice + 0.5f) / 4.0f;
+        const TLTex3 quad[4] = {
+          { x0 - 0.5f, 31.5f, 0.5f, 1.0f, 0.0f, 0.0f, w }, { x0 + 7.5f, 31.5f, 0.5f, 1.0f, 1.0f, 0.0f, w },
+          { x0 - 0.5f, 39.5f, 0.5f, 1.0f, 0.0f, 1.0f, w }, { x0 + 7.5f, 39.5f, 0.5f, 1.0f, 1.0f, 1.0f, w },
+        };
+        d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TLTex3));
+      }
+    }
+    if (systemVolume) systemVolume->Release();
+    if (videoVolume) videoVolume->Release();
+    d->SetTexture(0, nullptr);
+    system->Release();
+    video->Release();
+    return true;
+  }
+
+  // An automatically mipmapped target drawn into several times between
+  // reads (bound to stage 0 again for each): its small levels follow each
+  // round of drawing.
+  bool sceneAutogenRedraw(IDirect3DDevice9* d) {
+    IDirect3DTexture9* texture = nullptr;
+    if (FAILED(d->CreateTexture(32, 32, 0, D3DUSAGE_RENDERTARGET | D3DUSAGE_AUTOGENMIPMAP, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                &texture, nullptr)))
+      return false;
+    IDirect3DSurface9 *level = nullptr, *back = nullptr, *depth = nullptr;
+    texture->GetSurfaceLevel(0, &level);
+    d->GetRenderTarget(0, &back);
+    d->GetDepthStencilSurface(&depth);
+    textureStageSampling(d);
+    d->SetRenderState(D3DRS_ZENABLE, FALSE);
+    auto colored = [&](float x0, float y0, float x1, float y1, DWORD color) {
+      const TLVertex quad[4] = {
+        { x0 - 0.5f, y0 - 0.5f, 0.5f, 1.0f, color }, { x1 - 0.5f, y0 - 0.5f, 0.5f, 1.0f, color },
+        { x0 - 0.5f, y1 - 0.5f, 0.5f, 1.0f, color }, { x1 - 0.5f, y1 - 0.5f, 0.5f, 1.0f, color },
+      };
+      d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+      d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TLVertex));
+    };
+    auto intoTexture = [&](std::initializer_list<std::pair<float, DWORD>> halves) {
+      d->SetTexture(0, nullptr);
+      d->SetRenderTarget(0, level);
+      d->SetDepthStencilSurface(nullptr);
+      d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+      d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xffff0000u, 1.0f, 0);
+      for (const auto& half : halves)
+        colored(half.first, 0.0f, half.first + 16.0f, 32.0f, half.second);
+      d->SetRenderTarget(0, back);
+      d->SetDepthStencilSurface(depth);
+      d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+      d->SetTexture(0, texture);
+    };
+    d->SetRenderTarget(0, back);
+    d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff202020u, 1.0f, 0);
+    intoTexture({ { 0.0f, 0xff00ff00u }, { 16.0f, 0xff0000ffu } });
+    texturedRect(d, 0.0f, 0.0f, 8.0f, 8.0f);      // level 2
+    texturedRect(d, 0.0f, 10.0f, 16.0f, 26.0f);   // level 1
+    intoTexture({ { 0.0f, 0xffffff00u }, { 16.0f, 0xffffff00u } });
+    texturedRect(d, 20.0f, 0.0f, 28.0f, 8.0f);
+    texturedRect(d, 20.0f, 10.0f, 36.0f, 26.0f);
+    intoTexture({ { 16.0f, 0xff00ffffu } });
+    texturedRect(d, 40.0f, 0.0f, 48.0f, 8.0f);
+    texturedRect(d, 40.0f, 10.0f, 56.0f, 26.0f);
+    texturedRect(d, 0.0f, 28.0f, 4.0f, 32.0f);    // level 3
+    d->SetTexture(0, nullptr);
+    if (depth) depth->Release();
+    back->Release();
+    level->Release();
+    texture->Release();
+    return true;
+  }
+
+  // Dynamic index buffers drawn in parts, the same part again, appended
+  // to (no-overwrite) and discarded with other indices at the same place:
+  // each draw reads the indices as they are then (16 and 32 bits).
+  bool sceneDynamicIndices(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    // Eight quads of four vertices each, 16 pixels apart.
+    TLVertex vertices[32];
+    const DWORD colors[8] = { 0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u, 0xffff00ffu, 0xff00ffffu, 0xffffffffu,
+                              0xff808080u };
+    for (UINT q = 0; q < 8; q++) {
+      const float x = float(q % 4) * 16.0f + 1.0f, y = float(q / 4) * 16.0f + 1.0f;
+      vertices[q * 4 + 0] = { x - 0.5f, y - 0.5f, 0.5f, 1.0f, colors[q] };
+      vertices[q * 4 + 1] = { x + 13.5f, y - 0.5f, 0.5f, 1.0f, colors[q] };
+      vertices[q * 4 + 2] = { x - 0.5f, y + 13.5f, 0.5f, 1.0f, colors[q] };
+      vertices[q * 4 + 3] = { x + 13.5f, y + 13.5f, 0.5f, 1.0f, colors[q] & 0xff7f7f7fu };
+    }
+    IDirect3DVertexBuffer9* vb = nullptr;
+    IDirect3DIndexBuffer9 *ib16 = nullptr, *ib32 = nullptr;
+    if (FAILED(d->CreateVertexBuffer(sizeof(vertices), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb, nullptr))
+     || FAILED(d->CreateIndexBuffer(64 * sizeof(WORD), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+                                    &ib16, nullptr))
+     || FAILED(d->CreateIndexBuffer(64 * sizeof(DWORD), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX32, D3DPOOL_DEFAULT,
+                                    &ib32, nullptr)))
+      return false;
+    void* data = nullptr;
+    vb->Lock(0, 0, &data, 0);
+    std::memcpy(data, vertices, sizeof(vertices));
+    vb->Unlock();
+    auto quadIndices = [](UINT q, auto* out) {
+      const UINT b = q * 4;
+      const UINT order[6] = { b, b + 1, b + 2, b + 2, b + 1, b + 3 };
+      for (UINT i = 0; i < 6; i++)
+        out[i] = static_cast<std::remove_pointer_t<decltype(out)>>(order[i]);
+    };
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    d->SetStreamSource(0, vb, 0, sizeof(TLVertex));
+    d->SetIndices(ib16);
+    WORD* words = nullptr;
+    ib16->Lock(0, 0, reinterpret_cast<void**>(&words), D3DLOCK_DISCARD);
+    for (UINT q = 0; q < 4; q++)
+      quadIndices(q, words + q * 6);
+    ib16->Unlock();
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 0, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 0, 4);
+    // Appended: quad 4 after the first four, then quad 3 from before.
+    ib16->Lock(24 * sizeof(WORD), 6 * sizeof(WORD), reinterpret_cast<void**>(&words), D3DLOCK_NOOVERWRITE);
+    quadIndices(4, words);
+    ib16->Unlock();
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 24, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 18, 2);
+    // Discarded: other quads where the first ones were.
+    ib16->Lock(0, 0, reinterpret_cast<void**>(&words), D3DLOCK_DISCARD);
+    quadIndices(5, words);
+    quadIndices(6, words + 6);
+    ib16->Unlock();
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 0, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    DWORD* dwords = nullptr;
+    ib32->Lock(0, 0, reinterpret_cast<void**>(&dwords), D3DLOCK_DISCARD);
+    quadIndices(2, dwords);
+    quadIndices(7, dwords + 6);
+    ib32->Unlock();
+    d->SetIndices(ib32);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 32, 6, 2);
+    d->SetIndices(nullptr);
+    d->SetStreamSource(0, nullptr, 0, 0);
+    ib32->Release();
+    ib16->Release();
+    vb->Release();
+    return true;
+  }
+
+  // Partial clears, blits (StretchRect, ColorFill) between draws that set
+  // nothing again: their textures, samplers, shaders, constants, streams
+  // and indices stay bound as the draws before them left them.
+  bool sceneQuadBindings(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    IDirect3DTexture9* checker = checkerTexture(d, 8);
+    IDirect3DSurface9 *offscreen = nullptr, *back = nullptr;
+    if (!checker || FAILED(d->CreateRenderTarget(16, 16, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &offscreen, nullptr)))
+      return false;
+    d->GetRenderTarget(0, &back);
+    textureStageSampling(d);
+    d->SetTexture(0, checker);
+    texturedRect(d, 0.0f, 0.0f, 16.0f, 16.0f);
+    const D3DRECT cleared = { 20, 0, 30, 10 };
+    d->Clear(1, &cleared, D3DCLEAR_TARGET, 0xffff0000u, 1.0f, 0);
+    texturedRect(d, 16.0f, 16.0f, 32.0f, 32.0f);
+    d->ColorFill(offscreen, nullptr, 0xff00ff00u);
+    const RECT linearTo = { 34, 0, 44, 10 };
+    d->StretchRect(offscreen, nullptr, back, &linearTo, D3DTEXF_LINEAR);
+    texturedRect(d, 32.0f, 16.0f, 48.0f, 32.0f);
+    const RECT half = { 0, 0, 8, 16 };
+    d->ColorFill(offscreen, &half, 0xff0000ffu);
+    const RECT pointTo = { 46, 0, 62, 16 };
+    d->StretchRect(offscreen, nullptr, back, &pointTo, D3DTEXF_POINT);
+    texturedRect(d, 48.0f, 16.0f, 64.0f, 32.0f);
+    d->SetTexture(0, nullptr);
+
+    // Shaders with two streams and indices, drawn again after a partial
+    // clear of part of what they drew.
+    const auto vsCode = compile(kVs2, "vs_2_0");
+    const auto psCode = compile(kPs2, "ps_2_0");
+    IDirect3DVertexShader9* vs = nullptr;
+    IDirect3DPixelShader9* ps = nullptr;
+    if (vsCode.empty() || psCode.empty() || FAILED(d->CreateVertexShader(vsCode.data(), &vs))
+     || FAILED(d->CreatePixelShader(psCode.data(), &ps)))
+      return false;
+    const D3DVERTEXELEMENT9 elements[] = {
+      { 0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+      { 1, 0, D3DDECLTYPE_D3DCOLOR, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_COLOR, 0 },
+      { 1, 4, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+      D3DDECL_END(),
+    };
+    IDirect3DVertexDeclaration9* decl = nullptr;
+    d->CreateVertexDeclaration(elements, &decl);
+    const float positions[] = { -1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 0.5f, -1.0f, -1.0f, 0.5f, 1.0f, -1.0f, 0.5f };
+    struct Attr { DWORD color; float u, v; };
+    const Attr attrs[] = { { 0xffffffffu, 0.0f, 0.0f }, { 0xffff8080u, 1.0f, 0.0f }, { 0xff80ff80u, 0.0f, 1.0f },
+                           { 0xff8080ffu, 1.0f, 1.0f } };
+    const WORD indices[] = { 0, 1, 2, 1, 3, 2 };
+    IDirect3DVertexBuffer9 *vb0 = nullptr, *vb1 = nullptr;
+    IDirect3DIndexBuffer9* ib = nullptr;
+    void* data;
+    d->CreateVertexBuffer(sizeof(positions), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb0, nullptr);
+    vb0->Lock(0, 0, &data, 0); std::memcpy(data, positions, sizeof(positions)); vb0->Unlock();
+    d->CreateVertexBuffer(sizeof(attrs), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb1, nullptr);
+    vb1->Lock(0, 0, &data, 0); std::memcpy(data, attrs, sizeof(attrs)); vb1->Unlock();
+    d->CreateIndexBuffer(sizeof(indices), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, nullptr);
+    ib->Lock(0, 0, &data, 0); std::memcpy(data, indices, sizeof(indices)); ib->Unlock();
+    // Into x 0-32, y 32-48.
+    const float matrix[16] = { 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                               -0.5f, -2.0f / 3.0f, 0.0f, 1.0f };
+    const float tint[4] = { 1.0f, 0.9f, 0.8f, 1.0f };
+    const float k[4] = { 0.1f, 0.0f, 0.2f, 0.0f };
+    d->SetVertexShaderConstantF(0, matrix, 4);
+    d->SetVertexShaderConstantF(4, tint, 1);
+    d->SetPixelShaderConstantF(0, k, 1);
+    d->SetVertexDeclaration(decl);
+    d->SetVertexShader(vs);
+    d->SetPixelShader(ps);
+    d->SetStreamSource(0, vb0, 0, 12);
+    d->SetStreamSource(1, vb1, 0, sizeof(Attr));
+    d->SetIndices(ib);
+    d->SetTexture(0, checker);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+    const D3DRECT overShader = { 8, 36, 24, 44 };
+    d->Clear(1, &overShader, D3DCLEAR_TARGET, 0xff0000ffu, 1.0f, 0);
+    d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+    // And a part the second draw does not cover: shows the clear happened.
+    const D3DRECT beside = { 36, 36, 44, 44 };
+    d->Clear(1, &beside, D3DCLEAR_TARGET, 0xffff00ffu, 1.0f, 0);
+    d->SetVertexShader(nullptr);
+    d->SetPixelShader(nullptr);
+    d->SetTexture(0, nullptr);
+    d->SetStreamSource(0, nullptr, 0, 0);
+    d->SetStreamSource(1, nullptr, 0, 0);
+    d->SetIndices(nullptr);
+    decl->Release(); vs->Release(); ps->Release(); vb0->Release(); vb1->Release(); ib->Release();
+    offscreen->Release();
+    back->Release();
+    checker->Release();
+    return true;
+  }
+
   // Draws reading the texture they draw into, each pixel its own texel
   // (StarCraft II's depth of field blurs the scene in place): a float target
   // through a pixel shader, an 8-bit one through the fixed stages; both
@@ -3495,6 +3923,11 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "mip_filter", sceneMipFilter, 6 },
     { "sampler_filters", sceneSamplerFilters, 6 },
     { "autogen_target", sceneAutogenTarget },
+    { "autogen_redraw", sceneAutogenRedraw },
+    { "partial_locks", scenePartialLocks },
+    { "update_texture_dirty", sceneUpdateTextureDirty },
+    { "quad_bindings", sceneQuadBindings },
+    { "dynamic_indices", sceneDynamicIndices },
     { "target_feedback", sceneTargetFeedback },
     { "ffp_no_texture", sceneFfpNoTexture },
     { "relative_window", sceneRelativeWindow },
@@ -3613,7 +4046,8 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
   }
 
   // Bench parts (DXUP_BENCH_MASK): 1 constants, 2 textures, 4 blend state,
-  // 8 a dynamic vertex buffer locked per draw.
+  // 8 a dynamic vertex buffer locked per draw, 64 a partial clear every 50
+  // draws (the draw after it binds again what the clear's quad changed).
   int benchMask() {
     char value[16] = {};
     return GetEnvironmentVariableA("DXUP_BENCH_MASK", value, sizeof(value)) ? std::atoi(value) : 7;
@@ -3705,6 +4139,10 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
         D3DMATRIX m = translation(float(i % 17) * 0.1f - 0.8f, float(i % 13) * 0.1f - 0.6f, 0.0f);
         // Typical per-draw work: constants, a texture, a state.
         D3DMATRIX t = { m._11, m._21, m._31, m._41, m._12, m._22, m._32, m._42, m._13, m._23, m._33, m._43, m._14, m._24, m._34, m._44 };
+        if ((mask & 64) && i % 50 == 25) {
+          const D3DRECT corner = { 0, 0, 4, 4 };
+          d->Clear(1, &corner, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+        }
         if (mask & 16) {
           if (i % 16 == 0) {
             const int pair = (i / 16) & 3;

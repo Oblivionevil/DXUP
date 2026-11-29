@@ -96,11 +96,21 @@ namespace dxup::legacy {
     uint32_t slicePitch(uint32_t subresource) const;
 
     // Application memory of a subresource (rect or box: or null for all).
-    // Discarding locks need not see what the GPU drew.
-    bool lock(uint32_t subresource, const Rect* rect, bool readOnly, void** data, uint32_t* pitch, bool discard = false);
+    // Discarding locks need not see what the GPU drew. Writing locks add
+    // their box to Direct3D 9's dirty region unless dirtyRegion is false
+    // (D3DLOCK_NO_DIRTY_UPDATE); the GPU gets what they wrote either way.
+    bool lock(uint32_t subresource, const Rect* rect, bool readOnly, void** data, uint32_t* pitch, bool discard = false,
+              bool dirtyRegion = true);
     bool lockBox(uint32_t subresource, const Box* box, bool readOnly, void** data, uint32_t* rowPitch, uint32_t* slicePitch,
-                 bool discard = false);
+                 bool discard = false, bool dirtyRegion = true);
     void unlock(uint32_t subresource);
+    // Direct3D 9's dirty region of a face (what UpdateTexture copies), in
+    // level 0's texels: the boxes of writing locks of level 0, and
+    // AddDirtyRect/AddDirtyBox (null box: all of it). A new texture is
+    // dirty all over; UpdateTexture clears it.
+    void addDirtyRegion(uint32_t face, const Box* box);
+    bool dirtyRegion(uint32_t face, Box& box) const;
+    void clearDirtyRegions() { m_dirtyFaces = 0; }
     // Uploads changed subresources (unlocked since the last draw), and
     // generates mips the texture generates when mips (it is sampled, not
     // drawn into).
@@ -141,6 +151,9 @@ namespace dxup::legacy {
   private:
     struct Level {
       std::vector<uint8_t> data;   // application format
+      Box  changed = {};           // written since the last upload (with dirty): what upload sends
+      Box  lockedBox = {};         // the open writing lock's box
+      bool lockDirtyRegion = false;   // the open lock adds to Direct3D 9's dirty region
       bool dirty = false;
       bool locked = false;
       bool lockReadOnly = false;
@@ -149,6 +162,9 @@ namespace dxup::legacy {
       bool kept = false;           // locked again after a drop: the data stays
     };
     void upload(uint32_t subresource);
+    Box wholeBox(uint32_t subresource) const { return { 0, 0, 0, width(subresource), height(subresource), depth(subresource) }; }
+    // The level changed in box (null: all of it) for the next upload.
+    void markChanged(uint32_t subresource, const Box* box);
     void readBack(uint32_t subresource);
     // Whether the GPU gives a level back exactly as the application wrote
     // it, so its copy may go (TextureDesc::dropCopies).
@@ -193,6 +209,8 @@ namespace dxup::legacy {
     bool                   m_colorKeyEnabled = false;
     uint32_t               m_colorKey = 0;
     bool                   m_gpuWritten = false;
+    Box                    m_dirtyRegions[6] = {};   // per face, level 0 (addDirtyRegion)
+    uint8_t                m_dirtyFaces = 0;         // faces with a dirty region
   };
 
   // A vertex or index buffer, kept in application memory. A draw uploads
@@ -237,9 +255,10 @@ namespace dxup::legacy {
     // The smallest and largest of `count` indices from index `start`, kept
     // until the buffer is written again; false past the buffer's end.
     bool indexRange(uint32_t start, uint32_t count, bool index32, uint32_t& lo, uint32_t& hi);
-    // Where the device's vertex ring holds bytes of this buffer as written
-    // (version) by its last upload there (generation of the ring's memory):
-    // a dynamic buffer drawn again unchanged is not uploaded again.
+    // Where the device's vertex ring (index ring for index buffers) holds
+    // bytes of this buffer as written (version) by its last upload there
+    // (generation of the ring's memory): a dynamic buffer drawn again
+    // unchanged is not uploaded again.
     struct RingCopy { uint64_t begin = 0; uint32_t size = 0, offset = 0, version = 0, generation = 0; };
     RingCopy& ringCopy() { return m_ringCopy; }
     uint32_t version() const { return m_version; }
@@ -589,8 +608,34 @@ namespace dxup::legacy {
     void changeRenderState(uint32_t state, uint32_t value);
     void changeSamplerState(uint32_t sampler, uint32_t type, uint32_t value);
     uint32_t uploadIndices(const void* data, uint32_t size);
+    // What the callers of drawQuad bound for it themselves (drawQuad marks
+    // those bindings and its own for the next draw, no others).
+    enum QuadBinds : uint32_t {
+      QuadTargets   = 1u << 0,   // OMSetRenderTargets
+      QuadViewport  = 1u << 1,   // viewport and scissor
+      QuadStates    = 1u << 2,   // blend and depth-stencil states
+      QuadViews     = 1u << 3,   // pixel shader resources: all 24 null afterwards
+      QuadSampler0  = 1u << 4,   // pixel sampler 0
+    };
     void drawQuad(ID3D11PixelShader* shader, const float rect[4], const float texRect[4], const float color[4],
-                  float depth, float keyEnabled);
+                  float depth, float keyEnabled, uint32_t binds);
+    // A texture bound as a target outside bindTargets (quads): D3D11 may
+    // unbind its views from the shader stages, so those slots are unknown.
+    void forgetBoundViews(Texture* texture);
+    void bindTopology(D3D11_PRIMITIVE_TOPOLOGY topology) {
+      if (topology != m_boundTopology) {
+        m_context->IASetPrimitiveTopology(topology);
+        m_boundTopology = topology;
+      }
+    }
+    void bindIndexBuffer(ID3D11Buffer* buffer, DXGI_FORMAT format, UINT offset) {
+      if (buffer != m_boundIndexBuffer || format != m_boundIndexFormat || offset != m_boundIndexOffset) {
+        m_context->IASetIndexBuffer(buffer, format, offset);
+        m_boundIndexBuffer = buffer;
+        m_boundIndexFormat = format;
+        m_boundIndexOffset = offset;
+      }
+    }
     void markTargetsWritten();
     // Points drawn as quads (point sprites, sizes above one pixel): a
     // geometry shader per vertex output layout.
@@ -608,6 +653,10 @@ namespace dxup::legacy {
     HRESULT (WINAPI* m_createSampler)(IUnknown*, const D3D11_SAMPLER_DESC*, ID3D11SamplerState**) = nullptr;
     // DXUP's D3D11 (DXUPWriteBuffer): dynamic buffers written into their mapped memory.
     HRESULT (WINAPI* m_writeBuffer)(ID3D11DeviceContext*, ID3D11Buffer*, UINT, const void*, UINT) = nullptr;
+    // DXUPWriteBufferDiscard (the D3D12 backend itself; DXUP's d3d11.dll
+    // once it exports it): WRITE_DISCARD and the write in one call. A null
+    // buffer answers S_OK (the probe).
+    HRESULT (WINAPI* m_writeBufferDiscard)(ID3D11DeviceContext*, ID3D11Buffer*, UINT, const void*, UINT) = nullptr;
     // DXUPWriteBufferWith: DXUP's D3D11 worker thread keeps a copy of each stage's
     // float constants (WorkerConstants, its own after creation) and writes
     // the windows from it; uploads pass the constants changed since the last.
@@ -649,7 +698,6 @@ namespace dxup::legacy {
     std::unordered_map<uint64_t, std::shared_ptr<FfpPixelVariant>> m_ffpPixelVariants;
     FfpPixelVariant*                m_ffpPixelVariant = nullptr;
     uint64_t                        m_ffpPixelSetup = 0;
-    ID3D11PixelShader*              m_boundFfpPs = nullptr;
     Ref<ID3D11VertexShader>         m_quadVs;
     Ref<ID3D11PixelShader>          m_clearPs;
     Ref<ID3D11PixelShader>          m_blitPs;
@@ -686,10 +734,17 @@ namespace dxup::legacy {
     bool                            m_vertexRingDiscard = false;   // the next upload maps it discarded
     uint32_t                        m_vertexRingGeneration = 1;    // counts its memory (each discard)
     uint32_t                        m_indexRingSize = 0, m_indexRingOffset = 0;
+    uint32_t                        m_indexRingGeneration = 1;     // counts its memory (each discard)
     Ref<ID3D11SamplerState>         m_pointSampler, m_linearSampler;
     Ref<ID3D11BlendState>           m_opaqueBlend;
     Ref<ID3D11DepthStencilState>    m_noDepth, m_depthAlways;
     Ref<ID3D11RasterizerState>      m_quadRaster;
+    // Partial clears (quads): depth-stencil states by depth and stencil
+    // written (bit 0 depth, bit 1 stencil), blend states by the targets
+    // written. Made once each: a new state object per clear was a new
+    // pipeline on the D3D12 backend too.
+    Ref<ID3D11DepthStencilState>    m_clearDepthStates[4];
+    Ref<ID3D11BlendState>           m_clearBlendStates[1u << kMaxRenderTargets];
     std::unordered_map<uint64_t, ID3D11InputLayout*>        m_inputLayouts;
     std::unordered_map<uint64_t, ID3D11BlendState*>         m_blendStates;   // by the states they come from
     // The states of recent draws by key, before the maps (games switch
@@ -737,6 +792,7 @@ namespace dxup::legacy {
     std::array<std::array<float, 16>, 8>  m_textureTransforms = {};
     Material                 m_material = {};
     std::vector<Light>       m_lights;
+    std::vector<std::array<float, 2>> m_lightCones;   // per light: cos(theta / 2), cos(phi / 2)
     std::vector<bool>        m_lightEnabled;
     Viewport                 m_viewport = {};
     Rect                     m_scissor = {};
@@ -908,6 +964,14 @@ namespace dxup::legacy {
     UINT                      m_boundStreamOffsets[kMaxStreams] = {};
     UINT                      m_boundStreamStrides[kMaxStreams] = {};
     ID3D11InputLayout*        m_boundLayout = nullptr;
+    // Shaders, topology and index buffer as bound on D3D11 (unknown after
+    // invalidateBindings: values no draw binds).
+    ID3D11VertexShader*       m_boundVs = nullptr;
+    ID3D11PixelShader*        m_boundPs = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY  m_boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11Buffer*             m_boundIndexBuffer = nullptr;
+    DXGI_FORMAT               m_boundIndexFormat = DXGI_FORMAT_UNKNOWN;
+    UINT                      m_boundIndexOffset = 0;
     bool                      m_boundFfpPixel = true;
     bool                      m_defaultStreamBound = false;
     bool                      m_fixedPixelsWithShaders = false;

@@ -202,7 +202,7 @@ namespace dxup::d3d8 {
 
   class Device8 final : public IDirect3DDevice8 {
   public:
-    Device8(Interface8* parent, IDirect3DDevice9* device);
+    Device8(Interface8* parent, IDirect3DDevice9* device, bool multithreaded);
     ~Device8();
 
     // The wrapper of a Direct3D 9 object, made the first time; it gets a
@@ -388,6 +388,7 @@ namespace dxup::d3d8 {
     std::vector<StateBlock8> m_stateBlocks;
     std::unique_ptr<StateBlock8> m_recording;   // between BeginStateBlock and EndStateBlock
     DWORD m_vertexShaderHandle = 0;
+    bool m_multithreaded = false;   // D3DCREATE_MULTITHREADED: calls lock m_mutex
     DWORD m_pixelShaderHandle = 0;
     UINT m_baseVertexIndex = 0;
     UINT m_streamStrides[16] = {};

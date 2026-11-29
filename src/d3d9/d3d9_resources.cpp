@@ -245,7 +245,7 @@ namespace dxup::d3d9 {
       void* data = nullptr;
       uint32_t pitch = 0;
       if (!m_texture->lock(m_subresource, rect ? &r : nullptr, (flags & D3DLOCK_READONLY) != 0, &data, &pitch,
-                           (flags & D3DLOCK_DISCARD) != 0)) {
+                           (flags & D3DLOCK_DISCARD) != 0, !(flags & D3DLOCK_NO_DIRTY_UPDATE))) {
         locked->pBits = nullptr;
         locked->Pitch = 0;
         return D3DERR_INVALIDCALL;
@@ -394,7 +394,7 @@ namespace dxup::d3d9 {
     void* data = nullptr;
     uint32_t rowPitch = 0, slicePitch = 0;
     if (!m_texture->lockBox(m_level, box ? &b : nullptr, (flags & D3DLOCK_READONLY) != 0, &data, &rowPitch, &slicePitch,
-                            (flags & D3DLOCK_DISCARD) != 0))
+                            (flags & D3DLOCK_DISCARD) != 0, !(flags & D3DLOCK_NO_DIRTY_UPDATE)))
       return D3DERR_INVALIDCALL;
     locked->pBits = data;
     locked->RowPitch = INT(rowPitch);
@@ -429,6 +429,17 @@ namespace dxup::d3d9 {
     if (this->m_device->multithreaded()) guard.lock();
     legacy::Texture* texture = m_texture.get();
     this->m_device->run([texture](legacy::Device&) { texture->markGpuWritten(); });
+  }
+
+  template<typename Base>
+  HRESULT TextureCommon<Base>::addDirtyRegion(uint32_t face, const legacy::Box* box) {
+    std::unique_lock<std::recursive_mutex> guard(this->m_device->mutex(), std::defer_lock);
+    if (this->m_device->multithreaded()) guard.lock();
+    legacy::Texture* texture = m_texture.get();
+    const bool all = !box;
+    const legacy::Box region = box ? *box : legacy::Box{};
+    this->m_device->run([texture, face, all, region](legacy::Device&) { texture->addDirtyRegion(face, all ? nullptr : &region); });
+    return D3D_OK;
   }
 
   template class TextureCommon<IDirect3DTexture9>;
@@ -498,6 +509,13 @@ namespace dxup::d3d9 {
     return m_surfaces[level]->LockRect(locked, rect, flags);
   }
 
+  HRESULT Texture2D::AddDirtyRect(const RECT* rect) {
+    if (!rect)
+      return addDirtyRegion(0, nullptr);
+    const legacy::Box box = { uint32_t(rect->left), uint32_t(rect->top), 0, uint32_t(rect->right), uint32_t(rect->bottom), 1 };
+    return addDirtyRegion(0, &box);
+  }
+
   HRESULT Texture2D::UnlockRect(UINT level) {
     if (level >= m_surfaces.size())
       return D3DERR_INVALIDCALL;
@@ -556,6 +574,15 @@ namespace dxup::d3d9 {
     if (uint32_t(face) >= 6 || level >= levels)
       return D3DERR_INVALIDCALL;
     return m_surfaces[uint32_t(face) * levels + level]->LockRect(locked, rect, flags);
+  }
+
+  HRESULT CubeTexture::AddDirtyRect(D3DCUBEMAP_FACES face, const RECT* rect) {
+    if (UINT(face) >= 6)
+      return D3DERR_INVALIDCALL;
+    if (!rect)
+      return addDirtyRegion(uint32_t(face), nullptr);
+    const legacy::Box box = { uint32_t(rect->left), uint32_t(rect->top), 0, uint32_t(rect->right), uint32_t(rect->bottom), 1 };
+    return addDirtyRegion(uint32_t(face), &box);
   }
 
   HRESULT CubeTexture::UnlockRect(D3DCUBEMAP_FACES face, UINT level) {
@@ -617,6 +644,13 @@ namespace dxup::d3d9 {
     if (level >= m_volumes.size())
       return D3DERR_INVALIDCALL;
     return m_volumes[level]->LockBox(locked, box, flags);
+  }
+
+  HRESULT VolumeTexture::AddDirtyBox(const D3DBOX* box) {
+    if (!box)
+      return addDirtyRegion(0, nullptr);
+    const legacy::Box region = { box->Left, box->Top, box->Front, box->Right, box->Bottom, box->Back };
+    return addDirtyRegion(0, &region);
   }
 
   HRESULT VolumeTexture::UnlockBox(UINT level) {

@@ -1068,6 +1068,22 @@ namespace dxup::legacy {
         m_ctx->writeMappedBuffer(buffer->raw, offset, data, size, size_t(lineEnd - offset));
       }
 
+      HRESULT writeBufferDiscard(DirectBuffer* buffer, UINT offset, const void* data, UINT size) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (HRESULT hr = mapBuffer(buffer, D3D11_MAP_WRITE_DISCARD, 0, &mapped); FAILED(hr))
+          return hr;
+        // Whole lines of the write-combined memory: zeros past the bytes to
+        // the line's end inside the buffer, as writeBuffer pads.
+        uint8_t* target = static_cast<uint8_t*>(mapped.pData) + offset;
+        std::memcpy(target, data, size);
+        const uint64_t end = uint64_t(offset) + size;
+        const uint64_t lineEnd = (std::min)((end + 63) & ~uint64_t(63), uint64_t(buffer->desc().ByteWidth));
+        if (lineEnd > end)
+          std::memset(target + size, 0, size_t(lineEnd - end));
+        m_ctx->unmapBuffer(buffer->raw);
+        return S_OK;
+      }
+
       void writeBufferWith(DirectBuffer* buffer, UINT offset, UINT size, IBackendContext::WriteFn fn, void* user,
                            IBackendContext::PackFn pack, void* packUser, UINT dataSize) {
         m_ctx->writeMappedBufferWith(buffer ? buffer->raw : nullptr, offset, size, fn, user, pack, packUser, dataSize);
@@ -3976,6 +3992,15 @@ namespace dxup::legacy {
       return S_OK;
     static_cast<DirectContext*>(context)->writeBuffer(static_cast<DirectBuffer*>(buffer), offset, data, size);
     return S_OK;
+  }
+
+  HRESULT WINAPI directWriteBufferDiscard(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, const void* data,
+                                          UINT size) {
+    if (!buffer)
+      return S_OK;
+    if (!data)
+      return E_INVALIDARG;
+    return static_cast<DirectContext*>(context)->writeBufferDiscard(static_cast<DirectBuffer*>(buffer), offset, data, size);
   }
 
   HRESULT WINAPI directWriteBufferWith(ID3D11DeviceContext* context, ID3D11Buffer* buffer, UINT offset, UINT size,
