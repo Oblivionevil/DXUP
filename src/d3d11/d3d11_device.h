@@ -94,12 +94,12 @@ namespace dxup {
       uint32_t high = lane2 ^ ((lane3 >> 17) | (lane3 << 15));
       low  ^= low >> 16;  low  *= 0x85ebca6bu; low  ^= low >> 13;
       high ^= high >> 16; high *= 0xc2b2ae35u; high ^= high >> 13;
-      // 64 bits of hash where size_t has them, 32 where it does not.
-#if defined(_M_IX86)
-      return size_t(low ^ ((high >> 7) | (high << 25)));
-#else
-      return size_t(low) | (size_t(high) << 32);
-#endif
+      // The lanes' halves join in one word: above each other where size_t
+      // has 64 bits, folded together where it has 32 and has no room for
+      // them (a shift by the width of the type is undefined, so the shift
+      // goes to nothing there).
+      constexpr unsigned kHighShift = sizeof(size_t) >= 8 ? 32u : 0u;
+      return size_t(low) ^ (size_t(high) << kHighShift);
     }
   };
 
