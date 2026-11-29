@@ -389,11 +389,11 @@ namespace dxup::d3d12 {
       std::memcpy(&bits, &sharpness, sizeof(bits));
       drawScalePass(sharpenPso, dst, dstFormat, scaled, dstFormat, bits);
     }
-    // What comes next (the FPS overlay, Present) copies into the buffer or
-    // moves it on from here. The transition stays pending: it goes with the
-    // next command's batch (Present's own, or the copy's), where it folds
-    // with the transition that command makes.
-    transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    // Left a render target: the command that reads the buffer next (the
+    // overlay's copy, Present) transitions it from there itself. A copy
+    // dest here was one more transition of a just rendered target for a
+    // copy that may never come, which on AMD has the driver resolve a
+    // picture nothing reads yet.
 
     // Give the application its state back.
     restoreAfterInternalPass();
@@ -427,8 +427,7 @@ namespace dxup::d3d12 {
     uint32_t bits;
     std::memcpy(&bits, &gamma, sizeof(bits));
     drawScalePass(pso, dst, dstFormat, src, srcFormat, bits);
-    // Pending, as after scaleImage.
-    transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    // Left a render target, as after scaleImage.
     restoreAfterInternalPass();
     m_copyOpsSinceFlush++;
     return true;
