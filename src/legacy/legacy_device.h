@@ -419,6 +419,14 @@ namespace dxup::legacy {
     bool writeBuffer(ID3D11Buffer* buffer, uint32_t offset, const void* data, uint32_t size, bool discard);
     // Whether textures of a format can be created directly (else converted).
     bool supports(DXGI_FORMAT format, UINT usage) const;
+    // What an upload converts its rows in and packs them back with: kept and
+    // grown across uploads (a frame of small textures made a vector for
+    // each), each sized for an upload of no more than this many bytes, with
+    // the half again a vector's own growth can add. Only the thread making
+    // the core's calls touches them, and it makes one call at a time.
+    static constexpr size_t kUploadScratchBytes = 8u << 20;
+    std::vector<uint32_t>& convertScratch() { return m_convertScratch; }
+    std::vector<uint8_t>& packScratch() { return m_packScratch; }
 
     // ---- Presentation ----
     // Shows a surface in the window (scaled to the window's client area).
@@ -448,6 +456,10 @@ namespace dxup::legacy {
         changeRenderState(state, value);
     }
     uint32_t renderState(uint32_t state) const { return state < RsCount ? m_renderStates[state] : 0; }
+    // Render states in bulk, a state block's whole set: the four words of a
+    // 256-bit mask say which, and what the device already holds is compared
+    // once here rather than by the caller, state by state.
+    void     setRenderStates(const uint32_t* values, const uint64_t* mask);
     void     setTextureStageState(uint32_t stage, uint32_t type, uint32_t value);
     uint32_t textureStageState(uint32_t stage, uint32_t type) const;
     // Samplers 0-15, and 16-19 of vertex shaders.
@@ -619,6 +631,9 @@ namespace dxup::legacy {
     };
     void drawQuad(ID3D11PixelShader* shader, const float rect[4], const float texRect[4], const float color[4],
                   float depth, float keyEnabled, uint32_t binds);
+    // What a quad changed that the next draw sets again: its own bindings and
+    // those the caller says (binds) it bound for it.
+    void markQuadBinds(uint32_t binds);
     // A texture bound as a target outside bindTargets (quads): D3D11 may
     // unbind its views from the shader stages, so those slots are unknown.
     void forgetBoundViews(Texture* texture);
@@ -637,6 +652,10 @@ namespace dxup::legacy {
       }
     }
     void markTargetsWritten();
+    // A texture of the format and size an application-memory blit's source
+    // needs: the one kept for it or a new one, most recently used first, the
+    // oldest dropped for it to fit (made is the blit's own when it does not).
+    Texture* blitSource(Format format, uint32_t width, uint32_t height, std::shared_ptr<Texture>& made);
     // Points drawn as quads (point sprites, sizes above one pixel): a
     // geometry shader per vertex output layout.
     bool expandPoints() const;
@@ -672,6 +691,8 @@ namespace dxup::legacy {
     WorkerConstants* m_workerConstants[2] = {};
     uint64_t m_changedConstants[2] = { ~0ull, ~0ull };   // groups of 4 floats changed since the last upload
     std::vector<uint8_t> m_uploadScratch;   // a constant window with def constants
+    std::vector<uint32_t> m_convertScratch;   // rows an upload converts into
+    std::vector<uint8_t> m_packScratch;       // and the rows it packs back
     Ref<ID3D11Device>               m_device;
     Ref<ID3D11DeviceContext>        m_context;
     Ref<IDXGIFactory2>              m_factory;
@@ -701,8 +722,20 @@ namespace dxup::legacy {
     Ref<ID3D11VertexShader>         m_quadVs;
     Ref<ID3D11PixelShader>          m_clearPs;
     Ref<ID3D11PixelShader>          m_blitPs;
-    // Application memory blitted onto GPU targets goes through this one.
-    std::shared_ptr<Texture>        m_blitSource;
+    // Application memory blitted onto GPU targets goes through a texture of
+    // the format and size the source needs: the last kBlitSources of them,
+    // most recent first, their memory no more than kBlitSourceBudget bytes
+    // (a game alternating sizes - fonts, tiles, sprites - made a texture and
+    // a view for every blit).
+    struct BlitSource {
+      std::shared_ptr<Texture> texture;
+      size_t   bytes = 0;
+      uint32_t width = 0, height = 0;
+      Format   format = FormatUnknown;
+    };
+    static constexpr uint32_t kBlitSources = 8;
+    static constexpr size_t kBlitSourceBudget = 64u << 20;
+    BlitSource                      m_blitSources[kBlitSources];
     Ref<ID3D11PixelShader>          m_gammaPs;
     Ref<ID3D11Texture2D>            m_gammaTexture;
     Ref<ID3D11ShaderResourceView>   m_gammaView;

@@ -1867,9 +1867,18 @@ namespace dxup::d3d9 {
     DeviceLock lock(this);
     StateBlock* recording = m_recording;
     m_recording = nullptr;
-    for (uint32_t state = 0; state < 256; state++)
+    // A state block holds up to 256 render states: applied as one call with
+    // the mask of the ones it holds (256 recorded commands on the worker
+    // before, each a state the block may not even change).
+    std::array<uint32_t, 256> renderValues = {};
+    std::array<uint64_t, 4> renderMask = {};
+    for (uint32_t state = 0; state < 256; state++) {
+      renderValues[state] = s.renderStates[state];
       if (s.renderStatesSet.test(state))
-        run([state, value = s.renderStates[state]](legacy::Device& core) { core.setRenderState(state, value); });
+        renderMask[state >> 6] |= 1ull << (state & 63);
+    }
+    if (renderMask[0] || renderMask[1] || renderMask[2] || renderMask[3])
+      run([values = renderValues, mask = renderMask](legacy::Device& core) { core.setRenderStates(values.data(), mask.data()); });
     for (uint32_t stage = 0; stage < 8; stage++)
       for (uint32_t type = 0; type < 33; type++)
         if (s.stageStatesSet[stage].test(type))

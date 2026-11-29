@@ -704,11 +704,9 @@ namespace dxup::ddraw {
     uint32_t pitch = 0;
     if (m_texture->lock(m_subresource, nullptr, true, &data, &pitch)) {
       const Format format = m_texture->desc().format;
-      const uint32_t bpp = legacy::formatInfo(format).bytesPerBlock;
       for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++)
-          static_cast<uint32_t*>(m_dcBits)[size_t(y) * w + x] =
-            legacy::toArgb(format, static_cast<const uint8_t*>(data) + size_t(y) * pitch + size_t(x) * bpp, nullptr);
+        legacy::rowToArgb(format, static_cast<const uint8_t*>(data) + size_t(y) * pitch, w, nullptr,
+                          static_cast<uint32_t*>(m_dcBits) + size_t(y) * w);
       m_texture->unlock(m_subresource);
     }
     m_dcOriginal.assign(static_cast<const uint32_t*>(m_dcBits), static_cast<const uint32_t*>(m_dcBits) + size_t(w) * h);
@@ -759,7 +757,7 @@ namespace dxup::ddraw {
     return m_dd->window();
   }
 
-  legacy::Texture* Surface::gpuSource(Surface* source, uint32_t& subresource) {
+  legacy::Texture* Surface::gpuSource(Surface* source, uint32_t& subresource, std::shared_ptr<legacy::Texture>& kept) {
     legacy::Texture* texture = source->m_texture.get();
     subresource = source->m_subresource;
     if (!texture)
@@ -771,24 +769,62 @@ namespace dxup::ddraw {
     // (as the core's blits upload it), with the palette of P8 surfaces.
     const legacy::Format format = texture->desc().format;
     const uint32_t width = texture->width(subresource), height = texture->height(subresource);
-    if (!m_gpuStage || m_gpuStage->desc().format != format || m_gpuStage->desc().width != width
-     || m_gpuStage->desc().height != height) {
+    uint32_t slot = kGpuStages;
+    for (uint32_t i = 0; i < kGpuStages && slot == kGpuStages; i++)
+      if (m_gpuStages[i].texture && m_gpuStages[i].format == format && m_gpuStages[i].width == width
+       && m_gpuStages[i].height == height)
+        slot = i;
+    legacy::Texture* stage = nullptr;   // the cache's, or the caller's for a source too large
+    if (slot == kGpuStages) {
       legacy::TextureDesc td;
       td.width = width;
       td.height = height;
       td.format = format;
-      m_gpuStage = std::make_shared<legacy::Texture>(m_dd->legacyDevice(), td);
-      if (!m_gpuStage->valid() || !m_gpuStage->srv()) {
-        m_gpuStage.reset();
+      GpuStage made;
+      made.width = width;
+      made.height = height;
+      made.format = format;
+      made.bytes = size_t(width) * height * legacy::formatInfo(format).bytesPerBlock;
+      made.texture = std::make_shared<legacy::Texture>(m_dd->legacyDevice(), td);
+      if (!made.texture->valid() || !made.texture->srv())
         return nullptr;
+      if (made.bytes > kGpuStageBudget) {
+        // More than the cache keeps: the caller holds this one for the blit
+        // it asked for, as the core's blit staging leaves an oversized
+        // source to its own caller, and the surface keeps none of it.
+        kept = std::move(made.texture);
+        stage = kept.get();
+      } else {
+        // The oldest goes, and the ones its memory needs to fit after it.
+        size_t total = made.bytes;
+        for (const GpuStage& cached : m_gpuStages)
+          total += cached.bytes;
+        total -= m_gpuStages[kGpuStages - 1].bytes;
+        for (uint32_t i = kGpuStages - 1; i > 0; i--)
+          m_gpuStages[i] = std::move(m_gpuStages[i - 1]);
+        m_gpuStages[0] = std::move(made);
+        // The oldest go until it fits, never the newest two: the request
+        // before this one may still be filling its texture.
+        for (uint32_t i = kGpuStages - 1; i > 1 && total > kGpuStageBudget; i--) {
+          total -= m_gpuStages[i].bytes;
+          m_gpuStages[i] = GpuStage();
+        }
+        stage = m_gpuStages[0].texture.get();
       }
+    } else {
+      // The one asked for first: the ones behind it are the older.
+      while (slot > 0) {
+        std::swap(m_gpuStages[slot], m_gpuStages[slot - 1]);
+        slot--;
+      }
+      stage = m_gpuStages[0].texture.get();
     }
     void* from = nullptr;
     void* to = nullptr;
     uint32_t fromPitch = 0, toPitch = 0;
     if (!texture->lock(subresource, nullptr, true, &from, &fromPitch))
       return nullptr;
-    if (!m_gpuStage->lock(0, nullptr, false, &to, &toPitch, true)) {
+    if (!stage->lock(0, nullptr, false, &to, &toPitch, true)) {
       texture->unlock(subresource);
       return nullptr;
     }
@@ -797,16 +833,16 @@ namespace dxup::ddraw {
     for (uint32_t row = 0; row < rows; row++)
       std::memcpy(static_cast<uint8_t*>(to) + size_t(row) * toPitch, static_cast<const uint8_t*>(from) + size_t(row) * fromPitch,
         rowBytes);
-    m_gpuStage->unlock(0);
+    stage->unlock(0);
     texture->unlock(subresource);
     if (format == legacy::FormatP8) {
       // The source's palette, else the primary's (the screen's colours).
       const Palette* palette = source->m_palette ? source->m_palette : m_palette;
       static const uint32_t black[256] = {};
-      m_gpuStage->setPalette(palette ? palette->argb() : black);
+      stage->setPalette(palette ? palette->argb() : black);
     }
     subresource = 0;
-    return m_gpuStage.get();
+    return stage;
   }
 
   HRESULT Surface::presentTo(const RECT* screenRect, Surface* source, const RECT* sourceRect, DWORD syncInterval) {
@@ -818,7 +854,8 @@ namespace dxup::ddraw {
     if (!window)
       return DD_OK;
     uint32_t subresource = 0;
-    legacy::Texture* texture = gpuSource(source, subresource);
+    std::shared_ptr<legacy::Texture> staged;   // a source too large for the cache
+    legacy::Texture* texture = gpuSource(source, subresource, staged);
     if (!texture)
       return DDERR_GENERIC;
     const HRESULT hr = device->present(texture, reinterpret_cast<const legacy::Rect*>(sourceRect), window, syncInterval,
@@ -917,7 +954,8 @@ namespace dxup::ddraw {
       device->fillArgb(m_composed.get(), 0, &target, fillArgb);
     } else {
       uint32_t subresource = 0;
-      legacy::Texture* texture = gpuSource(source, subresource);
+      std::shared_ptr<legacy::Texture> staged;   // a source too large for the cache
+      legacy::Texture* texture = gpuSource(source, subresource, staged);
       if (!texture)
         return DDERR_OUTOFVIDEOMEMORY;
       const legacy::Rect from = srcRect ? *reinterpret_cast<const legacy::Rect*>(srcRect)

@@ -798,13 +798,26 @@ namespace dxup::legacy {
     const uint8_t* src = level.data.data() + srcOffset;
     const uint32_t bw = box.right - box.left, bh = box.bottom - box.top, bd = box.back - box.front;
     const bool keyed = m_colorKeyEnabled;
+    const uint32_t bpp = info.bytesPerBlock;
+    // Converted texels and the ones packed back into the format: the
+    // device's scratch, which keeps what the largest upload so far needed
+    // (a frame of small uploads made a vector for each). Past the cap they
+    // are the upload's own, as they were. A converted texel takes four
+    // bytes, the packed one the format's width: the cap is on the wider.
+    const size_t texels = size_t(bw) * bh * bd;
+    const bool kept = texels * (std::max)(4u, bpp) <= Device::kUploadScratchBytes;
+    std::vector<uint32_t> ownConverted;
+    std::vector<uint8_t> ownPacked;
+    std::vector<uint32_t>& converted = kept ? m_device->convertScratch() : ownConverted;
+    std::vector<uint8_t>& packed = kept ? m_device->packScratch() : ownPacked;
     if (m_desc.format == FormatA2R10G10B10) {
-      std::vector<uint8_t> swapped(size_t(bw) * bh * bd * 4);
+      std::vector<uint8_t>& swapped = packed;   // four bytes a texel, as packed
+      swapped.resize(texels * 4);
       for (uint32_t z = 0; z < bd; z++)
         for (uint32_t y = 0; y < bh; y++)
           std::memcpy(swapped.data() + (size_t(z) * bh + y) * bw * 4, src + size_t(z) * srcSlice + size_t(y) * srcPitch,
                       size_t(bw) * 4);
-      swapRedBlue1010102(swapped.data(), size_t(bw) * bh * bd);
+      swapRedBlue1010102(swapped.data(), texels);
       write(subresource, box, swapped.data(), bw * 4, bw * bh * 4);
       return;
     }
@@ -816,20 +829,28 @@ namespace dxup::legacy {
       }
       return;
     }
-    std::vector<uint32_t> converted(size_t(bw) * bh * bd);
-    const uint32_t bpp = info.bytesPerBlock;
+    converted.resize(texels);
     const bool yuv = m_desc.format == FormatYUY2 || m_desc.format == FormatUYVY;
     for (uint32_t z = 0; z < bd; z++) {
       for (uint32_t y = 0; y < bh; y++) {
         // Rows from the level's start: YUY2 and UYVY pairs share their chroma
         // with the texel beside them.
         const uint8_t* row = level.data.data() + size_t(box.front + z) * srcSlice + size_t(box.top + y) * srcPitch;
+        uint32_t* out = converted.data() + (size_t(z) * bh + y) * bw;
+        if (!yuv) {
+          rowToArgb(m_desc.format, row + size_t(box.left) * bpp, bw, m_palette.data(), out);
+          if (!keyed)
+            continue;
+          for (uint32_t x = 0; x < bw; x++)
+            if ((out[x] & 0x00ffffffu) == (m_colorKey & 0x00ffffffu))
+              out[x] = 0;
+          continue;
+        }
         for (uint32_t x = 0; x < bw; x++) {
-          const uint32_t texel = box.left + x;
-          uint32_t argb = yuv ? yuvToArgb(m_desc.format, row, texel) : toArgb(m_desc.format, row + size_t(texel) * bpp, m_palette.data());
+          uint32_t argb = yuvToArgb(m_desc.format, row, box.left + x);
           if (keyed && (argb & 0x00ffffffu) == (m_colorKey & 0x00ffffffu))
             argb = 0;
-          converted[(size_t(z) * bh + y) * bw + x] = argb;
+          out[x] = argb;
         }
       }
     }
@@ -838,9 +859,10 @@ namespace dxup::legacy {
       return;
     }
     // A direct format with a color key or alpha bit to fix: back to the format.
-    std::vector<uint8_t> packed(converted.size() * bpp);
-    for (size_t i = 0; i < converted.size(); i++)
-      fromArgb(m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format, converted[i], packed.data() + i * bpp);
+    packed.resize(texels * bpp);
+    const Format packFormat = m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format;
+    for (size_t i = 0; i < texels; i += bw)
+      rowFromArgb(packFormat, reinterpret_cast<const uint8_t*>(converted.data() + i), 4, bw, packed.data() + i * bpp);
     m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), bw * bpp, bw * bh * bpp);
     level.uploaded = true;
   }
@@ -951,11 +973,7 @@ namespace dxup::legacy {
           if (m_desc.format == FormatA2R10G10B10)
             swapRedBlue1010102(dst, w);
         } else {
-          for (uint32_t x = 0; x < w; x++) {
-            uint32_t argb;
-            std::memcpy(&argb, src + x * 4, 4);
-            fromArgb(m_desc.format, argb, dst + size_t(x) * bpp);
-          }
+          rowFromArgb(m_desc.format, src, 4, w, dst);
         }
       }
       m_device->context()->Unmap(copy, 0);
@@ -2538,6 +2556,15 @@ namespace dxup::legacy {
       const auto texture = [](uint32_t arg) { return (arg & 0xf) == 2; };
       return (texture(arg1) && op != 3) || (texture(arg2) && op != 2) || (texture(arg0) && (op == 25 || op == 26));
     }
+  }
+
+  void Device::setRenderStates(const uint32_t* values, const uint64_t* mask) {
+    // setRenderState compares, so a state block that sets what the device
+    // holds leaves it alone: the same result the caller's own per-state loop
+    // had, in one call (one recorded command on the worker, not 256).
+    for (uint32_t state = 0; state < 256; state++)
+      if ((mask[state >> 6] >> (state & 63)) & 1)
+        setRenderState(state, values[state]);
   }
 
   void Device::changeRenderState(uint32_t state, uint32_t value) {
@@ -5708,6 +5735,10 @@ namespace dxup::legacy {
     }
     m_context->RSSetState(m_quadRaster.get());
     m_context->Draw(4, 0);
+    markQuadBinds(binds);
+  }
+
+  void Device::markQuadBinds(uint32_t binds) {
     // The next draw sets again what the quad changed, nothing else (a
     // partial clear or blit each frame rebound every texture, sampler and
     // stream). Its own: constant buffers (with the shader stages), input
@@ -5761,15 +5792,6 @@ namespace dxup::legacy {
     if (m_targetsDirty)
       bindTargets();
     const bool srgb = m_renderStates[RsSrgbWriteEnable] != 0;
-    ID3D11RenderTargetView* rtvs[kMaxRenderTargets] = {};
-    for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
-      Texture* target = m_renderTargets[i];
-      if (!target || target->nullTarget() || !(flags & ClearTarget))
-        continue;
-      target->flush(false);
-      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb);
-    }
-    ID3D11DepthStencilView* dsv = (flags & (ClearZBuffer | ClearStencil)) && m_depthStencil ? m_depthStencil->dsv() : nullptr;
     float rgba[4];
     colorToFloats(color, rgba);
     Rect full = { int32_t(m_viewport.x), int32_t(m_viewport.y), int32_t(m_viewport.x + m_viewport.width),
@@ -5783,11 +5805,65 @@ namespace dxup::legacy {
       if (full.left >= full.right || full.top >= full.bottom)
         return;
     }
+    // The rects cut to the viewport and the scissor: what Direct3D 9 clears.
+    auto clipped = [&](const Rect& rect) {
+      return Rect{ (std::max)(rect.left, full.left), (std::max)(rect.top, full.top),
+                   (std::min)(rect.right, full.right), (std::min)(rect.bottom, full.bottom) };
+    };
+    // Rects the clamp leaves empty draw nothing (a viewport or scissor that
+    // misses them, rects off the target): a clear with none of them flushes
+    // no target, marks none written and binds nothing, so the next draw has
+    // none of its work to set again either.
+    const uint32_t rectCount = count ? count : 1;
+    Rect firstDrawn = {};
+    uint32_t firstRect = 0;
+    while (firstRect < rectCount) {
+      firstDrawn = count ? clipped(rects[firstRect]) : full;
+      if (firstDrawn.left < firstDrawn.right && firstDrawn.top < firstDrawn.bottom)
+        break;
+      firstRect++;
+    }
+    if (firstRect == rectCount)
+      return;
+    ID3D11RenderTargetView* rtvs[kMaxRenderTargets] = {};
+    for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
+      Texture* target = m_renderTargets[i];
+      if (!target || target->nullTarget() || !(flags & ClearTarget))
+        continue;
+      target->flush(false);
+      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb);
+    }
+    ID3D11DepthStencilView* dsv = (flags & (ClearZBuffer | ClearStencil)) && m_depthStencil ? m_depthStencil->dsv() : nullptr;
     Texture* first = m_renderTargets[0] ? m_renderTargets[0] : m_depthStencil;
     const uint32_t targetWidth = first ? first->width(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.right;
     const uint32_t targetHeight = first ? first->height(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.bottom;
-    const bool whole = !count && full.left == 0 && full.top == 0 && uint32_t(full.right) >= targetWidth
-      && uint32_t(full.bottom) >= targetHeight;
+    // What a whole-target clear would cover: ClearRenderTargetView and
+    // ClearDepthStencilView clear whole surfaces, the quads only the part of
+    // them the viewport and the scissor reach. The largest of the surfaces
+    // cleared is the one the rect (or the viewport) has to cover: a depth
+    // buffer larger than the colour target keeps what is outside it.
+    uint32_t clearWidth = targetWidth, clearHeight = targetHeight;
+    for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
+      if (!rtvs[i])
+        continue;
+      clearWidth = (std::max)(clearWidth, m_renderTargets[i]->width(m_renderTargetSubresources[i]));
+      clearHeight = (std::max)(clearHeight, m_renderTargets[i]->height(m_renderTargetSubresources[i]));
+    }
+    if (dsv) {
+      clearWidth = (std::max)(clearWidth, m_depthStencil->width(0));
+      clearHeight = (std::max)(clearHeight, m_depthStencil->height(0));
+    }
+    // One rect over the whole target clears it as ClearRenderTargetView
+    // does (a game clearing its depth or colour in a single call took the
+    // quad path, with a pipeline and a draw for it). Signed and not empty:
+    // a rect left of or above the target clamps to one at 0 whose right and
+    // bottom are negative, which as unsigned covered any target.
+    const Rect only = count == 1 && rects ? clipped(rects[0]) : Rect{};
+    const bool whole = (!count && full.left == 0 && full.top == 0 && full.right >= int32_t(clearWidth)
+                        && full.bottom >= int32_t(clearHeight))
+                    || (count == 1 && rects && only.left <= 0 && only.top <= 0 && only.left < only.right
+                        && only.top < only.bottom && only.right >= int32_t(clearWidth)
+                        && only.bottom >= int32_t(clearHeight));
     for (uint32_t i = 0; i < kMaxRenderTargets; i++)
       if (rtvs[i])
         m_renderTargets[i]->markGpuWritten();
@@ -5833,30 +5909,83 @@ namespace dxup::legacy {
     for (Texture* target : m_renderTargets)
       forgetBoundViews(target);
     forgetBoundViews(m_depthStencil);
-    const uint32_t rectCount = count ? count : 1;
-    for (uint32_t i = 0; i < rectCount; i++) {
-      Rect r = count ? rects[i] : full;
-      r.left = (std::max)(r.left, full.left);
-      r.top = (std::max)(r.top, full.top);
-      r.right = (std::min)(r.right, full.right);
-      r.bottom = (std::min)(r.bottom, full.bottom);
+    // What every rect's quad draws with: bound once for the clear rather
+    // than per rect, and marked for the next draw as drawQuad marks the
+    // caller's binds (the context keeps these after the clear, not the
+    // states the device holds). Only the scissor cuts the rects.
+    ID3D11DepthStencilView* view = dsv ? dsv : (m_depthStencil ? m_depthStencil->dsv() : nullptr);
+    ID3D11RenderTargetView* targets[kMaxRenderTargets] = {};
+    for (uint32_t t = 0; t < kMaxRenderTargets; t++)
+      targets[t] = m_renderTargets[t] && !m_renderTargets[t]->nullTarget()
+        ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb) : nullptr;
+    m_context->OMSetRenderTargets(kMaxRenderTargets, targets, view);
+    m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
+    m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
+    m_context->RSSetViewports(1, &vp);
+    markQuadBinds(QuadTargets | QuadViewport | QuadStates);
+    for (uint32_t i = firstRect; i < rectCount; i++) {
+      const Rect r = i == firstRect ? firstDrawn : (count ? clipped(rects[i]) : full);
       if (r.left >= r.right || r.top >= r.bottom)
         continue;
-      // drawQuad unbinds everything: targets again each time.
-      ID3D11DepthStencilView* view = dsv ? dsv : (m_depthStencil ? m_depthStencil->dsv() : nullptr);
-      ID3D11RenderTargetView* targets[kMaxRenderTargets] = {};
-      for (uint32_t t = 0; t < kMaxRenderTargets; t++)
-        targets[t] = m_renderTargets[t] && !m_renderTargets[t]->nullTarget()
-          ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb) : nullptr;
-      m_context->OMSetRenderTargets(kMaxRenderTargets, targets, view);
-      m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
-      m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
-      m_context->RSSetViewports(1, &vp);
       D3D11_RECT scissor = { r.left, r.top, r.right, r.bottom };
       m_context->RSSetScissorRects(1, &scissor);
       const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
-      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, QuadTargets | QuadViewport | QuadStates);
+      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, 0);
     }
+  }
+
+  Texture* Device::blitSource(Format format, uint32_t width, uint32_t height, std::shared_ptr<Texture>& made) {
+    uint32_t found = kBlitSources;
+    for (uint32_t i = 0; i < kBlitSources; i++) {
+      if (m_blitSources[i].texture && m_blitSources[i].format == format && m_blitSources[i].width == width
+       && m_blitSources[i].height == height) {
+        found = i;
+        break;
+      }
+    }
+    if (found == kBlitSources) {
+      BlitSource entry;
+      entry.width = width;
+      entry.height = height;
+      entry.format = format;
+      entry.bytes = size_t(width) * height * formatInfo(format).bytesPerBlock;
+      TextureDesc td;
+      td.width = width;
+      td.height = height;
+      td.format = format;
+      entry.texture = std::make_shared<Texture>(this, td);
+      if (!entry.texture->valid() || !entry.texture->srv())
+        return nullptr;
+      if (entry.bytes > kBlitSourceBudget) {
+        // More than the cache keeps: this blit's own.
+        made = std::move(entry.texture);
+        return made.get();
+      }
+      // What the cache would hold with it, past the one the shift drops.
+      size_t total = entry.bytes;
+      for (const BlitSource& kept : m_blitSources)
+        total += kept.bytes;
+      total -= m_blitSources[kBlitSources - 1].bytes;
+      for (uint32_t i = kBlitSources - 1; i > 0; i--)
+        m_blitSources[i] = std::move(m_blitSources[i - 1]);
+      m_blitSources[0] = std::move(entry);
+      // The oldest go until it fits (a blit of a whole frame leaves the
+      // others no room, as the one texture it replaced did), but never the
+      // newest two: the request before this one handed its texture to a
+      // blit that may still be filling it, so the total can pass the
+      // budget by that one.
+      for (uint32_t i = kBlitSources - 1; i > 1 && total > kBlitSourceBudget; i--) {
+        total -= m_blitSources[i].bytes;
+        m_blitSources[i] = BlitSource();
+      }
+      return m_blitSources[0].texture.get();
+    }
+    // The one asked for first: the ones behind it are the older.
+    BlitSource used = std::move(m_blitSources[found]);
+    for (uint32_t i = found; i > 0; i--)
+      m_blitSources[i] = std::move(m_blitSources[i - 1]);
+    m_blitSources[0] = std::move(used);
+    return m_blitSources[0].texture.get();
   }
 
   void Device::blit(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, Texture* src, uint32_t srcSubresource,
@@ -5875,27 +6004,19 @@ namespace dxup::legacy {
      && !formatInfo(src->desc().format).block && src->desc().format != FormatP8) {
       const uint32_t w = src->width(srcSubresource), h = src->height(srcSubresource);
       const TextureDesc& sd = src->desc();
-      if (!m_blitSource || m_blitSource->desc().width != w || m_blitSource->desc().height != h
-       || m_blitSource->desc().format != sd.format) {
-        TextureDesc td;
-        td.width = w;
-        td.height = h;
-        td.format = sd.format;
-        m_blitSource = std::make_shared<Texture>(this, td);
-        if (!m_blitSource->valid() || !m_blitSource->srv())
-          m_blitSource.reset();
-      }
+      std::shared_ptr<Texture> made;   // over the cache's budget: this blit's own
+      Texture* stage = blitSource(sd.format, w, h, made);
       void* from = nullptr;
       void* to = nullptr;
       uint32_t fromPitch = 0, toPitch = 0;
-      if (m_blitSource && src->lock(srcSubresource, nullptr, true, &from, &fromPitch)) {
-        if (m_blitSource->lock(0, nullptr, false, &to, &toPitch, true)) {
+      if (stage && src->lock(srcSubresource, nullptr, true, &from, &fromPitch)) {
+        if (stage->lock(0, nullptr, false, &to, &toPitch, true)) {
           const size_t rowBytes = size_t(w) * formatInfo(sd.format).bytesPerBlock;
           for (uint32_t y = 0; y < h; y++)
             std::memcpy(static_cast<uint8_t*>(to) + size_t(y) * toPitch, static_cast<const uint8_t*>(from) + size_t(y) * fromPitch, rowBytes);
-          m_blitSource->unlock(0);
+          stage->unlock(0);
           src->unlock(srcSubresource);
-          blit(dst, dstSubresource, &dr, m_blitSource.get(), 0, &sr, linear, colorKey, keyColor);
+          blit(dst, dstSubresource, &dr, stage, 0, &sr, linear, colorKey, keyColor);
           return;
         }
         src->unlock(srcSubresource);
