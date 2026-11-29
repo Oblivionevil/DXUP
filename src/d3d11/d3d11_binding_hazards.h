@@ -15,16 +15,31 @@
 
 namespace dxup {
 
+  // Trivially constructible: hazard passes keep arrays of up to 73 of them
+  // on the stack, which must cost nothing until they are filled.
   struct D3D11ViewRange {
-    ID3D11Resource* resource = nullptr;
-    bool            whole = true;
-    uint32_t        mipBegin = 0;
-    uint32_t        mipEnd = 0;
-    uint32_t        layerBegin = 0;
-    uint32_t        layerEnd = 0;
+    ID3D11Resource* resource;
+    bool            whole;
+    uint32_t        mipBegin;
+    uint32_t        mipEnd;
+    uint32_t        layerBegin;
+    uint32_t        layerEnd;
     // 1: color or depth, 2: stencil.
-    uint32_t        planes = 1;
+    uint32_t        planes;
   };
+
+  // All of a resource (buffers, and views of unknown dimension).
+  inline D3D11ViewRange wholeResourceRange(ID3D11Resource* resource) {
+    D3D11ViewRange range;
+    range.resource = resource;
+    range.whole = true;
+    range.mipBegin = 0;
+    range.mipEnd = 0;
+    range.layerBegin = 0;
+    range.layerEnd = 0;
+    range.planes = 1;
+    return range;
+  }
 
   inline bool viewRangesOverlap(const D3D11ViewRange& a, const D3D11ViewRange& b) {
     if (!a.resource || a.resource != b.resource || !(a.planes & b.planes))
@@ -42,6 +57,9 @@ namespace dxup {
       uint32_t layers = 1;
     };
 
+    // The descriptions are read with qualified calls: the classes are
+    // DXUP's own, and hazard scans run on every binding change, where the
+    // virtual calls of the COM interface cost more than the copies.
     inline Extent resourceExtent(ID3D11Resource* resource) {
       D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
       resource->GetType(&dimension);
@@ -49,19 +67,19 @@ namespace dxup {
       switch (dimension) {
         case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
           D3D11_TEXTURE1D_DESC desc;
-          static_cast<D3D11Texture1D*>(static_cast<ID3D11Texture1D*>(resource))->GetDesc(&desc);
+          static_cast<D3D11Texture1D*>(static_cast<ID3D11Texture1D*>(resource))->D3D11Texture1D::GetDesc(&desc);
           extent = { desc.MipLevels, desc.ArraySize };
           break;
         }
         case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
           D3D11_TEXTURE2D_DESC desc;
-          static_cast<D3D11Texture2D*>(static_cast<ID3D11Texture2D*>(resource))->GetDesc(&desc);
+          static_cast<D3D11Texture2D*>(static_cast<ID3D11Texture2D*>(resource))->D3D11Texture2D::GetDesc(&desc);
           extent = { desc.MipLevels, desc.ArraySize };
           break;
         }
         case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
           D3D11_TEXTURE3D_DESC desc;
-          static_cast<D3D11Texture3D*>(static_cast<ID3D11Texture3D*>(resource))->GetDesc(&desc);
+          static_cast<D3D11Texture3D*>(static_cast<ID3D11Texture3D*>(resource))->D3D11Texture3D::GetDesc(&desc);
           extent = { desc.MipLevels, 1 };
           break;
         }
@@ -77,6 +95,7 @@ namespace dxup {
       D3D11ViewRange range;
       range.resource = resource;
       range.whole = false;
+      range.planes = 1;
       range.mipBegin = mip;
       range.mipEnd = mipCount == UINT32_MAX || mip + mipCount > extent.mips ? extent.mips : mip + mipCount;
       range.layerBegin = layer;
@@ -99,7 +118,7 @@ namespace dxup {
     auto* impl = static_cast<D3D11ShaderResourceView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
     D3D11_SHADER_RESOURCE_VIEW_DESC desc;
-    impl->GetDesc(&desc);
+    impl->D3D11ShaderResourceView::GetDesc(&desc);
     D3D11ViewRange range;
     switch (desc.ViewDimension) {
       case D3D11_SRV_DIMENSION_TEXTURE1D:
@@ -133,7 +152,7 @@ namespace dxup {
           desc.TextureCubeArray.First2DArrayFace, desc.TextureCubeArray.NumCubes * 6);
         break;
       default:
-        range.resource = resource;
+        range = wholeResourceRange(resource);
         break;
     }
     range.planes = isStencilViewFormat(desc.Format) ? 2u : 1u;
@@ -145,7 +164,7 @@ namespace dxup {
     auto* impl = static_cast<D3D11RenderTargetView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
     D3D11_RENDER_TARGET_VIEW_DESC desc;
-    impl->GetDesc(&desc);
+    impl->D3D11RenderTargetView::GetDesc(&desc);
     switch (desc.ViewDimension) {
       case D3D11_RTV_DIMENSION_TEXTURE1D:
         return textureRange(resource, desc.Texture1D.MipSlice, 1, 0, 1);
@@ -163,11 +182,8 @@ namespace dxup {
         return textureRange(resource, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
       case D3D11_RTV_DIMENSION_TEXTURE3D:
         return textureRange(resource, desc.Texture3D.MipSlice, 1, 0, 1);
-      default: {
-        D3D11ViewRange range;
-        range.resource = resource;
-        return range;
-      }
+      default:
+        return wholeResourceRange(resource);
     }
   }
 
@@ -177,7 +193,7 @@ namespace dxup {
     auto* impl = static_cast<D3D11DepthStencilView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
     D3D11_DEPTH_STENCIL_VIEW_DESC desc;
-    impl->GetDesc(&desc);
+    impl->D3D11DepthStencilView::GetDesc(&desc);
     D3D11ViewRange range;
     switch (desc.ViewDimension) {
       case D3D11_DSV_DIMENSION_TEXTURE1D:
@@ -201,7 +217,7 @@ namespace dxup {
         range = textureRange(resource, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
         break;
       default:
-        range.resource = resource;
+        range = wholeResourceRange(resource);
         break;
     }
     range.planes = 0;
@@ -217,7 +233,7 @@ namespace dxup {
     auto* impl = static_cast<D3D11UnorderedAccessView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
-    impl->GetDesc(&desc);
+    impl->D3D11UnorderedAccessView::GetDesc(&desc);
     switch (desc.ViewDimension) {
       case D3D11_UAV_DIMENSION_TEXTURE1D:
         return textureRange(resource, desc.Texture1D.MipSlice, 1, 0, 1);
@@ -231,18 +247,13 @@ namespace dxup {
           desc.Texture2DArray.ArraySize);
       case D3D11_UAV_DIMENSION_TEXTURE3D:
         return textureRange(resource, desc.Texture3D.MipSlice, 1, 0, 1);
-      default: {
-        D3D11ViewRange range;
-        range.resource = resource;
-        return range;
-      }
+      default:
+        return wholeResourceRange(resource);
     }
   }
 
   inline D3D11ViewRange wholeBufferRange(ID3D11Buffer* buffer) {
-    D3D11ViewRange range;
-    range.resource = buffer;
-    return range;
+    return wholeResourceRange(buffer);
   }
 
 }
