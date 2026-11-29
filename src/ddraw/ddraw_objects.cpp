@@ -757,7 +757,7 @@ namespace dxup::ddraw {
     return m_dd->window();
   }
 
-  legacy::Texture* Surface::gpuSource(Surface* source, uint32_t& subresource) {
+  legacy::Texture* Surface::gpuSource(Surface* source, uint32_t& subresource, std::shared_ptr<legacy::Texture>& kept) {
     legacy::Texture* texture = source->m_texture.get();
     subresource = source->m_subresource;
     if (!texture)
@@ -774,6 +774,7 @@ namespace dxup::ddraw {
       if (m_gpuStages[i].texture && m_gpuStages[i].format == format && m_gpuStages[i].width == width
        && m_gpuStages[i].height == height)
         slot = i;
+    legacy::Texture* stage = nullptr;   // the cache's, or the caller's for a source too large
     if (slot == kGpuStages) {
       legacy::TextureDesc td;
       td.width = width;
@@ -788,19 +789,16 @@ namespace dxup::ddraw {
       if (!made.texture->valid() || !made.texture->srv())
         return nullptr;
       if (made.bytes > kGpuStageBudget) {
-        // More than the budget keeps: this one and the one before it, which
-        // a caller may still be filling (the core's blit staging keeps its
-        // newest two for the same reason), and nothing else.
-        for (uint32_t i = kGpuStages - 1; i > 0; i--)
-          m_gpuStages[i] = std::move(m_gpuStages[i - 1]);
-        m_gpuStages[0] = std::move(made);
-        for (uint32_t i = 2; i < kGpuStages; i++)
-          m_gpuStages[i] = GpuStage();
+        // More than the cache keeps: the caller holds this one for the blit
+        // it asked for, as the core's blit staging leaves an oversized
+        // source to its own caller, and the surface keeps none of it.
+        kept = std::move(made.texture);
+        stage = kept.get();
       } else {
         // The oldest goes, and the ones its memory needs to fit after it.
         size_t total = made.bytes;
-        for (const GpuStage& kept : m_gpuStages)
-          total += kept.bytes;
+        for (const GpuStage& cached : m_gpuStages)
+          total += cached.bytes;
         total -= m_gpuStages[kGpuStages - 1].bytes;
         for (uint32_t i = kGpuStages - 1; i > 0; i--)
           m_gpuStages[i] = std::move(m_gpuStages[i - 1]);
@@ -811,6 +809,7 @@ namespace dxup::ddraw {
           total -= m_gpuStages[i].bytes;
           m_gpuStages[i] = GpuStage();
         }
+        stage = m_gpuStages[0].texture.get();
       }
     } else {
       // The one asked for first: the ones behind it are the older.
@@ -818,8 +817,8 @@ namespace dxup::ddraw {
         std::swap(m_gpuStages[slot], m_gpuStages[slot - 1]);
         slot--;
       }
+      stage = m_gpuStages[0].texture.get();
     }
-    legacy::Texture* stage = m_gpuStages[0].texture.get();
     void* from = nullptr;
     void* to = nullptr;
     uint32_t fromPitch = 0, toPitch = 0;
@@ -855,7 +854,8 @@ namespace dxup::ddraw {
     if (!window)
       return DD_OK;
     uint32_t subresource = 0;
-    legacy::Texture* texture = gpuSource(source, subresource);
+    std::shared_ptr<legacy::Texture> staged;   // a source too large for the cache
+    legacy::Texture* texture = gpuSource(source, subresource, staged);
     if (!texture)
       return DDERR_GENERIC;
     const HRESULT hr = device->present(texture, reinterpret_cast<const legacy::Rect*>(sourceRect), window, syncInterval,
@@ -954,7 +954,8 @@ namespace dxup::ddraw {
       device->fillArgb(m_composed.get(), 0, &target, fillArgb);
     } else {
       uint32_t subresource = 0;
-      legacy::Texture* texture = gpuSource(source, subresource);
+      std::shared_ptr<legacy::Texture> staged;   // a source too large for the cache
+      legacy::Texture* texture = gpuSource(source, subresource, staged);
       if (!texture)
         return DDERR_OUTOFVIDEOMEMORY;
       const legacy::Rect from = srcRect ? *reinterpret_cast<const legacy::Rect*>(srcRect)
