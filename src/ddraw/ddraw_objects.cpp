@@ -775,13 +775,6 @@ namespace dxup::ddraw {
        && m_gpuStages[i].height == height)
         slot = i;
     if (slot == kGpuStages) {
-      // A new one, into a free slot or in place of the oldest.
-      slot = kGpuStages - 1;
-      for (uint32_t i = 0; i < kGpuStages; i++)
-        if (!m_gpuStages[i].texture) {
-          slot = i;
-          break;
-        }
       legacy::TextureDesc td;
       td.width = width;
       td.height = height;
@@ -790,15 +783,38 @@ namespace dxup::ddraw {
       made.width = width;
       made.height = height;
       made.format = format;
+      made.bytes = size_t(width) * height * legacy::formatInfo(format).bytesPerBlock;
       made.texture = std::make_shared<legacy::Texture>(m_dd->legacyDevice(), td);
       if (!made.texture->valid() || !made.texture->srv())
         return nullptr;
-      m_gpuStages[slot] = std::move(made);
-    }
-    // The one asked for first: the ones behind it are the older.
-    while (slot > 0) {
-      std::swap(m_gpuStages[slot], m_gpuStages[slot - 1]);
-      slot--;
+      if (made.bytes > kGpuStageBudget) {
+        // More than the budget keeps: the surface holds this one alone, as
+        // it held the single staging texture it used to have.
+        for (uint32_t i = 0; i < kGpuStages; i++)
+          m_gpuStages[i] = GpuStage();
+        m_gpuStages[0] = std::move(made);
+      } else {
+        // The oldest goes, and the ones its memory needs to fit after it.
+        size_t total = made.bytes;
+        for (const GpuStage& kept : m_gpuStages)
+          total += kept.bytes;
+        total -= m_gpuStages[kGpuStages - 1].bytes;
+        for (uint32_t i = kGpuStages - 1; i > 0; i--)
+          m_gpuStages[i] = std::move(m_gpuStages[i - 1]);
+        m_gpuStages[0] = std::move(made);
+        // The oldest go until it fits, never the newest two: the request
+        // before this one may still be filling its texture.
+        for (uint32_t i = kGpuStages - 1; i > 1 && total > kGpuStageBudget; i--) {
+          total -= m_gpuStages[i].bytes;
+          m_gpuStages[i] = GpuStage();
+        }
+      }
+    } else {
+      // The one asked for first: the ones behind it are the older.
+      while (slot > 0) {
+        std::swap(m_gpuStages[slot], m_gpuStages[slot - 1]);
+        slot--;
+      }
     }
     legacy::Texture* stage = m_gpuStages[0].texture.get();
     void* from = nullptr;

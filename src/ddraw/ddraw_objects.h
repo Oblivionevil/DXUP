@@ -280,13 +280,17 @@ namespace dxup::ddraw {
     Surface* m_foreignStage = nullptr;
     // Application memory as a GPU texture (gpuSource): the last kGpuStages
     // of them by format and size, most recent first (a game blitting fonts
-    // and tiles of alternating sizes made a texture and a view for each).
+    // and tiles of alternating sizes made a texture and a view for each),
+    // their memory no more than kGpuStageBudget bytes. A source larger than
+    // that is staged into one the surface keeps on its own.
     struct GpuStage {
       std::shared_ptr<legacy::Texture> texture;
+      size_t bytes = 0;
       uint32_t width = 0, height = 0;
       legacy::Format format = legacy::FormatUnknown;
     };
     static constexpr uint32_t kGpuStages = 4;
+    static constexpr size_t kGpuStageBudget = 32u << 20;
     GpuStage m_gpuStages[kGpuStages];
     // Windowed primary: the window's picture, and when it was last shown.
     std::shared_ptr<legacy::Texture> m_composed;
