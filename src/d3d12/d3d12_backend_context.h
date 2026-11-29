@@ -1357,14 +1357,22 @@ namespace dxup::d3d12 {
     bool ensureUpscaleTextures(uint32_t width, uint32_t height);
     // Everything a foreign library may have changed on the command list.
     void restoreAfterForeignCommands();
-    // scaleImage: pass 0 scales, pass 1 sharpens; convertImage: pass 2
-    // (d3d12_backend_scale.cpp).
-    ComPtr<ID3DBlob> m_scalePassPs[3];
+    // scaleImage: pass 0 scales, pass 1 sharpens; convertImage: pass 2;
+    // drawCopyPass: pass 3 (d3d12_backend_scale.cpp).
+    ComPtr<ID3DBlob> m_scalePassPs[4];
     std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> m_scalePsoCache;
     Rc<IBackendImage> m_scaleIntermediate;
     ID3D12PipelineState* getOrCreateScalePso(uint32_t pass, DXGI_FORMAT format);
     void drawScalePass(ID3D12PipelineState* pso, D3D12BackendImage* dst, DXGI_FORMAT dstFormat,
-                       D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant);
+                       D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant,
+                       bool bindHeaps = true);
+    // A same-size copy of an image drawn as a quad: the source stays a
+    // render target the driver reads compressed (AMD decompresses one read
+    // in the copy source state). The destination leaves and returns to the
+    // state its owner keeps it in (dstRestingState). False, the caller
+    // copying instead, where a quad cannot copy exactly.
+    bool drawCopyPass(D3D12BackendImage* src, DXGI_FORMAT srcFormat, ID3D12Resource* dst,
+                      DXGI_FORMAT dstFormat, D3D12_RESOURCE_STATES dstRestingState);
     ComPtr<ID3DBlob> m_mipGenVsBytecode;
     // Downsampling shaders for 1D, 2D and 3D images (all as arrays but 3D).
     std::array<ComPtr<ID3DBlob>, 3> m_mipGenPsBytecode;
