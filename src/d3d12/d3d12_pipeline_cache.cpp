@@ -52,7 +52,12 @@ namespace dxup::d3d12 {
         if (length)
           data.insert(data.end(), text, text + length);
       }
+      // The record with its length, which the writer gives up: the bytes are
+      // moved out, so a second call has nothing to describe and answers with
+      // nothing rather than a length read through an empty vector.
       std::vector<uint8_t> finish() {
+        if (data.size() < sizeof(uint32_t))
+          return std::vector<uint8_t>();
         const uint32_t length = static_cast<uint32_t>(data.size() - sizeof(uint32_t));
         std::memcpy(data.data(), &length, sizeof(length));
         return std::move(data);
@@ -120,10 +125,12 @@ namespace dxup::d3d12 {
           target = m_data.data() + m_used;
           m_used += needed;
         } else {
-          // The size above covers every name a record it accepts can hold. A
-          // name that still does not fit takes a buffer of its own: growing
-          // the shared one would move the names already handed out, and the
-          // key is read from them after the record is.
+          // Not reachable: begin() sizes the buffer for every name a record
+          // it accepts can hold, and that bound holds because a name costs a
+          // byte more here than in the record that carries it. If a cap did
+          // move and break it, the name takes a buffer of its own instead of
+          // running past this one: the names already handed out are what the
+          // key is read from, so the shared buffer cannot grow under them.
           m_overflow.emplace_back(needed, '\0');
           target = m_overflow.back().data();
         }
@@ -595,8 +602,11 @@ namespace dxup::d3d12 {
     }
     DeferredPsoDiskWrite write;
     // The record with its length already ahead of it, which is the writer's
-    // to append as it stands.
+    // to append as it stands. A writer out of bytes answers with none, which
+    // reaches neither the file nor the blob path an empty record stands for.
     write.record = encodePipeline(desc);
+    if (write.record.size() <= sizeof(uint32_t))
+      return;
     // Loading would take a larger record for damage and stop there.
     if (write.record.size() - sizeof(uint32_t) > kMaxRecordSize)
       return;

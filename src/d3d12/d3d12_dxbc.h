@@ -59,12 +59,12 @@ namespace dxup::d3d12::dxbc {
     bool complete() const { return m_size >= 8 && !(m_size & 3) && word(1) == count(); }
     uint32_t count() const { return m_size / 4; }
     uint32_t word(size_t at) const { return at < count() ? readU32(m_data + at * 4) : 0u; }
-    // The bytes of the token at `at`; past the end the chunk's last token,
-    // never a pointer past the chunk.
-    const uint8_t* bytes(size_t at) const {
-      const uint32_t last = count() ? count() - 1 : 0;
-      return m_data + (at < count() ? at : last) * 4;
-    }
+    // The bytes of the token at `at`, which the caller has bounded by
+    // count(). Nothing here decides what an index past the end means: the
+    // token walks read a value (word, which answers 0) and this hands out an
+    // address, so an index past the end would be the caller's mistake and
+    // the chunk's end is where it would point.
+    const uint8_t* bytes(size_t at) const { return m_data + at * 4; }
     // Tokens of the instruction at `at` (custom data gives its length in the
     // next token); 0 when malformed or past the end.
     uint32_t instructionLength(size_t at) const {
@@ -671,10 +671,13 @@ namespace dxup::d3d12::dxbc {
   }
 
   inline uint32_t CodeTokens::operandLength(size_t at, size_t end) const {
-    if (at >= count())
+    // Both ends checked before the subtraction: an end below the operand, or
+    // an operand past the chunk, would wrap it into a count of tokens that is
+    // not there, and the walk would take the operand for shorter than it is.
+    const size_t last = end < count() ? end : count();
+    if (at >= last)
       return 0;
-    const size_t available = (end < count() ? end : count()) - at;
-    return operandLengthCode(bytes(at), uint32_t(available));
+    return operandLengthCode(bytes(at), uint32_t(last - at));
   }
 
   inline uint16_t uavAccessOfOpcode(uint32_t opcode) {
