@@ -277,8 +277,10 @@ namespace dxup::legacy {
   // A row of texels as 0xAARRGGBB, toArgb of each: the format's switch is
   // taken once for the row rather than for every texel, which is what
   // uploads, read-backs and locks of whole surfaces spend their time in.
-  // YUY2 and UYVY rows go through yuvToArgb (their chroma pairs cross the
-  // texels), and the formats with no loop of their own through toArgb.
+  // The formats with no loop of their own, YUY2 and UYVY among them, take
+  // toArgb one texel at a time: their chroma pairs cross the texel they
+  // make, so a row alone cannot place them. upload converts those rows
+  // with yuvToArgb before it gets here, which is why nothing is lost.
   inline void rowToArgb(Format format, const uint8_t* src, uint32_t count, const uint32_t* palette, uint32_t* dst) {
     switch (format) {
       case FormatA8R8G8B8:
