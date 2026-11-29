@@ -1288,8 +1288,9 @@ namespace dxup::d3d12 {
       m_cmdList->RSSetScissorRects(m_trackedScissorCount, m_trackedScissors);
     // The topology whatever it is, undefined included: a pass sets a triangle
     // list, and what the setters compare against has to be what the list
-    // holds. A pass may set the stencil reference and the blend factor too,
-    // so those come back here as well.
+    // holds. The stencil reference for the same reason (the stencil pass sets
+    // one), and the blend factor so that a pass which starts setting one
+    // cannot leave it behind.
     m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
     m_cmdList->OMSetStencilRef(m_trackedStencilRef);
     m_cmdList->OMSetBlendFactor(m_trackedBlendFactor);
