@@ -5815,10 +5815,11 @@ namespace dxup::legacy {
     // no target, marks none written and binds nothing, so the next draw has
     // none of its work to set again either.
     const uint32_t rectCount = count ? count : 1;
+    Rect firstDrawn = {};
     uint32_t firstRect = 0;
     while (firstRect < rectCount) {
-      const Rect r = count ? clipped(rects[firstRect]) : full;
-      if (r.left < r.right && r.top < r.bottom)
+      firstDrawn = count ? clipped(rects[firstRect]) : full;
+      if (firstDrawn.left < firstDrawn.right && firstDrawn.top < firstDrawn.bottom)
         break;
       firstRect++;
     }
@@ -5923,7 +5924,7 @@ namespace dxup::legacy {
     m_context->RSSetViewports(1, &vp);
     markQuadBinds(QuadTargets | QuadViewport | QuadStates);
     for (uint32_t i = firstRect; i < rectCount; i++) {
-      const Rect r = count ? clipped(rects[i]) : full;
+      const Rect r = i == firstRect ? firstDrawn : (count ? clipped(rects[i]) : full);
       if (r.left >= r.right || r.top >= r.bottom)
         continue;
       D3D11_RECT scissor = { r.left, r.top, r.right, r.bottom };
