@@ -788,11 +788,14 @@ namespace dxup::ddraw {
       if (!made.texture->valid() || !made.texture->srv())
         return nullptr;
       if (made.bytes > kGpuStageBudget) {
-        // More than the budget keeps: the surface holds this one alone, as
-        // it held the single staging texture it used to have.
-        for (uint32_t i = 0; i < kGpuStages; i++)
-          m_gpuStages[i] = GpuStage();
+        // More than the budget keeps: this one and the one before it, which
+        // a caller may still be filling (the core's blit staging keeps its
+        // newest two for the same reason), and nothing else.
+        for (uint32_t i = kGpuStages - 1; i > 0; i--)
+          m_gpuStages[i] = std::move(m_gpuStages[i - 1]);
         m_gpuStages[0] = std::move(made);
+        for (uint32_t i = 2; i < kGpuStages; i++)
+          m_gpuStages[i] = GpuStage();
       } else {
         // The oldest goes, and the ones its memory needs to fit after it.
         size_t total = made.bytes;
