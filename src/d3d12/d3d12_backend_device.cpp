@@ -3198,6 +3198,43 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  namespace {
+
+    // The typed member of a typeless format's family that names it in a clear
+    // value or a view: Direct3D 12 takes no typeless format there, only one of
+    // the family's own.
+    DXGI_FORMAT typedColorFormat(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case DXGI_FORMAT_R32G32B32_TYPELESS:    return DXGI_FORMAT_R32G32B32_FLOAT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R32G32_TYPELESS:       return DXGI_FORMAT_R32G32_FLOAT;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:     return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R16G16_TYPELESS:       return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R32_TYPELESS:          return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS:        return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case DXGI_FORMAT_R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R16_TYPELESS:          return DXGI_FORMAT_R16_FLOAT;
+        case DXGI_FORMAT_R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_BC1_TYPELESS:          return DXGI_FORMAT_BC1_UNORM;
+        case DXGI_FORMAT_BC2_TYPELESS:          return DXGI_FORMAT_BC2_UNORM;
+        case DXGI_FORMAT_BC3_TYPELESS:          return DXGI_FORMAT_BC3_UNORM;
+        case DXGI_FORMAT_BC4_TYPELESS:          return DXGI_FORMAT_BC4_UNORM;
+        case DXGI_FORMAT_BC5_TYPELESS:          return DXGI_FORMAT_BC5_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_BC6H_TYPELESS:         return DXGI_FORMAT_BC6H_UF16;
+        case DXGI_FORMAT_BC7_TYPELESS:          return DXGI_FORMAT_BC7_UNORM;
+        default:                                return DXGI_FORMAT_UNKNOWN;
+      }
+    }
+
+  }
+#endif
+
   Rc<IBackendImage> D3D12BackendDevice::createImage(const ImageDesc& desc) {
     HitchScope hitch("createImage", uint64_t(desc.width) * desc.height);
 #ifdef _WIN32
@@ -3291,8 +3328,14 @@ namespace dxup::d3d12 {
 
     if (static_cast<uint32_t>(desc.bindFlags & BindFlags::RenderTarget)) {
       resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-      if (!isTypeless) {
-        optimizedClear.Format = desc.format;
+      // A typeless target takes an optimized clear value too: without one the
+      // driver keeps no compression metadata for the target, and its clears and
+      // resolves stay on the uncompressed path. The value names the family's
+      // typed member, which is the only format a typeless resource accepts
+      // there; a format outside the family fails resource creation.
+      const DXGI_FORMAT clearFormat = isTypeless ? typedColorFormat(resourceDesc.Format) : desc.format;
+      if (clearFormat != DXGI_FORMAT_UNKNOWN) {
+        optimizedClear.Format = clearFormat;
         clearValue = &optimizedClear;
       }
     }
