@@ -6433,9 +6433,14 @@ namespace dxup::d3d12 {
       // A cache a game filled over hours does not fit in memory. The files the
       // budget does not reach stay listed: their pipelines read them.
       constexpr size_t kPrefetchBudget = kSmallAddressSpace ? (8u << 20) : (32u << 20);
-      size_t bytes = 0, blobs = 0;
+      // Counted as well as bounded by bytes: a cache of thousands of small
+      // blobs is thousands of opens and seeks, and this runs while the game is
+      // loading. Yielding every so often keeps the writes queued behind it
+      // from waiting on one long run of reads.
+      constexpr size_t kPrefetchFiles = 1024;
+      size_t bytes = 0, blobs = 0, files = 0;
       for (uint64_t hash : keys) {
-        if (bytes >= kPrefetchBudget)
+        if (bytes >= kPrefetchBudget || files >= kPrefetchFiles)
           break;
         try {
           {
@@ -6478,6 +6483,8 @@ namespace dxup::d3d12 {
           m_psoDiskFiles.erase(hash);
           bytes += blobSize;
           blobs++;
+          if ((++files % 64) == 0)
+            SwitchToThread();
         } catch (const std::exception& e) {
           // The path, the read (which allocates the file's size) or the entry
           // could not be made: this blob stays off memory, its pipeline reads

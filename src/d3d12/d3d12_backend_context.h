@@ -45,13 +45,18 @@ namespace dxup::d3d12 {
   // to an allocator the GPU was still on and waited mid-frame. 24 keep a
   // reused allocator an earlier frame's.
   //
-  // A 32-bit process keeps 8: the upload scratch there is address space, and
-  // the ring cannot grow without either raising that budget by as much as it
-  // grows or shrinking the slot, which is also the size a large update is cut
-  // into, so a smaller slot multiplies the submissions one update makes (an
-  // 8 MB update is 4 pieces and 3 submissions at 2 MB, 13 and 12 at a quarter
-  // of that).
-  constexpr uint32_t kCommandAllocatorRingSize = sizeof(void*) == 4 ? 8u : 24u;
+  // Each submission takes the next allocator, and resetCommandList hands one
+  // back only once the GPU ran the list that last used it: with fewer, a busy
+  // frame came round to an allocator the GPU was still on and waited
+  // mid-frame. The count is also what the upload scratch is multiplied by (a
+  // slot per allocator), and the slot is the size a large update is cut into,
+  // so a deeper ring paid for out of a smaller slot submits more often per
+  // byte uploaded: a load streaming 1 GB went from ~125 submissions to ~500 at
+  // a quarter of the slot, and in a 64-bit process a slot grown for a larger
+  // request never shrinks, so every allocator could hold one. 8 slots of 8 MB
+  // are 64 MB and the fewest submissions, and the mid-frame wait they were
+  // raised for needs a measurement to justify that price.
+  constexpr uint32_t kCommandAllocatorRingSize = 8u;
   // Shader-visible descriptor heaps are split into partitions that are
   // filled one after the other across submissions.
   constexpr uint32_t kDescriptorPartitionCount = 3;
@@ -93,16 +98,15 @@ namespace dxup::d3d12 {
   // Upload buffers a command list may collect before it is submitted (less
   // in a 32-bit process: their memory is address space).
   constexpr uint64_t kPendingUploadFlushThreshold = (sizeof(void*) == 4 ? 32ull : 128ull) * 1024ull * 1024ull;
-  // The upload ring's slot per command allocator: 2 MB, which a large update
+  // The upload ring's slot per command allocator: 8 MB, which a large update
   // in a 32-bit process is also cut into, so the ring multiplies it and the
-  // two are chosen together. 24 slots come to 48 MB where the 8 slots of 8 MB
-  // they replace came to 64, and the 8 slots a 32-bit process keeps stay the
-  // 16 MB of address space they were. A slot is made when it is first used
-  // and holds what the updates between two submissions add up to, which for
-  // an interval of draws rarely reaches a megabyte; a request larger than it
-  // grows it, and in a 32-bit process a grown slot goes back to this once its
-  // allocator comes round again.
-  constexpr uint64_t kDefaultUploadScratchCapacity = 2ull * 1024ull * 1024ull;
+  // two are chosen together. A slot is made when it is first used and holds
+  // what the updates between two submissions add up to; a request larger than
+  // it grows it, and in a 32-bit process a grown slot goes back to this once
+  // its allocator comes round again. A 64-bit process keeps a grown slot, so
+  // a smaller slot here is not free: it submits more often per byte uploaded
+  // and every grown slot stays grown.
+  constexpr uint64_t kDefaultUploadScratchCapacity = 8ull * 1024ull * 1024ull;
 
   // ============================================================
   // D3D12 Backend Context

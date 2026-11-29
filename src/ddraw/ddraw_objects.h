@@ -293,7 +293,10 @@ namespace dxup::ddraw {
       legacy::Format format = legacy::FormatUnknown;
     };
     static constexpr uint32_t kGpuStages = 4;
-    static constexpr size_t kGpuStageBudget = 32u << 20;
+    // The same budget the core's blit staging keeps: a full 3840x2160 frame at
+    // 32 bits is 33 MB, so a smaller one would put every Present of a 4K
+    // source on the caller's own texture instead of a cached one.
+    static constexpr size_t kGpuStageBudget = 64u << 20;
     GpuStage m_gpuStages[kGpuStages];
     // Windowed primary: the window's picture, and when it was last shown.
     std::shared_ptr<legacy::Texture> m_composed;
