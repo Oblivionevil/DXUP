@@ -2557,6 +2557,15 @@ namespace dxup::legacy {
     }
   }
 
+  void Device::setRenderStates(const uint32_t* values, const uint64_t* mask) {
+    // setRenderState compares, so a state block that sets what the device
+    // holds leaves it alone: the same result the caller's own per-state loop
+    // had, in one call (one recorded command on the worker, not 256).
+    for (uint32_t state = 0; state < 256; state++)
+      if ((mask[state >> 6] >> (state & 63)) & 1)
+        setRenderState(state, values[state]);
+  }
+
   void Device::changeRenderState(uint32_t state, uint32_t value) {
     if (state >= RsCount || m_renderStates[state] == value)
       return;

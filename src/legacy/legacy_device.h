@@ -455,6 +455,10 @@ namespace dxup::legacy {
         changeRenderState(state, value);
     }
     uint32_t renderState(uint32_t state) const { return state < RsCount ? m_renderStates[state] : 0; }
+    // Render states in bulk, a state block's whole set: the four words of a
+    // 256-bit mask say which, and what the device already holds is compared
+    // once here rather than by the caller, state by state.
+    void     setRenderStates(const uint32_t* values, const uint64_t* mask);
     void     setTextureStageState(uint32_t stage, uint32_t type, uint32_t value);
     uint32_t textureStageState(uint32_t stage, uint32_t type) const;
     // Samplers 0-15, and 16-19 of vertex shaders.
