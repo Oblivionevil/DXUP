@@ -5816,6 +5816,22 @@ namespace dxup::legacy {
     Texture* first = m_renderTargets[0] ? m_renderTargets[0] : m_depthStencil;
     const uint32_t targetWidth = first ? first->width(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.right;
     const uint32_t targetHeight = first ? first->height(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.bottom;
+    // What a whole-target clear would cover: ClearRenderTargetView and
+    // ClearDepthStencilView clear whole surfaces, the quads only the part of
+    // them the viewport and the scissor reach. The largest of the surfaces
+    // cleared is the one the rect (or the viewport) has to cover: a depth
+    // buffer larger than the colour target keeps what is outside it.
+    uint32_t clearWidth = targetWidth, clearHeight = targetHeight;
+    for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
+      if (!rtvs[i])
+        continue;
+      clearWidth = (std::max)(clearWidth, m_renderTargets[i]->width(m_renderTargetSubresources[i]));
+      clearHeight = (std::max)(clearHeight, m_renderTargets[i]->height(m_renderTargetSubresources[i]));
+    }
+    if (dsv) {
+      clearWidth = (std::max)(clearWidth, m_depthStencil->width(0));
+      clearHeight = (std::max)(clearHeight, m_depthStencil->height(0));
+    }
     // The rects cut to the viewport and the scissor: what Direct3D 9 clears.
     auto clipped = [&](const Rect& rect) {
       return Rect{ (std::max)(rect.left, full.left), (std::max)(rect.top, full.top),
@@ -5827,11 +5843,11 @@ namespace dxup::legacy {
     // a rect left of or above the target clamps to one at 0 whose right and
     // bottom are negative, which as unsigned covered any target.
     const Rect only = count == 1 && rects ? clipped(rects[0]) : Rect{};
-    const bool whole = (!count && full.left == 0 && full.top == 0 && full.right >= int32_t(targetWidth)
-                        && full.bottom >= int32_t(targetHeight))
+    const bool whole = (!count && full.left == 0 && full.top == 0 && full.right >= int32_t(clearWidth)
+                        && full.bottom >= int32_t(clearHeight))
                     || (count == 1 && rects && only.left <= 0 && only.top <= 0 && only.left < only.right
-                        && only.top < only.bottom && only.right >= int32_t(targetWidth)
-                        && only.bottom >= int32_t(targetHeight));
+                        && only.top < only.bottom && only.right >= int32_t(clearWidth)
+                        && only.bottom >= int32_t(clearHeight));
     for (uint32_t i = 0; i < kMaxRenderTargets; i++)
       if (rtvs[i])
         m_renderTargets[i]->markGpuWritten();
