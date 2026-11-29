@@ -6069,39 +6069,48 @@ namespace dxup {
       const UINT clampedMaxRenderTargetCount = (std::min)(maxRenderTargetCount, UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX));
       const UINT storedRenderTargetCount = (std::min)(clampedNumViews, clampedMaxRenderTargetCount);
 
+      // As many targets as the state and the call both end up with, counted
+      // on the views themselves: the trailing nulls are the same ones the
+      // array below would have, since it holds nothing past storedRenderTargetCount.
+      UINT desiredActiveRenderTargetCount = storedRenderTargetCount;
+      while (desiredActiveRenderTargetCount
+          && !(renderTargetViews && renderTargetViews[desiredActiveRenderTargetCount - 1]))
+        desiredActiveRenderTargetCount--;
+
+      // The same targets and the same depth-stencil view: one comparison per
+      // bound slot returns, where filling the array and comparing all of it
+      // costs more the more slots the runtime keeps. Both sides hold nothing
+      // past the active count, so those slots are equal by construction.
+      if (m_state.om.depthStencilView == depthStencilView
+       && m_state.om.numRenderTargets == desiredActiveRenderTargetCount) {
+        bool sameRenderTargets = true;
+        for (UINT slot = 0; slot < desiredActiveRenderTargetCount; slot++) {
+          if (m_state.om.renderTargets[slot] != renderTargetViews[slot]) {
+            sameRenderTargets = false;
+            break;
+          }
+        }
+        // A pixel UAV of a target's slot is unbound even when the targets
+        // stay, so the overlap check comes last.
+        if (sameRenderTargets) {
+          const UINT overlappingUavCount = (std::min)(desiredActiveRenderTargetCount, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
+          bool overlapsPixelUav = false;
+          for (UINT slot = 0; slot < overlappingUavCount; slot++) {
+            if (m_state.om.uavs[slot]) {
+              overlapsPixelUav = true;
+              break;
+            }
+          }
+          if (!overlapsPixelUav)
+            return;
+        }
+      }
+
       ID3D11RenderTargetView* desiredRenderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX] = {};
       for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX; slot++) {
         if (slot < storedRenderTargetCount && renderTargetViews)
           desiredRenderTargets[slot] = renderTargetViews[slot];
       }
-
-      UINT desiredActiveRenderTargetCount = storedRenderTargetCount;
-      while (desiredActiveRenderTargetCount && !desiredRenderTargets[desiredActiveRenderTargetCount - 1])
-        desiredActiveRenderTargetCount--;
-
-      bool hasOverlappingPixelUav = false;
-      const UINT overlappingUavCount = (std::min)(desiredActiveRenderTargetCount, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
-      for (UINT slot = 0; slot < overlappingUavCount; slot++) {
-        if (m_state.om.uavs[slot]) {
-          hasOverlappingPixelUav = true;
-          break;
-        }
-      }
-
-      bool stateUnchanged = !hasOverlappingPixelUav
-        && m_state.om.depthStencilView == depthStencilView
-        && m_state.om.numRenderTargets == desiredActiveRenderTargetCount;
-      if (stateUnchanged) {
-        for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX; slot++) {
-          if (m_state.om.renderTargets[slot] != desiredRenderTargets[slot]) {
-            stateUnchanged = false;
-            break;
-          }
-        }
-      }
-
-      if (stateUnchanged)
-        return;
 
       static int setOmRtLogCount = 0;
       if (setOmRtLogCount < 48) {
