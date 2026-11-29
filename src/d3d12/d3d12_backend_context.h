@@ -584,9 +584,32 @@ namespace dxup::d3d12 {
     bool m_pipelineDepthWrites = true;
     bool m_pipelineStencilWrites = true;
     void markBoundImageStatesDirty() {
+      // Not for transitions into the state a shader binding needs
+      // (ensureImageViewState): no other bound view loses its state.
+      if (m_shaderAccessTransition)
+        return;
       m_graphicsImageStatesDirty = true;
       m_computeImageStatesDirty = true;
     }
+    struct ShaderAccessTransitionScope {
+      ShaderAccessTransitionScope(bool& flag, bool active) : m_flag(flag), m_previous(flag) { m_flag = active; }
+      ~ShaderAccessTransitionScope() { m_flag = m_previous; }
+      ShaderAccessTransitionScope(const ShaderAccessTransitionScope&) = delete;
+      ShaderAccessTransitionScope& operator=(const ShaderAccessTransitionScope&) = delete;
+      bool& m_flag;
+      bool m_previous;
+    };
+    bool m_shaderAccessTransition = false;
+    // The slots restoreBoundImageStates checks: those of the stages the
+    // pipeline has, below the counts its shaders declare.
+    void shaderAccessEnds(bool compute, uint32_t stage, uint32_t& srvEnd, uint32_t& uavEnd) const;
+    // A pipeline was bound: views past the slots the last restore checked
+    // that it accesses are checked before its next draw or dispatch.
+    void noteShaderAccessChanged(bool compute);
+    std::array<uint8_t, kShaderStages> m_restoredSrvEnd = {};
+    std::array<uint8_t, kShaderStages> m_restoredUavEnd = {};
+    // The last restore left bound views out (index: compute).
+    bool m_restorePartial[2] = {};
     std::array<std::array<D3D12BackendImageView*, kMaxShaderResources>, kShaderStages> m_srvImageViews = {};
     std::array<std::array<D3D12BackendImageView*, kMaxUAVs>, kShaderStages> m_uavImageViews = {};
     bool m_graphicsImageStatesDirty = false;
@@ -887,6 +910,9 @@ namespace dxup::d3d12 {
     // render target (or depth view) of the pass recorded now.
     uint32_t m_occlusionEndsSinceFlush = 0;
     const void* m_passTargetKey = nullptr;
+    // Draws after which a pass change submits ended occlusion queries while
+    // the GPU is still busy (bindRenderTargets).
+    static constexpr uint32_t kOcclusionSubmitMinDraws = 128;
 
     // Current pipeline state
     ID3D12PipelineState*   m_currentPSO           = nullptr;

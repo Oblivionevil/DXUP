@@ -1118,11 +1118,15 @@ namespace dxup::d3d12 {
     const bool evaluated = m_upscaler->evaluate(m_cmdList.raw(), frame);
     m_upscalerReset = false;
 
+    // The motion textures back to unordered access for the next frame's
+    // pass, and the upscaler's writes of the output ordered before what
+    // comes next: pending, they go with the batch of the next command
+    // (every command flushes the pending barriers before it records).
     for (uint32_t i = 0; i < 2; i++)
       std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
     barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     barriers[2].UAV.pResource = frame.output;
-    m_cmdList->ResourceBarrier(3, barriers);
+    m_pendingBarriers.insert(m_pendingBarriers.end(), barriers, barriers + 3);
     restoreAfterForeignCommands();
 
     m_drawOpsSinceFlush++;

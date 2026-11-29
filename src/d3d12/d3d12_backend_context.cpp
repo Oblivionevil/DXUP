@@ -2546,10 +2546,17 @@ namespace dxup::d3d12 {
     // them completed. Kena waits for its queries every frame; at the end of
     // the frame's command list that took the GPU's whole frame and drained
     // the GPU meanwhile (101 -> 124 fps, frames 7-9 ms instead of 3/16 ms).
+    // Not at every pass change though: while the GPU still works on the
+    // lists before, a short list behind them gains little and costs a
+    // submission; the queries wait for a pass change with the GPU idle or
+    // kOcclusionSubmitMinDraws draws recorded (the counter stays until the
+    // next submission, so a later pass change checks again).
     const void* passTargetKey = effectiveCount && rtvs[0] ? static_cast<const void*>(rtvs[0]) : dsv;
     if (passTargetKey != m_passTargetKey) {
       m_passTargetKey = passTargetKey;
-      if (m_occlusionEndsSinceFlush && !m_copyOnly)
+      if (m_occlusionEndsSinceFlush && !m_copyOnly
+       && (m_drawOpsSinceFlush >= kOcclusionSubmitMinDraws
+        || !m_fence || m_fence->GetCompletedValue() >= m_lastSignaledFenceValue))
         flush();
     }
     if (m_gpuProfiler.enabled()) {
@@ -2761,7 +2768,7 @@ namespace dxup::d3d12 {
     const bool logDepthOnly = !effectiveCount && hasDsv && bindRtPhaseLogCount < 512;
     if (logBindings && (bindRtPhaseLogCount < 32 || logDepthOnly)) {
       logMessage(LogLevel::Info,
-        "bindRenderTargets-beforeFlush: tid=%lu effectiveCount=%u rtv0=%p hasDsv=%u dsvHandle=%p",
+        "bindRenderTargets-beforeOM: tid=%lu effectiveCount=%u rtv0=%p hasDsv=%u dsvHandle=%p",
         static_cast<unsigned long>(GetCurrentThreadId()),
         effectiveCount,
         effectiveCount ? reinterpret_cast<void*>(rtvHandles[0].ptr) : nullptr,
@@ -2771,15 +2778,12 @@ namespace dxup::d3d12 {
     }
 
     noteBoundTargets(effectiveCount, rtvs, dsv);
-    flushBarriers();
-    if (logBindings && (bindRtPhaseLogCount < 32 || logDepthOnly)) {
-      logMessage(LogLevel::Info,
-        "bindRenderTargets-afterFlush: tid=%lu effectiveCount=%u hasDsv=%u dsvHandle=%p",
-        static_cast<unsigned long>(GetCurrentThreadId()),
-        effectiveCount,
-        hasDsv ? 1u : 0u,
-        hasDsv ? reinterpret_cast<void*>(dsvHandle.ptr) : nullptr);
-    }
+    // The transitions stay pending: they go with the barriers of the next
+    // command (draw, clear, copy, internal pass, submission), which flushes
+    // them before it records. With legacy barriers every batch drains the
+    // GPU, and a batch of its own here made two per pass change. Binding
+    // render targets records no access; D3D12 checks the states when a draw
+    // or clear uses them.
     if (!effectiveCount && !hasDsv) {
       bool omSetSucceeded = true;
       if (m_trackedRTVCount || m_trackedDSVBound)
@@ -3108,6 +3112,7 @@ namespace dxup::d3d12 {
     }
     m_currentGraphicsResourceLimits = newResourceLimits;
     m_currentGraphicsStageMask = newStageMask;
+    noteShaderAccessChanged(false);
 
     // Force dirty flags when switching between compute and graphics modes,
     // since the commit functions use different root param indices per mode
@@ -3166,6 +3171,7 @@ namespace dxup::d3d12 {
     if (!sameShaderResourceLimits(m_currentComputeResourceLimits, newResourceLimits))
       markChangedLimitsDirty(static_cast<uint32_t>(ShaderStage::Compute), m_currentComputeResourceLimits, newResourceLimits);
     m_currentComputeResourceLimits = newResourceLimits;
+    noteShaderAccessChanged(true);
 
     // Force dirty flags when switching between graphics and compute modes
     bool wasGraphics = !m_isComputePipeline;
@@ -4175,22 +4181,85 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  void D3D12BackendContext::shaderAccessEnds(bool compute, uint32_t stage, uint32_t& srvEnd, uint32_t& uavEnd) const {
+    srvEnd = m_srvBindingEnd[stage];
+    uavEnd = m_uavBindingEnd[stage];
+    if (compute) {
+      if (m_currentComputeResourceLimits.known) {
+        srvEnd = (std::min)(srvEnd, m_currentComputeResourceLimits.srvCount);
+        uavEnd = (std::min)(uavEnd, m_currentComputeResourceLimits.uavCount);
+      }
+      return;
+    }
+    // A stage without a shader reads nothing; one with a shader reads the
+    // slots its tables hold. Graphics UAVs are shared by the stages (as in
+    // orderUavAccess): the most any active stage declares.
+    if (!(m_currentGraphicsStageMask & (1u << stage))) {
+      srvEnd = 0;
+    } else if (m_currentGraphicsResourceLimits[stage].known) {
+      srvEnd = (std::min)(srvEnd, m_currentGraphicsResourceLimits[stage].srvCount);
+    }
+    if (uavEnd) {
+      uint32_t declared = 0;
+      for (uint32_t shaderStage = 0; shaderStage < kGraphicsShaderStages; shaderStage++) {
+        if (!(m_currentGraphicsStageMask & (1u << shaderStage)))
+          continue;
+        const ShaderResourceLimits& limits = m_currentGraphicsResourceLimits[shaderStage];
+        declared = limits.known ? (std::max)(declared, limits.uavCount) : UINT32_MAX;
+        if (declared == UINT32_MAX)
+          break;
+      }
+      uavEnd = (std::min)(uavEnd, declared);
+    }
+  }
+
+  void D3D12BackendContext::noteShaderAccessChanged(bool compute) {
+    bool& dirty = compute ? m_computeImageStatesDirty : m_graphicsImageStatesDirty;
+    if (dirty || !m_restorePartial[compute])
+      return;
+    constexpr uint32_t computeStage = static_cast<uint32_t>(ShaderStage::Compute);
+    const uint32_t firstStage = compute ? computeStage : 0u;
+    const uint32_t lastStage = compute ? computeStage + 1 : computeStage;
+    for (uint32_t stage = firstStage; stage < lastStage; stage++) {
+      uint32_t srvEnd = 0, uavEnd = 0;
+      shaderAccessEnds(compute, stage, srvEnd, uavEnd);
+      if (srvEnd > m_restoredSrvEnd[stage] || uavEnd > m_restoredUavEnd[stage]) {
+        dirty = true;
+        return;
+      }
+    }
+  }
+#endif
+
   void D3D12BackendContext::restoreBoundImageStates(bool compute) {
 #ifdef _WIN32
     constexpr uint32_t computeStage = static_cast<uint32_t>(ShaderStage::Compute);
     const uint32_t firstStage = compute ? computeStage : 0u;
     const uint32_t lastStage = compute ? computeStage + 1 : computeStage;
+    // Only the views the bound shaders can access: the stages the pipeline
+    // has and the slots below the counts their shaders declare. Views left
+    // bound past them (a pipeline before used more) keep whatever state a
+    // copy or clear left; binding a pipeline that accesses more marks them
+    // dirty again (noteShaderAccessChanged).
+    bool partial = false;
     for (uint32_t stage = firstStage; stage < lastStage; stage++) {
-      for (uint32_t slot = 0; slot < m_srvBindingEnd[stage]; slot++) {
+      uint32_t srvEnd = 0, uavEnd = 0;
+      shaderAccessEnds(compute, stage, srvEnd, uavEnd);
+      for (uint32_t slot = 0; slot < srvEnd; slot++) {
         if (auto* view = m_srvImageViews[stage][slot])
           ensureImageViewState(view, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
-      for (uint32_t slot = 0; slot < m_uavBindingEnd[stage]; slot++) {
+      for (uint32_t slot = 0; slot < uavEnd; slot++) {
         if (auto* view = m_uavImageViews[stage][slot])
           ensureImageViewState(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
+      m_restoredSrvEnd[stage] = static_cast<uint8_t>(srvEnd);
+      m_restoredUavEnd[stage] = static_cast<uint8_t>(uavEnd);
+      partial |= srvEnd < m_srvBindingEnd[stage] || uavEnd < m_uavBindingEnd[stage];
     }
+    m_restorePartial[compute] = partial;
     // The transitions made here are the ones this pipeline needs; the other
     // pipeline checks its views again.
     if (compute)
@@ -4235,11 +4304,25 @@ namespace dxup::d3d12 {
     auto* image = static_cast<D3D12BackendImage*>(view->getImage());
     if (!image || image->isStaging())
       return;
+    // A depth buffer read by shaders takes the depth read state too: binding
+    // it read-only for depth tests next (or again) needs no transition.
+    const D3D12_RESOURCE_STATES target = needed == kShaderReadState
+      && (image->getDesc().bindFlags & BindFlags::DepthStencil) != BindFlags::None
+      ? needed | D3D12_RESOURCE_STATE_DEPTH_READ : needed;
+    // Transitions into the state a shader binding needs leave the other
+    // bound views as they are: the subresources of this view are not bound
+    // for another kind of access at the same time (Direct3D 11 unbinds
+    // reads that overlap writes, and writes of one kind those of another),
+    // and views that read them need the state they now have. Images whose
+    // memory changes otherwise (swap chain buffers, lazily committed ones)
+    // still mark them.
+    ShaderAccessTransitionScope shaderAccess(m_shaderAccessTransition,
+      !image->isRetargetable() && !image->isLazyUncommitted());
     // A state that includes the needed one also serves, such as a depth
     // buffer bound read-only for depth tests and for shaders at once.
     if (image->hasUniformState()) {
       if ((image->getCurrentState() & needed) != needed)
-        transitionResource(image, view, needed);
+        transitionResource(image, view, target);
       return;
     }
 
@@ -4256,7 +4339,7 @@ namespace dxup::d3d12 {
         for (uint32_t mip = 0; mip < mipCount; mip++) {
           const uint32_t subresource = image->calcSubresource(viewDesc.baseMipLevel + mip, layer, plane);
           if ((image->getSubresourceState(subresource) & needed) != needed)
-            transitionSubresource(image, subresource, needed);
+            transitionSubresource(image, subresource, target);
         }
       }
     }
@@ -7052,14 +7135,16 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::transitionPredicateBuffer(D3D12BackendQuery* query, D3D12_RESOURCE_STATES state) {
     if (query->m_predicateState == state)
       return;
-    flushBarriers();
+    // With the pending transitions: one batch. The resolve or
+    // SetPredication that follows needs it recorded now.
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource   = query->m_predicateBuffer.Get();
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = query->m_predicateState;
     barrier.Transition.StateAfter  = state;
-    m_cmdList->ResourceBarrier(1, &barrier);
+    m_pendingBarriers.push_back(barrier);
+    flushBarriers();
     query->m_predicateState = state;
   }
 
@@ -8258,7 +8343,9 @@ namespace dxup::d3d12 {
 
     DXUP_RECENT_OP("ClearUAVuint(image) res=%p vals=%u,%u,%u,%u", d3d12Image->getResource(), values[0], values[1], values[2], values[3]);
 
-    transitionResource(d3d12Image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // The view's subresources only: the other mips and layers keep their
+    // states (Hi-Z chains clear one mip while the others are read).
+    transitionResource(d3d12Image, d3d12View, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Clears write through the view like a draw or dispatch would.
     orderUavAccess(d3d12Image->getResource(), dxbc::kUavWrite);
     holdBatchResource(d3d12Image->getResource());
@@ -8335,7 +8422,9 @@ namespace dxup::d3d12 {
 
     DXUP_RECENT_OP("ClearUAVfloat(image) res=%p vals=%.3f,%.3f,%.3f,%.3f", d3d12Image->getResource(), values[0], values[1], values[2], values[3]);
 
-    transitionResource(d3d12Image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // The view's subresources only: the other mips and layers keep their
+    // states (Hi-Z chains clear one mip while the others are read).
+    transitionResource(d3d12Image, d3d12View, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Clears write through the view like a draw or dispatch would.
     orderUavAccess(d3d12Image->getResource(), dxbc::kUavWrite);
     holdBatchResource(d3d12Image->getResource());
@@ -8615,28 +8704,39 @@ namespace dxup::d3d12 {
     };
     setPassState();
 
-    for (uint32_t arraySlice = 0; arraySlice < arrayCount; arraySlice++) {
-      const uint32_t layer = baseArrayLayer + arraySlice;
-      for (uint32_t mip = 1; mip < mipCount; mip++) {
+    // Mip by mip, every layer of a mip at once: one barrier batch per mip
+    // (the previous mip of all layers becomes the source, this one the
+    // target) instead of one per mip of every layer (48 for a cube).
+    for (uint32_t mip = 1; mip < mipCount; mip++) {
+      const uint32_t srcMip = baseMip + mip - 1;
+      const uint32_t dstMip = baseMip + mip;
+      const uint32_t dstWidth  = (std::max)(imageDesc.width >> dstMip, 1u);
+      const uint32_t dstHeight = dimension == 0 ? 1u : (std::max)(imageDesc.height >> dstMip, 1u);
+      const uint32_t dstDepth  = dimension == 2 ? (std::max)(imageDesc.depth >> dstMip, 1u) : 1u;
+
+      ImageSubresource srcSub = { srcMip, baseArrayLayer, arrayCount };
+      ImageSubresource dstSub = { dstMip, baseArrayLayer, arrayCount };
+      transitionResource(d3d12Image, srcSub, kShaderReadState);
+      transitionResource(d3d12Image, dstSub, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      flushBarriers();
+
+      for (uint32_t arraySlice = 0; arraySlice < arrayCount; arraySlice++) {
+        const uint32_t layer = baseArrayLayer + arraySlice;
         // A view per mip and layer: large arrays take more than the reserve
         // made above. Room is made with the application's state on the list
         // (a new partition sets its root tables, a submission all of it),
-        // then the pass goes on.
+        // then the pass goes on. A submission lets sources promoted from the
+        // common state decay to it: the states of the layers left are set
+        // again (nothing to do without one).
         if (m_cbvSrvUavHeapOffset + kCbvSrvUavDescriptorReserve >= cbvSrvUavPartitionEnd()) {
           restoreAfterInternalPass();
           setPassState();
+          const ImageSubresource srcLeft = { srcMip, layer, arrayCount - arraySlice };
+          const ImageSubresource dstLeft = { dstMip, layer, arrayCount - arraySlice };
+          transitionResource(d3d12Image, srcLeft, kShaderReadState);
+          transitionResource(d3d12Image, dstLeft, D3D12_RESOURCE_STATE_RENDER_TARGET);
+          flushBarriers();
         }
-        const uint32_t srcMip = baseMip + mip - 1;
-        const uint32_t dstMip = baseMip + mip;
-        const uint32_t dstWidth  = (std::max)(imageDesc.width >> dstMip, 1u);
-        const uint32_t dstHeight = dimension == 0 ? 1u : (std::max)(imageDesc.height >> dstMip, 1u);
-        const uint32_t dstDepth  = dimension == 2 ? (std::max)(imageDesc.depth >> dstMip, 1u) : 1u;
-
-        ImageSubresource srcSub = { srcMip, layer, 1 };
-        ImageSubresource dstSub = { dstMip, layer, 1 };
-        transitionResource(d3d12Image, srcSub, kShaderReadState);
-        transitionResource(d3d12Image, dstSub, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        flushBarriers();
 
         // Array views select the layer for plain, array and cube textures.
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
