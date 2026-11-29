@@ -3772,6 +3772,8 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
     if (!bytecode || !size)
       return;
+    if (!m_hasIcbs.load(std::memory_order_relaxed))
+      return;
     std::lock_guard<std::mutex> lock(m_icbMutex);
     if (m_icbBuffers.empty())
       return;
@@ -3824,6 +3826,8 @@ namespace dxup::d3d12 {
     if (shader->getIcbSlot() != UINT32_MAX) {
       std::lock_guard<std::mutex> lock(m_icbMutex);
       auto& entry = m_icbBuffers[shader->getBytecodeHash()];
+      // attachIcb reads the map from now on.
+      m_hasIcbs.store(true, std::memory_order_relaxed);
       if (!entry.buffer) {
         const auto& data = shader->getIcbData();
         std::vector<uint8_t> padded(((data.size() * 4) + 255) & ~size_t(255), 0);

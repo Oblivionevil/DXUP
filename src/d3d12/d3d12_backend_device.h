@@ -1801,6 +1801,11 @@ namespace dxup::d3d12 {
     };
     std::mutex                                m_icbMutex;
     std::unordered_map<uint64_t, IcbBuffer>   m_icbBuffers;
+    // Set at the first entry in m_icbBuffers, and only so: nearly no game has
+    // an ICB shader, and its pipelines took the mutex five times each to find
+    // the map empty. A thread that reads false skips the lock; it can only
+    // miss a binding whose buffer did not exist when its pipeline was built.
+    std::atomic<bool>                         m_hasIcbs{false};
     bool m_stopPsoDiskWriter = false;
     void initPsoDiskCache();
     void loadPsoDiskCache();
