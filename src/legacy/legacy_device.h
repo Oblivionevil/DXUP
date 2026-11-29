@@ -647,6 +647,10 @@ namespace dxup::legacy {
       }
     }
     void markTargetsWritten();
+    // A texture of the format and size an application-memory blit's source
+    // needs: the one kept for it or a new one, most recently used first, the
+    // oldest dropped for it to fit (made is the blit's own when it does not).
+    Texture* blitSource(Format format, uint32_t width, uint32_t height, std::shared_ptr<Texture>& made);
     // Points drawn as quads (point sprites, sizes above one pixel): a
     // geometry shader per vertex output layout.
     bool expandPoints() const;
@@ -713,8 +717,20 @@ namespace dxup::legacy {
     Ref<ID3D11VertexShader>         m_quadVs;
     Ref<ID3D11PixelShader>          m_clearPs;
     Ref<ID3D11PixelShader>          m_blitPs;
-    // Application memory blitted onto GPU targets goes through this one.
-    std::shared_ptr<Texture>        m_blitSource;
+    // Application memory blitted onto GPU targets goes through a texture of
+    // the format and size the source needs: the last kBlitSources of them,
+    // most recent first, their memory no more than kBlitSourceBudget bytes
+    // (a game alternating sizes - fonts, tiles, sprites - made a texture and
+    // a view for every blit).
+    struct BlitSource {
+      std::shared_ptr<Texture> texture;
+      size_t   bytes = 0;
+      uint32_t width = 0, height = 0;
+      Format   format = FormatUnknown;
+    };
+    static constexpr uint32_t kBlitSources = 8;
+    static constexpr size_t kBlitSourceBudget = 64u << 20;
+    BlitSource                      m_blitSources[kBlitSources];
     Ref<ID3D11PixelShader>          m_gammaPs;
     Ref<ID3D11Texture2D>            m_gammaTexture;
     Ref<ID3D11ShaderResourceView>   m_gammaView;

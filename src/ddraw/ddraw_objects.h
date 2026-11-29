@@ -237,7 +237,8 @@ namespace dxup::ddraw {
     Surface* stageForeign(IDirectDrawSurface7* foreign);
     HRESULT presentTo(const RECT* screenRect, Surface* source, const RECT* sourceRect, DWORD syncInterval);
     // A surface's texture as the GPU samples it: application memory (and
-    // the palette of P8 surfaces) goes through m_gpuStage. Null if none.
+    // the palette of P8 surfaces) goes through one of m_gpuStages. Null if
+    // none.
     legacy::Texture* gpuSource(Surface* source, uint32_t& subresource);
     // The window a windowed primary shows in (its clipper's, else the
     // cooperative level's).
@@ -277,8 +278,16 @@ namespace dxup::ddraw {
     DDGAMMARAMP m_gamma = {};
     // Pixels of other DirectDraws' surfaces blitted into this one.
     Surface* m_foreignStage = nullptr;
-    // Application memory as a GPU texture (gpuSource).
-    std::shared_ptr<legacy::Texture> m_gpuStage;
+    // Application memory as a GPU texture (gpuSource): the last kGpuStages
+    // of them by format and size, most recent first (a game blitting fonts
+    // and tiles of alternating sizes made a texture and a view for each).
+    struct GpuStage {
+      std::shared_ptr<legacy::Texture> texture;
+      uint32_t width = 0, height = 0;
+      legacy::Format format = legacy::FormatUnknown;
+    };
+    static constexpr uint32_t kGpuStages = 4;
+    GpuStage m_gpuStages[kGpuStages];
     // Windowed primary: the window's picture, and when it was last shown.
     std::shared_ptr<legacy::Texture> m_composed;
     HWND m_composedWindow = nullptr;

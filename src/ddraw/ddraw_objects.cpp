@@ -769,24 +769,44 @@ namespace dxup::ddraw {
     // (as the core's blits upload it), with the palette of P8 surfaces.
     const legacy::Format format = texture->desc().format;
     const uint32_t width = texture->width(subresource), height = texture->height(subresource);
-    if (!m_gpuStage || m_gpuStage->desc().format != format || m_gpuStage->desc().width != width
-     || m_gpuStage->desc().height != height) {
+    uint32_t slot = kGpuStages;
+    for (uint32_t i = 0; i < kGpuStages && slot == kGpuStages; i++)
+      if (m_gpuStages[i].texture && m_gpuStages[i].format == format && m_gpuStages[i].width == width
+       && m_gpuStages[i].height == height)
+        slot = i;
+    if (slot == kGpuStages) {
+      // A new one, into a free slot or in place of the oldest.
+      slot = kGpuStages - 1;
+      for (uint32_t i = 0; i < kGpuStages; i++)
+        if (!m_gpuStages[i].texture) {
+          slot = i;
+          break;
+        }
       legacy::TextureDesc td;
       td.width = width;
       td.height = height;
       td.format = format;
-      m_gpuStage = std::make_shared<legacy::Texture>(m_dd->legacyDevice(), td);
-      if (!m_gpuStage->valid() || !m_gpuStage->srv()) {
-        m_gpuStage.reset();
+      GpuStage made;
+      made.width = width;
+      made.height = height;
+      made.format = format;
+      made.texture = std::make_shared<legacy::Texture>(m_dd->legacyDevice(), td);
+      if (!made.texture->valid() || !made.texture->srv())
         return nullptr;
-      }
+      m_gpuStages[slot] = std::move(made);
     }
+    // The one asked for first: the ones behind it are the older.
+    while (slot > 0) {
+      std::swap(m_gpuStages[slot], m_gpuStages[slot - 1]);
+      slot--;
+    }
+    legacy::Texture* stage = m_gpuStages[0].texture.get();
     void* from = nullptr;
     void* to = nullptr;
     uint32_t fromPitch = 0, toPitch = 0;
     if (!texture->lock(subresource, nullptr, true, &from, &fromPitch))
       return nullptr;
-    if (!m_gpuStage->lock(0, nullptr, false, &to, &toPitch, true)) {
+    if (!stage->lock(0, nullptr, false, &to, &toPitch, true)) {
       texture->unlock(subresource);
       return nullptr;
     }
@@ -795,16 +815,16 @@ namespace dxup::ddraw {
     for (uint32_t row = 0; row < rows; row++)
       std::memcpy(static_cast<uint8_t*>(to) + size_t(row) * toPitch, static_cast<const uint8_t*>(from) + size_t(row) * fromPitch,
         rowBytes);
-    m_gpuStage->unlock(0);
+    stage->unlock(0);
     texture->unlock(subresource);
     if (format == legacy::FormatP8) {
       // The source's palette, else the primary's (the screen's colours).
       const Palette* palette = source->m_palette ? source->m_palette : m_palette;
       static const uint32_t black[256] = {};
-      m_gpuStage->setPalette(palette ? palette->argb() : black);
+      stage->setPalette(palette ? palette->argb() : black);
     }
     subresource = 0;
-    return m_gpuStage.get();
+    return stage;
   }
 
   HRESULT Surface::presentTo(const RECT* screenRect, Surface* source, const RECT* sourceRect, DWORD syncInterval) {

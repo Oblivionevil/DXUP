@@ -5891,6 +5891,57 @@ namespace dxup::legacy {
     }
   }
 
+  Texture* Device::blitSource(Format format, uint32_t width, uint32_t height, std::shared_ptr<Texture>& made) {
+    uint32_t found = kBlitSources;
+    for (uint32_t i = 0; i < kBlitSources; i++) {
+      if (m_blitSources[i].texture && m_blitSources[i].format == format && m_blitSources[i].width == width
+       && m_blitSources[i].height == height) {
+        found = i;
+        break;
+      }
+    }
+    if (found == kBlitSources) {
+      BlitSource entry;
+      entry.width = width;
+      entry.height = height;
+      entry.format = format;
+      entry.bytes = size_t(width) * height * formatInfo(format).bytesPerBlock;
+      TextureDesc td;
+      td.width = width;
+      td.height = height;
+      td.format = format;
+      entry.texture = std::make_shared<Texture>(this, td);
+      if (!entry.texture->valid() || !entry.texture->srv())
+        return nullptr;
+      if (entry.bytes > kBlitSourceBudget) {
+        // More than the cache keeps: this blit's own.
+        made = std::move(entry.texture);
+        return made.get();
+      }
+      // What the cache would hold with it, past the one the shift drops.
+      size_t total = entry.bytes;
+      for (const BlitSource& kept : m_blitSources)
+        total += kept.bytes;
+      total -= m_blitSources[kBlitSources - 1].bytes;
+      for (uint32_t i = kBlitSources - 1; i > 0; i--)
+        m_blitSources[i] = std::move(m_blitSources[i - 1]);
+      m_blitSources[0] = std::move(entry);
+      // The oldest go until it fits (a blit of a whole frame leaves the
+      // others no room, as the one texture it replaced did).
+      for (uint32_t i = kBlitSources - 1; i > 0 && total > kBlitSourceBudget; i--) {
+        total -= m_blitSources[i].bytes;
+        m_blitSources[i] = BlitSource();
+      }
+      return m_blitSources[0].texture.get();
+    }
+    // The one asked for first: the ones behind it are the older.
+    BlitSource used = std::move(m_blitSources[found]);
+    for (uint32_t i = found; i > 0; i--)
+      m_blitSources[i] = std::move(m_blitSources[i - 1]);
+    m_blitSources[0] = std::move(used);
+    return m_blitSources[0].texture.get();
+  }
+
   void Device::blit(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, Texture* src, uint32_t srcSubresource,
                     const Rect* srcRect, bool linear, bool colorKey, uint32_t keyColor) {
     if (!dst || !src)
@@ -5907,27 +5958,19 @@ namespace dxup::legacy {
      && !formatInfo(src->desc().format).block && src->desc().format != FormatP8) {
       const uint32_t w = src->width(srcSubresource), h = src->height(srcSubresource);
       const TextureDesc& sd = src->desc();
-      if (!m_blitSource || m_blitSource->desc().width != w || m_blitSource->desc().height != h
-       || m_blitSource->desc().format != sd.format) {
-        TextureDesc td;
-        td.width = w;
-        td.height = h;
-        td.format = sd.format;
-        m_blitSource = std::make_shared<Texture>(this, td);
-        if (!m_blitSource->valid() || !m_blitSource->srv())
-          m_blitSource.reset();
-      }
+      std::shared_ptr<Texture> made;   // over the cache's budget: this blit's own
+      Texture* stage = blitSource(sd.format, w, h, made);
       void* from = nullptr;
       void* to = nullptr;
       uint32_t fromPitch = 0, toPitch = 0;
-      if (m_blitSource && src->lock(srcSubresource, nullptr, true, &from, &fromPitch)) {
-        if (m_blitSource->lock(0, nullptr, false, &to, &toPitch, true)) {
+      if (stage && src->lock(srcSubresource, nullptr, true, &from, &fromPitch)) {
+        if (stage->lock(0, nullptr, false, &to, &toPitch, true)) {
           const size_t rowBytes = size_t(w) * formatInfo(sd.format).bytesPerBlock;
           for (uint32_t y = 0; y < h; y++)
             std::memcpy(static_cast<uint8_t*>(to) + size_t(y) * toPitch, static_cast<const uint8_t*>(from) + size_t(y) * fromPitch, rowBytes);
-          m_blitSource->unlock(0);
+          stage->unlock(0);
           src->unlock(srcSubresource);
-          blit(dst, dstSubresource, &dr, m_blitSource.get(), 0, &sr, linear, colorKey, keyColor);
+          blit(dst, dstSubresource, &dr, stage, 0, &sr, linear, colorKey, keyColor);
           return;
         }
         src->unlock(srcSubresource);
