@@ -6241,6 +6241,7 @@ namespace dxup::d3d12 {
     // budget does not reach stay listed: their pipelines read them.
     constexpr size_t kPrefetchBudget = kSmallAddressSpace ? (8u << 20) : (32u << 20);
     size_t bytes = 0, blobs = 0;
+    bool loggedReadFailure = false;
     for (uint64_t hash : keys) {
       if (bytes >= kPrefetchBudget)
         break;
@@ -6265,8 +6266,21 @@ namespace dxup::d3d12 {
        || attributes.nFileSizeHigh || attributes.nFileSizeLow > left)
         continue;
       std::vector<uint8_t> blob;
-      if (!readPsoFile(psoDiskPath(hash), blob))
+      try {
+        if (!readPsoFile(psoDiskPath(hash), blob))
+          continue;
+      } catch (const std::exception& e) {
+        // The read allocates the file's size, and a blob another build left
+        // behind can be larger than this process can hold. A pipeline's own
+        // read happens where its callers catch; this thread has none, and a
+        // prefetch may not end the game. The key stays listed, and one such
+        // cache logs one line.
+        if (!loggedReadFailure) {
+          loggedReadFailure = true;
+          logMessage(LogLevel::Warn, "PSO disk cache: a blob was not read ahead (%s), its pipeline reads it", e.what());
+        }
         continue;
+      }
       if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
         DeleteFileW(psoDiskPath(hash).c_str());
         continue;
