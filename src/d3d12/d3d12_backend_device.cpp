@@ -1129,18 +1129,29 @@ namespace dxup::d3d12 {
     const uint32_t rowPitch = width * m_interleavedTexelSize;
     auto& texels = m_interleaved[subresource];
     texels.resize(size_t(rowPitch) * height);
+    const bool texelRows = interleavedRowsAreTexels(footprint, rowPitch);
     for (uint32_t y = 0; y < height; y++) {
       const auto* depthRow = reinterpret_cast<const uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       const uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       uint8_t* out = texels.data() + size_t(y) * rowPitch;
-      for (uint32_t x = 0; x < width; x++) {
-        if (m_interleavedTexelSize == 4) {
-          const uint32_t value = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
-          std::memcpy(out + x * 4, &value, 4);
-        } else {
-          const uint64_t value = uint64_t(depthRow[x]) | (uint64_t(stencilRow[x]) << 32);
-          std::memcpy(out + x * 8, &value, 8);
+      if (!texelRows) {
+        for (uint32_t x = 0; x < width; x++) {
+          if (m_interleavedTexelSize == 4) {
+            const uint32_t value = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
+            std::memcpy(out + x * 4, &value, 4);
+          } else {
+            const uint64_t value = uint64_t(depthRow[x]) | (uint64_t(stencilRow[x]) << 32);
+            std::memcpy(out + x * 8, &value, 8);
+          }
         }
+      } else if (m_interleavedTexelSize == 4) {
+        auto* row = reinterpret_cast<uint32_t*>(out);
+        for (uint32_t x = 0; x < width; x++)
+          row[x] = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
+      } else {
+        auto* row = reinterpret_cast<uint64_t*>(out);
+        for (uint32_t x = 0; x < width; x++)
+          row[x] = uint64_t(depthRow[x]) | (uint64_t(stencilRow[x]) << 32);
       }
     }
     m_interleavedWritable[subresource] = mode != MapMode::Read;
@@ -1163,19 +1174,36 @@ namespace dxup::d3d12 {
     const uint32_t height = footprint.Footprint.Height;
     const uint32_t rowPitch = width * m_interleavedTexelSize;
     const auto& texels = m_interleaved[subresource];
+    const bool texelRows = interleavedRowsAreTexels(footprint, rowPitch);
     for (uint32_t y = 0; y < height; y++) {
       auto* depthRow = reinterpret_cast<uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       const uint8_t* in = texels.data() + size_t(y) * rowPitch;
-      for (uint32_t x = 0; x < width; x++) {
-        if (m_interleavedTexelSize == 4) {
-          uint32_t value = 0;
-          std::memcpy(&value, in + x * 4, 4);
+      if (!texelRows) {
+        for (uint32_t x = 0; x < width; x++) {
+          if (m_interleavedTexelSize == 4) {
+            uint32_t value = 0;
+            std::memcpy(&value, in + x * 4, 4);
+            depthRow[x] = value & 0x00FFFFFFu;
+            stencilRow[x] = uint8_t(value >> 24);
+          } else {
+            uint64_t value = 0;
+            std::memcpy(&value, in + x * 8, 8);
+            depthRow[x] = uint32_t(value);
+            stencilRow[x] = uint8_t(value >> 32);
+          }
+        }
+      } else if (m_interleavedTexelSize == 4) {
+        const auto* row = reinterpret_cast<const uint32_t*>(in);
+        for (uint32_t x = 0; x < width; x++) {
+          const uint32_t value = row[x];
           depthRow[x] = value & 0x00FFFFFFu;
           stencilRow[x] = uint8_t(value >> 24);
-        } else {
-          uint64_t value = 0;
-          std::memcpy(&value, in + x * 8, 8);
+        }
+      } else {
+        const auto* row = reinterpret_cast<const uint64_t*>(in);
+        for (uint32_t x = 0; x < width; x++) {
+          const uint64_t value = row[x];
           depthRow[x] = uint32_t(value);
           stencilRow[x] = uint8_t(value >> 32);
         }
