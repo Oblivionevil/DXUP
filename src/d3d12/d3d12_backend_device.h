@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <thread>
 #include <vector>
 #include <unordered_map>
@@ -1603,7 +1604,16 @@ namespace dxup::d3d12 {
     std::shared_ptr<const PatchedStages> patchStages(const GraphicsPipelineDesc& desc, const uint8_t* outputMasks);
     static constexpr size_t kPatchedStageBudget = kSmallAddressSpace ? (8u << 20) : (64u << 20);
     std::mutex m_patchMutex;
-    std::unordered_map<PatchKey, std::shared_ptr<const PatchedStages>, PatchKeyHash> m_patchedStages;
+    // Least recently used makes room, so the combinations drawn with now stay
+    // cached once the budget is full (before, none entered again and each of
+    // their pipelines redid the rewrites).
+    struct PatchedStageEntry {
+      std::shared_ptr<const PatchedStages> stages;
+      std::list<PatchKey>::iterator        lru;
+      size_t                               bytes = 0;
+    };
+    std::list<PatchKey> m_patchedStageLru;   // most recently used first
+    std::unordered_map<PatchKey, PatchedStageEntry, PatchKeyHash> m_patchedStages;
     size_t m_patchedStageBytes = 0;   // under m_patchMutex
     Rc<IBackendPipeline> buildComputePipeline(const ComputePipelineDesc& desc, const ComputePsoCacheKey& key);
 

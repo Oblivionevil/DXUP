@@ -4779,22 +4779,38 @@ namespace dxup::d3d12 {
     {
       std::lock_guard<std::mutex> lock(m_patchMutex);
       auto it = m_patchedStages.find(key);
-      if (it != m_patchedStages.end())
-        return it->second;
+      if (it != m_patchedStages.end()) {
+        // To the front: what is drawn with now outlives the rest.
+        m_patchedStageLru.splice(m_patchedStageLru.begin(), m_patchedStageLru, it->second.lru);
+        return it->second.stages;
+      }
     }
     std::shared_ptr<const PatchedStages> patched = patchStages(desc, (key.flags & 16u) ? key.outputMasks : nullptr);
     const size_t bytes = patched->linkedVs.size() + patched->linkedPs.size() + patched->sampleFrequencyPs.size()
-                       + patched->maskedPs.size() + patched->maskedVs.size() + sizeof(PatchedStages) + sizeof(PatchKey);
+                       + patched->maskedPs.size() + patched->maskedVs.size() + sizeof(PatchedStages)
+                       + 2 * sizeof(PatchKey) + 2 * sizeof(void*);   // the key in the map and in the list
+    // One combination larger than the whole budget is not cached: the cache
+    // stays within it.
+    if (bytes > kPatchedStageBudget)
+      return patched;
     std::lock_guard<std::mutex> lock(m_patchMutex);
-    // Kept for the device's life up to a budget: past it, new combinations
-    // are rewritten for every pipeline as before.
-    if (m_patchedStageBytes + bytes <= kPatchedStageBudget) {
-      auto [it, added] = m_patchedStages.emplace(key, patched);
-      if (added)
-        m_patchedStageBytes += bytes;
-      else
-        patched = it->second;
+    auto cached = m_patchedStages.find(key);
+    if (cached != m_patchedStages.end()) {
+      // Another thread patched the same combination meanwhile.
+      m_patchedStageLru.splice(m_patchedStageLru.begin(), m_patchedStageLru, cached->second.lru);
+      return cached->second.stages;
     }
+    while (m_patchedStageBytes + bytes > kPatchedStageBudget && !m_patchedStageLru.empty()) {
+      auto oldest = m_patchedStages.find(m_patchedStageLru.back());
+      if (oldest != m_patchedStages.end()) {
+        m_patchedStageBytes -= oldest->second.bytes;
+        m_patchedStages.erase(oldest);
+      }
+      m_patchedStageLru.pop_back();
+    }
+    m_patchedStageLru.push_front(key);
+    m_patchedStages.emplace(key, PatchedStageEntry{ patched, m_patchedStageLru.begin(), bytes });
+    m_patchedStageBytes += bytes;
     return patched;
   }
 
