@@ -5792,15 +5792,6 @@ namespace dxup::legacy {
     if (m_targetsDirty)
       bindTargets();
     const bool srgb = m_renderStates[RsSrgbWriteEnable] != 0;
-    ID3D11RenderTargetView* rtvs[kMaxRenderTargets] = {};
-    for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
-      Texture* target = m_renderTargets[i];
-      if (!target || target->nullTarget() || !(flags & ClearTarget))
-        continue;
-      target->flush(false);
-      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb);
-    }
-    ID3D11DepthStencilView* dsv = (flags & (ClearZBuffer | ClearStencil)) && m_depthStencil ? m_depthStencil->dsv() : nullptr;
     float rgba[4];
     colorToFloats(color, rgba);
     Rect full = { int32_t(m_viewport.x), int32_t(m_viewport.y), int32_t(m_viewport.x + m_viewport.width),
@@ -5814,6 +5805,34 @@ namespace dxup::legacy {
       if (full.left >= full.right || full.top >= full.bottom)
         return;
     }
+    // The rects cut to the viewport and the scissor: what Direct3D 9 clears.
+    auto clipped = [&](const Rect& rect) {
+      return Rect{ (std::max)(rect.left, full.left), (std::max)(rect.top, full.top),
+                   (std::min)(rect.right, full.right), (std::min)(rect.bottom, full.bottom) };
+    };
+    // Rects the clamp leaves empty draw nothing (a viewport or scissor that
+    // misses them, rects off the target): a clear with none of them flushes
+    // no target, marks none written and binds nothing, so the next draw has
+    // none of its work to set again either.
+    const uint32_t rectCount = count ? count : 1;
+    uint32_t firstRect = 0;
+    while (firstRect < rectCount) {
+      const Rect r = count ? clipped(rects[firstRect]) : full;
+      if (r.left < r.right && r.top < r.bottom)
+        break;
+      firstRect++;
+    }
+    if (firstRect == rectCount)
+      return;
+    ID3D11RenderTargetView* rtvs[kMaxRenderTargets] = {};
+    for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
+      Texture* target = m_renderTargets[i];
+      if (!target || target->nullTarget() || !(flags & ClearTarget))
+        continue;
+      target->flush(false);
+      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb);
+    }
+    ID3D11DepthStencilView* dsv = (flags & (ClearZBuffer | ClearStencil)) && m_depthStencil ? m_depthStencil->dsv() : nullptr;
     Texture* first = m_renderTargets[0] ? m_renderTargets[0] : m_depthStencil;
     const uint32_t targetWidth = first ? first->width(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.right;
     const uint32_t targetHeight = first ? first->height(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.bottom;
@@ -5833,11 +5852,6 @@ namespace dxup::legacy {
       clearWidth = (std::max)(clearWidth, m_depthStencil->width(0));
       clearHeight = (std::max)(clearHeight, m_depthStencil->height(0));
     }
-    // The rects cut to the viewport and the scissor: what Direct3D 9 clears.
-    auto clipped = [&](const Rect& rect) {
-      return Rect{ (std::max)(rect.left, full.left), (std::max)(rect.top, full.top),
-                   (std::min)(rect.right, full.right), (std::min)(rect.bottom, full.bottom) };
-    };
     // One rect over the whole target clears it as ClearRenderTargetView
     // does (a game clearing its depth or colour in a single call took the
     // quad path, with a pipeline and a draw for it). Signed and not empty:
@@ -5864,20 +5878,7 @@ namespace dxup::legacy {
       }
       return;
     }
-    // Parts: quads writing what is cleared, inside the viewport. Rects the
-    // clamp leaves empty draw nothing (a viewport or scissor that misses
-    // them, rects off the target): a clear with none of them binds nothing,
-    // so the next draw has none of its bindings to set again.
-    const uint32_t rectCount = count ? count : 1;
-    uint32_t firstRect = 0;
-    while (firstRect < rectCount) {
-      const Rect r = count ? clipped(rects[firstRect]) : full;
-      if (r.left < r.right && r.top < r.bottom)
-        break;
-      firstRect++;
-    }
-    if (firstRect == rectCount)
-      return;
+    // Parts: quads writing what is cleared, inside the viewport.
     const uint32_t depthKey = ((flags & ClearZBuffer) && dsv ? 1u : 0u) | ((flags & ClearStencil) && dsv ? 2u : 0u);
     Ref<ID3D11DepthStencilState>& depthState = m_clearDepthStates[depthKey];
     if (!depthState) {
