@@ -10005,9 +10005,14 @@ namespace dxup::d3d12 {
           barrier.Transition.StateBefore = barrier.Transition.StateAfter;
           if (earlier.Transition.StateBefore == earlier.Transition.StateAfter) {
             // The chain folded back onto where it started and takes its first
-            // barrier with it too: the keys hold what it showed before.
-            exact.foldIndex = foldBefore[hit - 1];
-            resourceKey.anyIndex = anyBefore[hit - 1];
+            // barrier with it too: the keys hold what it showed before, unless
+            // a transition of another subresource of the resource came in
+            // between, which is the newer one for the resource and is what a
+            // whole-resource scan would stop at.
+            if (exact.foldIndex == hit)
+              exact.foldIndex = foldBefore[hit - 1];
+            if (resourceKey.anyIndex == hit)
+              resourceKey.anyIndex = anyBefore[hit - 1];
             cancelled = true;
           }
           continue;
