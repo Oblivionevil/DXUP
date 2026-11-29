@@ -58,8 +58,14 @@ namespace dxup::d3d12 {
     // records into it itself (upscalers, the GPU profiler).
     ID3D12GraphicsCommandList* raw() {
       drain();
+      m_recorded = true;
       return m_list.Get();
     }
+
+    // Whether a command was recorded since markEmpty (raw() counts as one):
+    // a flush of a list with nothing new in it can be left out.
+    bool recordedSinceMark() const { return m_recorded; }
+    void markEmpty() { m_recorded = false; }
 
     bool hasList2() const { return m_list2.Get() != nullptr; }
 
@@ -93,6 +99,7 @@ namespace dxup::d3d12 {
     }
 
     void ResourceBarrier(UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ResourceBarrier(count, barriers);
       encode(bytes(barriers, count), [&](unsigned char* extra) {
@@ -102,6 +109,7 @@ namespace dxup::d3d12 {
     }
 
     void SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap* const* heaps) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetDescriptorHeaps(count, heaps);
       encode(bytes(heaps, count), [&](unsigned char* extra) {
@@ -111,42 +119,49 @@ namespace dxup::d3d12 {
     }
 
     void SetPipelineState(ID3D12PipelineState* pipeline) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetPipelineState(pipeline);
       put([pipeline](ID3D12GraphicsCommandList* l) { l->SetPipelineState(pipeline); });
     }
 
     void SetGraphicsRootSignature(ID3D12RootSignature* signature) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetGraphicsRootSignature(signature);
       put([signature](ID3D12GraphicsCommandList* l) { l->SetGraphicsRootSignature(signature); });
     }
 
     void SetComputeRootSignature(ID3D12RootSignature* signature) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetComputeRootSignature(signature);
       put([signature](ID3D12GraphicsCommandList* l) { l->SetComputeRootSignature(signature); });
     }
 
     void SetGraphicsRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetGraphicsRootDescriptorTable(index, handle);
       put([index, handle](ID3D12GraphicsCommandList* l) { l->SetGraphicsRootDescriptorTable(index, handle); });
     }
 
     void SetComputeRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetComputeRootDescriptorTable(index, handle);
       put([index, handle](ID3D12GraphicsCommandList* l) { l->SetComputeRootDescriptorTable(index, handle); });
     }
 
     void SetGraphicsRoot32BitConstant(UINT index, UINT value, UINT offset) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetGraphicsRoot32BitConstant(index, value, offset);
       put([index, value, offset](ID3D12GraphicsCommandList* l) { l->SetGraphicsRoot32BitConstant(index, value, offset); });
     }
 
     void SetComputeRoot32BitConstants(UINT index, UINT count, const void* data, UINT offset) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetComputeRoot32BitConstants(index, count, data, offset);
       encode(bytes(static_cast<const uint32_t*>(data), count), [&](unsigned char* extra) {
@@ -158,36 +173,42 @@ namespace dxup::d3d12 {
     }
 
     void SetGraphicsRootConstantBufferView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetGraphicsRootConstantBufferView(index, address);
       put([index, address](ID3D12GraphicsCommandList* l) { l->SetGraphicsRootConstantBufferView(index, address); });
     }
 
     void SetComputeRootConstantBufferView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetComputeRootConstantBufferView(index, address);
       put([index, address](ID3D12GraphicsCommandList* l) { l->SetComputeRootConstantBufferView(index, address); });
     }
 
     void SetComputeRootShaderResourceView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetComputeRootShaderResourceView(index, address);
       put([index, address](ID3D12GraphicsCommandList* l) { l->SetComputeRootShaderResourceView(index, address); });
     }
 
     void SetComputeRootUnorderedAccessView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetComputeRootUnorderedAccessView(index, address);
       put([index, address](ID3D12GraphicsCommandList* l) { l->SetComputeRootUnorderedAccessView(index, address); });
     }
 
     void IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY topology) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->IASetPrimitiveTopology(topology);
       put([topology](ID3D12GraphicsCommandList* l) { l->IASetPrimitiveTopology(topology); });
     }
 
     void IASetVertexBuffers(UINT start, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->IASetVertexBuffers(start, count, views);
       encode(bytes(views, count), [&](unsigned char* extra) {
@@ -197,6 +218,7 @@ namespace dxup::d3d12 {
     }
 
     void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->IASetIndexBuffer(view);
       encode(bytes(view, 1), [&](unsigned char* extra) {
@@ -206,6 +228,7 @@ namespace dxup::d3d12 {
     }
 
     void SOSetTargets(UINT start, UINT count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* views) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SOSetTargets(start, count, views);
       encode(bytes(views, count), [&](unsigned char* extra) {
@@ -215,6 +238,7 @@ namespace dxup::d3d12 {
     }
 
     void RSSetViewports(UINT count, const D3D12_VIEWPORT* viewports) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->RSSetViewports(count, viewports);
       encode(bytes(viewports, count), [&](unsigned char* extra) {
@@ -224,6 +248,7 @@ namespace dxup::d3d12 {
     }
 
     void RSSetScissorRects(UINT count, const D3D12_RECT* rects) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->RSSetScissorRects(count, rects);
       encode(bytes(rects, count), [&](unsigned char* extra) {
@@ -234,6 +259,7 @@ namespace dxup::d3d12 {
 
     void OMSetRenderTargets(UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL singleRange,
                             const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->OMSetRenderTargets(count, rtvs, singleRange, dsv);
       const UINT handles = singleRange ? (count ? 1u : 0u) : count;
@@ -245,12 +271,14 @@ namespace dxup::d3d12 {
     }
 
     void OMSetStencilRef(UINT ref) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->OMSetStencilRef(ref);
       put([ref](ID3D12GraphicsCommandList* l) { l->OMSetStencilRef(ref); });
     }
 
     void OMSetBlendFactor(const FLOAT factor[4]) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->OMSetBlendFactor(factor);
       encode(bytes(factor, 4), [&](unsigned char* extra) {
@@ -260,12 +288,14 @@ namespace dxup::d3d12 {
     }
 
     void SetPredication(ID3D12Resource* buffer, UINT64 offset, D3D12_PREDICATION_OP op) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->SetPredication(buffer, offset, op);
       put([buffer, offset, op](ID3D12GraphicsCommandList* l) { l->SetPredication(buffer, offset, op); });
     }
 
     void DrawInstanced(UINT vertices, UINT instances, UINT firstVertex, UINT firstInstance) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->DrawInstanced(vertices, instances, firstVertex, firstInstance);
       put([vertices, instances, firstVertex, firstInstance](ID3D12GraphicsCommandList* l) {
@@ -274,6 +304,7 @@ namespace dxup::d3d12 {
     }
 
     void DrawIndexedInstanced(UINT indices, UINT instances, UINT firstIndex, INT baseVertex, UINT firstInstance) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->DrawIndexedInstanced(indices, instances, firstIndex, baseVertex, firstInstance);
       put([indices, instances, firstIndex, baseVertex, firstInstance](ID3D12GraphicsCommandList* l) {
@@ -282,6 +313,7 @@ namespace dxup::d3d12 {
     }
 
     void Dispatch(UINT x, UINT y, UINT z) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->Dispatch(x, y, z);
       put([x, y, z](ID3D12GraphicsCommandList* l) { l->Dispatch(x, y, z); });
@@ -289,6 +321,7 @@ namespace dxup::d3d12 {
 
     void ExecuteIndirect(ID3D12CommandSignature* signature, UINT maxCount, ID3D12Resource* arguments,
                          UINT64 argumentOffset, ID3D12Resource* countBuffer, UINT64 countOffset) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ExecuteIndirect(signature, maxCount, arguments, argumentOffset, countBuffer, countOffset);
       put([signature, maxCount, arguments, argumentOffset, countBuffer, countOffset](ID3D12GraphicsCommandList* l) {
@@ -297,6 +330,7 @@ namespace dxup::d3d12 {
     }
 
     void CopyBufferRegion(ID3D12Resource* dst, UINT64 dstOffset, ID3D12Resource* src, UINT64 srcOffset, UINT64 size) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->CopyBufferRegion(dst, dstOffset, src, srcOffset, size);
       put([dst, dstOffset, src, srcOffset, size](ID3D12GraphicsCommandList* l) {
@@ -305,6 +339,7 @@ namespace dxup::d3d12 {
     }
 
     void CopyResource(ID3D12Resource* dst, ID3D12Resource* src) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->CopyResource(dst, src);
       put([dst, src](ID3D12GraphicsCommandList* l) { l->CopyResource(dst, src); });
@@ -312,6 +347,7 @@ namespace dxup::d3d12 {
 
     void CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
                            const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->CopyTextureRegion(dst, x, y, z, src, box);
       encode(bytes(dst, 1) + bytes(src, 1) + bytes(box, 1), [&](unsigned char* extra) {
@@ -325,6 +361,7 @@ namespace dxup::d3d12 {
     void CopyTiles(ID3D12Resource* resource, const D3D12_TILED_RESOURCE_COORDINATE* start,
                    const D3D12_TILE_REGION_SIZE* size, ID3D12Resource* buffer, UINT64 bufferOffset,
                    D3D12_TILE_COPY_FLAGS flags) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->CopyTiles(resource, start, size, buffer, bufferOffset, flags);
       encode(bytes(start, 1) + bytes(size, 1), [&](unsigned char* extra) {
@@ -338,6 +375,7 @@ namespace dxup::d3d12 {
 
     void ResolveSubresource(ID3D12Resource* dst, UINT dstSubresource, ID3D12Resource* src, UINT srcSubresource,
                             DXGI_FORMAT format) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ResolveSubresource(dst, dstSubresource, src, srcSubresource, format);
       put([dst, dstSubresource, src, srcSubresource, format](ID3D12GraphicsCommandList* l) {
@@ -347,6 +385,7 @@ namespace dxup::d3d12 {
 
     void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4], UINT rectCount,
                                const D3D12_RECT* rects) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ClearRenderTargetView(rtv, color, rectCount, rects);
       encode(bytes(color, 4) + bytes(rects, rectCount), [&](unsigned char* extra) {
@@ -358,6 +397,7 @@ namespace dxup::d3d12 {
 
     void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
                                UINT rectCount, const D3D12_RECT* rects) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ClearDepthStencilView(dsv, flags, depth, stencil, rectCount, rects);
       encode(bytes(rects, rectCount), [&](unsigned char* extra) {
@@ -371,6 +411,7 @@ namespace dxup::d3d12 {
     void ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                       ID3D12Resource* resource, const UINT values[4], UINT rectCount,
                                       const D3D12_RECT* rects) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ClearUnorderedAccessViewUint(gpu, cpu, resource, values, rectCount, rects);
       encode(bytes(values, 4) + bytes(rects, rectCount), [&](unsigned char* extra) {
@@ -385,6 +426,7 @@ namespace dxup::d3d12 {
     void ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                        ID3D12Resource* resource, const FLOAT values[4], UINT rectCount,
                                        const D3D12_RECT* rects) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ClearUnorderedAccessViewFloat(gpu, cpu, resource, values, rectCount, rects);
       encode(bytes(values, 4) + bytes(rects, rectCount), [&](unsigned char* extra) {
@@ -397,12 +439,14 @@ namespace dxup::d3d12 {
     }
 
     void BeginQuery(ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT index) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->BeginQuery(heap, type, index);
       put([heap, type, index](ID3D12GraphicsCommandList* l) { l->BeginQuery(heap, type, index); });
     }
 
     void EndQuery(ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT index) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->EndQuery(heap, type, index);
       put([heap, type, index](ID3D12GraphicsCommandList* l) { l->EndQuery(heap, type, index); });
@@ -410,6 +454,7 @@ namespace dxup::d3d12 {
 
     void ResolveQueryData(ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT start, UINT count,
                           ID3D12Resource* destination, UINT64 offset) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list->ResolveQueryData(heap, type, start, count, destination, offset);
       put([heap, type, start, count, destination, offset](ID3D12GraphicsCommandList* l) {
@@ -420,6 +465,7 @@ namespace dxup::d3d12 {
     // ID3D12GraphicsCommandList2; only with hasList2().
     void WriteBufferImmediate(UINT count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* params,
                               const D3D12_WRITEBUFFERIMMEDIATE_MODE* modes) {
+      m_recorded = true;
       if (!m_deferred)
         return m_list2->WriteBufferImmediate(count, params, modes);
       ID3D12GraphicsCommandList2* list2 = m_list2.Get();
@@ -536,6 +582,7 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12GraphicsCommandList>  m_list;
     ComPtr<ID3D12GraphicsCommandList2> m_list2;
     bool                               m_deferred = false;
+    bool                               m_recorded = true;
     HRESULT                            m_closeResult = S_OK;
 
     // Written by the worker.

@@ -489,6 +489,8 @@ namespace dxup {
     std::atomic<uint64_t>   m_framesExecuted{0};
     uint64_t                m_presentFences[kPresentHistory] = {};
     void*                   m_frameEvent = nullptr;
+    // Application threads waiting on m_frameEvent (waitForFrames).
+    std::atomic<uint32_t>   m_frameWaiters{0};
     // dxgi.lowLatency: each frame's present index (getPresentCount, stored
     // by the worker), and on the application thread the pacing of the next
     // frame with its statistics.

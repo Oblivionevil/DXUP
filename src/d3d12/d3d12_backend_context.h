@@ -60,6 +60,14 @@ namespace dxup::d3d12 {
   // the application (CsThreadContext::workerMain): each submission costs the
   // worker time, which only a worker with work queued behind lacks.
   constexpr uint32_t kEarlySubmitIntervalCaughtUp = 64;
+  // The shortest time between a submission and an early one (QPC).
+  constexpr int64_t kEarlySubmitMinGapUs = 250;
+  // Flushes between GetDeviceRemovedReason polls without a submit thread.
+  constexpr uint32_t kDeviceRemovedCheckInterval = 16;
+  // Null CBV, SRV and UAV descriptors at the start of the shader-visible
+  // CBV/SRV/UAV heap, which root tables point at until bindings are
+  // committed; descriptor allocation starts behind them.
+  constexpr uint32_t kNullCbvSrvUavDescriptors = 3;
   // Upload buffers a command list may collect before it is submitted (less
   // in a 32-bit process: their memory is address space).
   constexpr uint64_t kPendingUploadFlushThreshold = (sizeof(void*) == 4 ? 32ull : 128ull) * 1024ull * 1024ull;
@@ -297,8 +305,8 @@ namespace dxup::d3d12 {
     void waitForFenceValue(uint64_t value);
     // Presents made so far (recording thread).
     uint64_t getPresentCount() const { return m_presentCount; }
-    // The CS worker runs commands with none queued behind them (worker).
-    void setWorkerCaughtUp(bool caughtUp) { m_workerCaughtUp = caughtUp; }
+    // The CS worker's count of queued chunks, read by submitIfGpuIdle.
+    void setQueuedChunkCounter(const std::atomic<uint32_t>* queuedChunks) { m_queuedChunks = queuedChunks; }
     // dxgi.lowLatency, any thread once the fence of present `frame` (a
     // getPresentCount index) completed: the GPU time of its work and how
     // long after the end of the frame before its work was submitted (0 if
@@ -657,6 +665,7 @@ namespace dxup::d3d12 {
     // Heaps replaced by a bigger one, until the GPU is done with them.
     std::vector<std::pair<ComPtr<ID3D12DescriptorHeap>, uint64_t>> m_retiredDescriptorHeaps;
     ComPtr<ID3D12DescriptorHeap> createShaderVisibleCbvSrvUavHeap(uint32_t size);
+    void writeNullCbvSrvUavDescriptors(ID3D12DescriptorHeap* heap);
     // False when no bigger heap could be made: nothing changed then.
     bool growDescriptorHeap();
     uint32_t                          m_cbvSrvUavHeapOffset = 0;
@@ -751,33 +760,57 @@ namespace dxup::d3d12 {
     }
     void writeDispatchBreadcrumb(bool begin);
     void logDispatchBreadcrumbs();
-    // The CS worker had nothing queued behind the commands it runs now.
-    bool m_workerCaughtUp = false;
+    // The CS worker's count of chunks queued behind the one it runs (null
+    // without a CS worker): read live, as the application submits them.
+    const std::atomic<uint32_t>* m_queuedChunks = nullptr;
+    bool workerCaughtUp() const {
+      return m_queuedChunks && !m_queuedChunks->load(std::memory_order_relaxed);
+    }
+    // QPC of the last submission of recorded work, and the shortest time
+    // after it before an early submission (kEarlySubmitMinGapUs).
+    int64_t m_lastSubmitQpc = 0;
+    int64_t m_earlySubmitGapTicks = 0;
+    // A staging copy was submitted eagerly since the last present.
+    bool m_stagingFlushedThisFrame = false;
     // Submits what is recorded when the GPU ran out of work, checked every
     // kEarlySubmitInterval draws once kEarlySubmitMinDraws are recorded
     // (every kEarlySubmitIntervalCaughtUp while the worker has caught up).
     // Otherwise a frame reaches the GPU only when it is presented: a CPU-
     // bound game leaves the GPU idle meanwhile, and a Map that waits for
     // work of the frame (staging uploads read back the next frame) waits
-    // for the whole frame. A busy GPU gets no extra submissions.
+    // for the whole frame. A busy GPU gets no extra submissions, and an idle
+    // one none sooner than kEarlySubmitMinGapUs after the last: a fast GPU
+    // runs a small batch dry right away, and submitting every few dozen
+    // draws cost the worker more than the GPU gained.
     //
     // A copy to a staging resource (a readback) is submitted with the next
-    // draw: Map then waits until the GPU did the copy, as with D3D11
-    // drivers, not until it finished the whole frame.
+    // draw, once a frame: Map then waits until the GPU did the copy, as
+    // with D3D11 drivers, not until it finished the whole frame. Later ones
+    // of the frame go with the next early submission or the present (and
+    // Map submits a copy it waits for itself).
     void submitIfGpuIdle() {
-      if (m_stagingWritePending) {
+      if (m_stagingWritePending && !m_stagingFlushedThisFrame) {
+        m_stagingFlushedThisFrame = true;
         flush();
         return;
       }
       // Sooner while the CS worker has nothing queued behind this (the
       // application thread is the limit): the GPU starts the frame earlier,
       // and a game that waits for the previous frame's GPU work waits less.
-      const uint32_t interval = m_workerCaughtUp ? kEarlySubmitIntervalCaughtUp : kEarlySubmitInterval;
-      const uint32_t minDraws = m_workerCaughtUp ? kEarlySubmitIntervalCaughtUp : kEarlySubmitMinDraws;
+      const bool caughtUp = workerCaughtUp();
+      const uint32_t interval = caughtUp ? kEarlySubmitIntervalCaughtUp : kEarlySubmitInterval;
+      const uint32_t minDraws = caughtUp || m_stagingWritePending ? kEarlySubmitIntervalCaughtUp : kEarlySubmitMinDraws;
       if ((m_drawOpsSinceFlush & (interval - 1)) || m_drawOpsSinceFlush < minDraws || m_copyOnly)
         return;
-      if (m_fence && m_fence->GetCompletedValue() >= m_lastSignaledFenceValue)
-        flush();
+      if (!m_fence || m_fence->GetCompletedValue() < m_lastSignaledFenceValue)
+        return;
+#ifdef _WIN32
+      LARGE_INTEGER now;
+      QueryPerformanceCounter(&now);
+      if (now.QuadPart - m_lastSubmitQpc < m_earlySubmitGapTicks)
+        return;
+#endif
+      flush();
     }
     // The root bindings of one bind point were reset.
     void invalidateRootCache(bool compute);
@@ -841,6 +874,9 @@ namespace dxup::d3d12 {
       std::vector<ID3D12Resource*> resources;  // pre-AddRef'd
     };
     std::vector<FencedResourceBatch> m_inFlightResourceBatches;
+    // A completed batch's vector, kept for the next batch's references: its
+    // capacity is not grown again every flush.
+    std::vector<ID3D12Resource*> m_spareResourceRefs;
 
     // Auto-flush: count copy ops and flush periodically to avoid GPU TDR
     uint32_t m_copyOpsSinceFlush = 0;
@@ -1172,6 +1208,10 @@ namespace dxup::d3d12 {
     void markImageForCommonDecay(D3D12BackendImage* image, uint32_t subresource, D3D12_RESOURCE_STATES promotedState);
     void decayPromotedImageStates();
     void releaseCompletedUploads();
+    // flush() of a list with nothing recorded since its reset: only the fence.
+    void signalWithoutSubmission();
+    // Binds the tracked vertex buffers again on a fresh command list.
+    void rebindTrackedVertexBuffers();
     void flushBarriers();
     void resetCommandList();
     void initNullDescriptorsAndRootTables();

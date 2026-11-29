@@ -2133,7 +2133,15 @@ namespace dxup {
     }
 
     void preparePresent(IBackendContext* backendContext) {
-      waitForBackBuffer(backendContext);
+      // Drawn into directly, the frame is in the buffer Present shows: its
+      // last commands and the transition for Present go to the GPU in one
+      // submission (presentImage), and the wait for the back buffer comes
+      // after it, before the real Present. Waiting first flushed the frame
+      // and then submitted the transition alone. The copy into the buffer
+      // waits first: it writes the buffer.
+      const bool direct = m_direct && m_proxyBackendImage && backendContext;
+      if (!direct)
+        waitForBackBuffer(backendContext);
       UINT backBufferIndex = m_realSwapChain->GetCurrentBackBufferIndex();
       IBackendImage* presentImage = backBufferIndex < m_backBufferBackendImages.size()
         ? m_backBufferBackendImages[backBufferIndex]
@@ -2211,6 +2219,9 @@ namespace dxup {
 
       backendContext->presentImage(presentImage);
       backendContext->suspendPredication(false);
+      // presentImage submitted everything: nothing to flush before the wait.
+      if (direct)
+        waitForBackBuffer(nullptr);
     }
 
     void createBackBufferTextures(UINT bufferCount) {

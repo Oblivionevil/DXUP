@@ -923,6 +923,13 @@ namespace dxup::d3d12 {
     m_batchResourceRefOccupiedSlots.reserve(1024);
     m_pendingUploads.reserve(64);
     m_inFlightUploads.reserve(128);
+#ifdef _WIN32
+    {
+      LARGE_INTEGER frequency;
+      QueryPerformanceFrequency(&frequency);
+      m_earlySubmitGapTicks = frequency.QuadPart * kEarlySubmitMinGapUs / 1000000;
+    }
+#endif
 
     if (!copyOnly) {
       // Create shader-visible CBV/SRV/UAV heap: small while partitions
@@ -957,7 +964,9 @@ namespace dxup::d3d12 {
       m_cmdList->SetGraphicsRootSignature(m_currentRootSignature);
       m_cmdList->SetComputeRootSignature(m_computeRootSignature);
       // Every root table set, as after a command list reset: the first
-      // draws commit only the stages that have bindings.
+      // draws commit only the stages that have bindings. Allocations start
+      // after the null descriptors at the heap's start.
+      resetDescriptorHeapPartition();
       initNullDescriptorsAndRootTables();
 
       // Create query heaps
@@ -5377,6 +5386,11 @@ namespace dxup::d3d12 {
       size_t done = 0;
       while (done < m_inFlightSlices.size() && m_inFlightSlices[done].fenceValue <= completed) {
         m_device->freeSlices(m_inFlightSlices[done].slices);
+        // The vector goes on as the next batch's (its capacity stays).
+        if (m_pendingSlices.empty() && m_pendingSlices.capacity() < m_inFlightSlices[done].slices.capacity()) {
+          m_inFlightSlices[done].slices.clear();
+          m_pendingSlices.swap(m_inFlightSlices[done].slices);
+        }
         done++;
       }
       if (done)
@@ -5385,8 +5399,15 @@ namespace dxup::d3d12 {
 
     if (!m_inFlightRetired.empty()) {
       size_t done = 0;
-      while (done < m_inFlightRetired.size() && m_inFlightRetired[done].fenceValue <= completed)
+      while (done < m_inFlightRetired.size() && m_inFlightRetired[done].fenceValue <= completed) {
+        // Destroyed here; the emptied vector goes on as the next batch's
+        // (a destructor may retire more, which then stays where it is).
+        auto& objects = m_inFlightRetired[done].objects;
+        objects.clear();
+        if (m_pendingRetired.empty() && m_pendingRetired.capacity() < objects.capacity())
+          m_pendingRetired.swap(objects);
         done++;
+      }
       if (done)
         m_inFlightRetired.erase(m_inFlightRetired.begin(), m_inFlightRetired.begin() + done);
     }
@@ -5471,6 +5492,12 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
     if (!res)
       return;
+    // With a CS thread nothing is held (holdBatchResource); the field still
+    // names the bound resource (restoreBoundBufferState reads the counter's).
+    if (m_externallySynchronized) {
+      heldResource = res;
+      return;
+    }
 
     if (heldGeneration == m_resourceBatchGeneration && heldResource == res)
       return;
@@ -5487,6 +5514,10 @@ namespace dxup::d3d12 {
 
   void D3D12BackendContext::snapshotBoundResources() {
 #ifdef _WIN32
+    // With a CS thread the retire queue keeps every bound object alive
+    // until the GPU is done with it: holdBatchResource holds nothing.
+    if (m_externallySynchronized)
+      return;
     // resetCommandList() snapshots persistent bindings immediately after it
     // advances the batch generation. Bind calls retain any resources added
     // later in that same generation, so the pre-flush safety snapshot can
@@ -5562,6 +5593,8 @@ namespace dxup::d3d12 {
           if (perfStatsEnabled() && !m_copyOnly)
             m_perfIntervalReleasedResourceRefs += static_cast<uint64_t>(batch.resources.size());
           for (auto* res : batch.resources) res->Release();
+          if (m_spareResourceRefs.capacity() < batch.resources.capacity())
+            m_spareResourceRefs.swap(batch.resources);
           return true;
         }
         return false;
@@ -7115,6 +7148,19 @@ namespace dxup::d3d12 {
     m_uavWrittenAccess.clear();
     m_uavWrittenBy.clear();
     if (m_deviceRemoved) return;
+    // Nothing was recorded since the reset re-bound the state, and nothing
+    // waits for this submission: the open list goes on instead of an empty
+    // Close, Execute and Reset with its re-binding. The fence is signaled
+    // all the same: what was given the next fence value without a command
+    // (an event query's End, a staging use) completes with it, as all the
+    // work before it has.
+    if (!m_copyOnly && !m_cmdList.recordedSinceMark() && !m_closedForSubmission && !m_stagingWritePending
+     && m_pendingBarriers.empty() && m_activeQueries.empty() && m_pendingQueryResolves.empty()
+     && m_pendingUploads.empty() && m_pendingRetired.empty() && m_pendingSlices.empty()
+     && m_sharedImagesInBatch.empty() && m_sharedBuffersInBatch.empty() && !m_gpuProfiler.enabled()) {
+      signalWithoutSubmission();
+      return;
+    }
     static int flushCount = 0;
     flushCount++;
     static int flushesThisFrame = 0;
@@ -7146,14 +7192,9 @@ namespace dxup::d3d12 {
     m_drawOpsSinceFlush = 0;
     m_occlusionEndsSinceFlush = 0;
     m_stagingWritePending = false;
-    if (collectTiming)
-      QueryPerformanceCounter(&timingStart);
-    releaseCompletedUploads();
+    // What the GPU finished is released after the submission, by
+    // resetCommandList (which sees more of it done).
     steps.mark(3);
-    if (collectTiming) {
-      QueryPerformanceCounter(&timingEnd);
-      m_perfIntervalReleaseCompletedMs += qpcElapsedMs(timingStart, timingEnd, perfFreq.QuadPart);
-    }
 
     // Tag pending uploads with the fence value that will be signaled after this flush
     // (m_fenceValue will be incremented and signaled AFTER execute)
@@ -7382,11 +7423,7 @@ namespace dxup::d3d12 {
 
       // Re-bind tracked dynamic state on the fresh command list
       // (mirrors what resetCommandList does after a successful flush)
-      for (uint32_t i = 0; i < kMaxVertexBuffers; i++) {
-        if (m_trackedVBs[i].bound)
-          m_cmdList->IASetVertexBuffers(i, 1, &m_trackedVBs[i].view);
-      }
-      m_vertexBuffersRebound = true;
+      rebindTrackedVertexBuffers();
       if (m_trackedIBBound)
         m_cmdList->IASetIndexBuffer(&m_trackedIB);
       if (m_trackedViewportCount)
@@ -7445,7 +7482,12 @@ namespace dxup::d3d12 {
       QueryPerformanceCounter(&timingStart);
     {
       // The submit thread executes later: what earlier submissions found.
-      HRESULT removedHr = threaded ? submit.lostReason() : m_device->getDevice()->GetDeviceRemovedReason();
+      // Without it the device is asked every kDeviceRemovedCheckInterval
+      // flushes (a driver round trip each): a failed Close or Signal is
+      // checked right away, and a removed device completes its fence, so
+      // that nothing waits for work that will not come meanwhile.
+      HRESULT removedHr = threaded ? submit.lostReason()
+        : (flushCount & (kDeviceRemovedCheckInterval - 1)) == 0 ? m_device->getDevice()->GetDeviceRemovedReason() : S_OK;
       if (FAILED(removedHr)) {
         m_deviceRemoved = true;
         logMessage(LogLevel::Error, "flush() #%d: DEVICE REMOVED after Execute (hr=0x%08x)",
@@ -7510,6 +7552,11 @@ namespace dxup::d3d12 {
     }
     m_lastSignaledFenceValue = m_fenceValue;
     m_submittedFence->store(m_fenceValue, std::memory_order_release);
+    {
+      LARGE_INTEGER submitted;
+      QueryPerformanceCounter(&submitted);
+      m_lastSubmitQpc = submitted.QuadPart;
+    }
     if (!m_sharedImagesInBatch.empty() || !m_sharedBuffersInBatch.empty())
       publishSharedSubmit();
     if (collectTiming) {
@@ -7522,7 +7569,10 @@ namespace dxup::d3d12 {
       QueryPerformanceCounter(&timingStart);
     if (!m_batchResourceRefs.empty()) {
       m_inFlightResourceBatches.push_back({m_fenceValue, std::move(m_batchResourceRefs)});
-      m_batchResourceRefs = {};
+      // A completed batch's vector, if one is there (releaseCompletedResourceBatches).
+      m_batchResourceRefs = std::move(m_spareResourceRefs);
+      m_batchResourceRefs.clear();
+      m_spareResourceRefs = {};
       clearBatchResourceRefTable();
     }
     if (collectTiming) {
@@ -7560,6 +7610,32 @@ namespace dxup::d3d12 {
         flushTimingLog++;
       }
     }
+#endif
+  }
+
+  void D3D12BackendContext::signalWithoutSubmission() {
+#ifdef _WIN32
+    m_fenceValue++;
+    HRESULT signalHr = S_OK;
+    SubmitQueue& submit = m_device->submitQueue();
+    if (submit.threaded()) {
+      ID3D12Fence* fence = m_fence.Get();
+      const uint64_t value = m_fenceValue;
+      SubmitQueue* owner = &submit;
+      submit.enqueue([fence, value, owner](ID3D12CommandQueue* queue) {
+        safeSignal(queue, fence, value, owner);
+      });
+    } else {
+      signalHr = m_device->getCommandQueue()->Signal(m_fence.Get(), m_fenceValue);
+    }
+    if (FAILED(signalHr)) {
+      logMessage(LogLevel::Error, "Command queue Signal() failed (hr=0x%08x)", signalHr);
+      logDeviceRemovedReason(m_device, "Signal");
+      m_deviceRemoved = true;
+      return;
+    }
+    m_lastSignaledFenceValue = m_fenceValue;
+    m_submittedFence->store(m_fenceValue, std::memory_order_release);
 #endif
   }
 
@@ -7888,6 +7964,7 @@ namespace dxup::d3d12 {
 
     // flush() signaled the fence after this frame's work, if it had any.
     m_presentFenceValues[m_presentCount % kPresentFenceHistory] = m_fenceValue;
+    m_stagingFlushedThisFrame = false;
     m_presentCount++;
     hoistFrameEnd();
 
@@ -9872,7 +9949,19 @@ namespace dxup::d3d12 {
     // Release resources whose fences have completed. In the default path the
     // wait above completes all work; in async mode it only covers the allocator
     // slot being reused.
-    releaseCompletedUploads();
+    {
+      const bool collectTiming = perfTimingEnabled() && !m_copyOnly;
+      LARGE_INTEGER timingStart = {}, timingEnd = {}, perfFreq = {};
+      if (collectTiming) {
+        QueryPerformanceFrequency(&perfFreq);
+        QueryPerformanceCounter(&timingStart);
+      }
+      releaseCompletedUploads();
+      if (collectTiming) {
+        QueryPerformanceCounter(&timingEnd);
+        m_perfIntervalReleaseCompletedMs += qpcElapsedMs(timingStart, timingEnd, perfFreq.QuadPart);
+      }
+    }
     m_pendingUploads.clear();
     m_pendingUploadBytes = 0;
 
@@ -9961,11 +10050,7 @@ namespace dxup::d3d12 {
     // Re-bind tracked dynamic state that was cleared by command list reset
     // PSO is deferred — SetPipelineState will be called before next draw/dispatch
 
-    for (uint32_t i = 0; i < kMaxVertexBuffers; i++) {
-      if (m_trackedVBs[i].bound)
-        m_cmdList->IASetVertexBuffers(i, 1, &m_trackedVBs[i].view);
-    }
-    m_vertexBuffersRebound = true;
+    rebindTrackedVertexBuffers();
     if (m_trackedIBBound)
       m_cmdList->IASetIndexBuffer(&m_trackedIB);
 
@@ -9999,7 +10084,28 @@ namespace dxup::d3d12 {
     // can ClearState or release its D3D11 wrappers ahead of the next flush.
     snapshotBoundResources();
 
-// Queries are no-op — no need to re-begin after reset
+    // What the reset recorded only restores state: a flush before anything
+    // else is recorded has nothing to submit (flush()).
+    m_cmdList.markEmpty();
+  }
+
+  void D3D12BackendContext::rebindTrackedVertexBuffers() {
+    // The bound slots' range in one call (unbound ones in it null, as the
+    // reset left them).
+    uint32_t first = kMaxVertexBuffers, end = 0;
+    for (uint32_t i = 0; i < kMaxVertexBuffers; i++) {
+      if (m_trackedVBs[i].bound) {
+        first = (std::min)(first, i);
+        end = i + 1;
+      }
+    }
+    if (first < end) {
+      D3D12_VERTEX_BUFFER_VIEW views[kMaxVertexBuffers];
+      for (uint32_t i = first; i < end; i++)
+        views[i - first] = m_trackedVBs[i].bound ? m_trackedVBs[i].view : D3D12_VERTEX_BUFFER_VIEW{};
+      m_cmdList->IASetVertexBuffers(first, end - first, views);
+    }
+    m_vertexBuffersRebound = true;
   }
 
   void D3D12BackendContext::initNullDescriptorsAndRootTables() {
@@ -10009,29 +10115,11 @@ namespace dxup::d3d12 {
     // the root param, leaving it unset and causing GPU hangs (esp. AMD).
     invalidateRootTableCache();
     if (m_shaderVisibleCbvSrvUavHeap && m_shaderVisibleSamplerHeap) {
-      auto* d3d12Device = m_device->getDevice();
-
-      D3D12_CPU_DESCRIPTOR_HANDLE nullCbvCpu = allocateShaderVisibleCbvSrvUav();
-      uint32_t nullCbvOff = m_cbvSrvUavHeapOffset - 1;
-      D3D12_CONSTANT_BUFFER_VIEW_DESC nullCbvDesc = {};
-      d3d12Device->CreateConstantBufferView(&nullCbvDesc, nullCbvCpu);
-
-      D3D12_CPU_DESCRIPTOR_HANDLE nullSrvCpu = allocateShaderVisibleCbvSrvUav();
-      uint32_t nullSrvOff = m_cbvSrvUavHeapOffset - 1;
-      D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvDesc = {};
-      nullSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-      nullSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-      nullSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      nullSrvDesc.Texture2D.MipLevels = 1;
-      d3d12Device->CreateShaderResourceView(nullptr, &nullSrvDesc, nullSrvCpu);
-
-      D3D12_CPU_DESCRIPTOR_HANDLE nullUavCpu = allocateShaderVisibleCbvSrvUav();
-      uint32_t nullUavOff = m_cbvSrvUavHeapOffset - 1;
-      D3D12_UNORDERED_ACCESS_VIEW_DESC nullUavDesc = {};
-      nullUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-      nullUavDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-      nullUavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-      d3d12Device->CreateUnorderedAccessView(nullptr, nullptr, &nullUavDesc, nullUavCpu);
+      // The null descriptors are at the start of the heap
+      // (writeNullCbvSrvUavDescriptors): CBV, SRV, UAV.
+      const uint32_t nullCbvOff = 0;
+      const uint32_t nullSrvOff = 1;
+      const uint32_t nullUavOff = 2;
 
       // The null sampler stays at the start of the sampler heap.
       const uint32_t nullSampOff = 0;
@@ -10080,7 +10168,8 @@ namespace dxup::d3d12 {
     const uint32_t partitionCount = descriptorPartitionCount();
     if (partitionCount == 1u || m_descriptorPartition + 1u >= partitionCount)
       return m_cbvSrvUavHeapSize;
-    return m_cbvSrvUavHeapBaseOffset + cbvSrvUavPartitionSize();
+    // Not from the base: the first partition starts behind the null descriptors.
+    return cbvSrvUavPartitionSize() * (m_descriptorPartition + 1u);
   }
 
   void D3D12BackendContext::switchDescriptorPartition() {
@@ -10141,10 +10230,42 @@ namespace dxup::d3d12 {
     if (FAILED(m_device->getDevice()->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf()))))
       return nullptr;
     memstats::attach(heap.Get(), memstats::Internal, false, uint64_t(size) * m_cbvSrvUavDescSize);
+    writeNullCbvSrvUavDescriptors(heap.Get());
 #else
     (void)size;
 #endif
     return heap;
+  }
+
+  // The null descriptors root tables point at after a reset, made once per
+  // heap: at fixed slots before every partition's descriptors, which no
+  // partition reset or allocation touches.
+  void D3D12BackendContext::writeNullCbvSrvUavDescriptors(ID3D12DescriptorHeap* heap) {
+#ifdef _WIN32
+    auto* d3d12Device = m_device->getDevice();
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+
+    D3D12_CONSTANT_BUFFER_VIEW_DESC nullCbvDesc = {};
+    d3d12Device->CreateConstantBufferView(&nullCbvDesc, cpu);
+    cpu.ptr += m_cbvSrvUavDescSize;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvDesc = {};
+    nullSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    nullSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullSrvDesc.Texture2D.MipLevels = 1;
+    d3d12Device->CreateShaderResourceView(nullptr, &nullSrvDesc, cpu);
+    cpu.ptr += m_cbvSrvUavDescSize;
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC nullUavDesc = {};
+    nullUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    nullUavDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+    nullUavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    d3d12Device->CreateUnorderedAccessView(nullptr, nullptr, &nullUavDesc, cpu);
+    static_assert(kNullCbvSrvUavDescriptors == 3, "CBV, SRV and UAV");
+#else
+    (void)heap;
+#endif
   }
 
   bool D3D12BackendContext::growDescriptorHeap() {
@@ -10212,6 +10333,8 @@ namespace dxup::d3d12 {
       m_cbvSrvUavHeapBaseOffset = cbvSrvUavPartitionSize() * m_descriptorPartition;
     else
       m_cbvSrvUavHeapBaseOffset = 0;
+    // The null descriptors stay (writeNullCbvSrvUavDescriptors).
+    m_cbvSrvUavHeapBaseOffset = (std::max)(m_cbvSrvUavHeapBaseOffset, kNullCbvSrvUavDescriptors);
 
     m_cbvSrvUavHeapOffset = m_cbvSrvUavHeapBaseOffset;
     // The heap or the partition changed.
