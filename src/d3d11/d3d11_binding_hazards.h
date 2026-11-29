@@ -52,13 +52,46 @@ namespace dxup {
 
   namespace hazard_detail {
 
-    // The extent comes from the view, which read it when it was created: a
-    // view's description and its resource's mip levels and array layers are
-    // both fixed by then, and the hazard passes only compare what a view
-    // covers.
-    inline D3D11ViewRange textureRange(ID3D11Resource* resource, const D3D11ViewExtent& extent,
-                                       uint32_t mip, uint32_t mipCount,
+    struct Extent {
+      uint32_t mips = 1;
+      uint32_t layers = 1;
+    };
+
+    // The descriptions are read with qualified calls: the classes are
+    // DXUP's own, and hazard scans run on every binding change, where the
+    // virtual calls of the COM interface cost more than the copies.
+    inline Extent resourceExtent(ID3D11Resource* resource) {
+      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      resource->GetType(&dimension);
+      Extent extent;
+      switch (dimension) {
+        case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
+          D3D11_TEXTURE1D_DESC desc;
+          static_cast<D3D11Texture1D*>(static_cast<ID3D11Texture1D*>(resource))->D3D11Texture1D::GetDesc(&desc);
+          extent = { desc.MipLevels, desc.ArraySize };
+          break;
+        }
+        case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
+          D3D11_TEXTURE2D_DESC desc;
+          static_cast<D3D11Texture2D*>(static_cast<ID3D11Texture2D*>(resource))->D3D11Texture2D::GetDesc(&desc);
+          extent = { desc.MipLevels, desc.ArraySize };
+          break;
+        }
+        case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
+          D3D11_TEXTURE3D_DESC desc;
+          static_cast<D3D11Texture3D*>(static_cast<ID3D11Texture3D*>(resource))->D3D11Texture3D::GetDesc(&desc);
+          extent = { desc.MipLevels, 1 };
+          break;
+        }
+        default:
+          break;
+      }
+      return extent;
+    }
+
+    inline D3D11ViewRange textureRange(ID3D11Resource* resource, uint32_t mip, uint32_t mipCount,
                                        uint32_t layer, uint32_t layerCount) {
+      const Extent extent = resourceExtent(resource);
       D3D11ViewRange range;
       range.resource = resource;
       range.whole = false;
@@ -84,39 +117,38 @@ namespace dxup {
     using namespace hazard_detail;
     auto* impl = static_cast<D3D11ShaderResourceView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
-    const D3D11ViewExtent extent = impl->GetViewExtent();
     D3D11_SHADER_RESOURCE_VIEW_DESC desc;
     impl->D3D11ShaderResourceView::GetDesc(&desc);
     D3D11ViewRange range;
     switch (desc.ViewDimension) {
       case D3D11_SRV_DIMENSION_TEXTURE1D:
-        range = textureRange(resource, extent, desc.Texture1D.MostDetailedMip, desc.Texture1D.MipLevels, 0, 1);
+        range = textureRange(resource, desc.Texture1D.MostDetailedMip, desc.Texture1D.MipLevels, 0, 1);
         break;
       case D3D11_SRV_DIMENSION_TEXTURE1DARRAY:
-        range = textureRange(resource, extent, desc.Texture1DArray.MostDetailedMip, desc.Texture1DArray.MipLevels,
+        range = textureRange(resource, desc.Texture1DArray.MostDetailedMip, desc.Texture1DArray.MipLevels,
           desc.Texture1DArray.FirstArraySlice, desc.Texture1DArray.ArraySize);
         break;
       case D3D11_SRV_DIMENSION_TEXTURE2D:
-        range = textureRange(resource, extent, desc.Texture2D.MostDetailedMip, desc.Texture2D.MipLevels, 0, 1);
+        range = textureRange(resource, desc.Texture2D.MostDetailedMip, desc.Texture2D.MipLevels, 0, 1);
         break;
       case D3D11_SRV_DIMENSION_TEXTURE2DARRAY:
-        range = textureRange(resource, extent, desc.Texture2DArray.MostDetailedMip, desc.Texture2DArray.MipLevels,
+        range = textureRange(resource, desc.Texture2DArray.MostDetailedMip, desc.Texture2DArray.MipLevels,
           desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize);
         break;
       case D3D11_SRV_DIMENSION_TEXTURE2DMS:
-        range = textureRange(resource, extent, 0, 1, 0, 1);
+        range = textureRange(resource, 0, 1, 0, 1);
         break;
       case D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY:
-        range = textureRange(resource, extent, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
+        range = textureRange(resource, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
         break;
       case D3D11_SRV_DIMENSION_TEXTURE3D:
-        range = textureRange(resource, extent, desc.Texture3D.MostDetailedMip, desc.Texture3D.MipLevels, 0, 1);
+        range = textureRange(resource, desc.Texture3D.MostDetailedMip, desc.Texture3D.MipLevels, 0, 1);
         break;
       case D3D11_SRV_DIMENSION_TEXTURECUBE:
-        range = textureRange(resource, extent, desc.TextureCube.MostDetailedMip, desc.TextureCube.MipLevels, 0, 6);
+        range = textureRange(resource, desc.TextureCube.MostDetailedMip, desc.TextureCube.MipLevels, 0, 6);
         break;
       case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
-        range = textureRange(resource, extent, desc.TextureCubeArray.MostDetailedMip, desc.TextureCubeArray.MipLevels,
+        range = textureRange(resource, desc.TextureCubeArray.MostDetailedMip, desc.TextureCubeArray.MipLevels,
           desc.TextureCubeArray.First2DArrayFace, desc.TextureCubeArray.NumCubes * 6);
         break;
       default:
@@ -131,26 +163,25 @@ namespace dxup {
     using namespace hazard_detail;
     auto* impl = static_cast<D3D11RenderTargetView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
-    const D3D11ViewExtent extent = impl->GetViewExtent();
     D3D11_RENDER_TARGET_VIEW_DESC desc;
     impl->D3D11RenderTargetView::GetDesc(&desc);
     switch (desc.ViewDimension) {
       case D3D11_RTV_DIMENSION_TEXTURE1D:
-        return textureRange(resource, extent, desc.Texture1D.MipSlice, 1, 0, 1);
+        return textureRange(resource, desc.Texture1D.MipSlice, 1, 0, 1);
       case D3D11_RTV_DIMENSION_TEXTURE1DARRAY:
-        return textureRange(resource, extent, desc.Texture1DArray.MipSlice, 1, desc.Texture1DArray.FirstArraySlice,
+        return textureRange(resource, desc.Texture1DArray.MipSlice, 1, desc.Texture1DArray.FirstArraySlice,
           desc.Texture1DArray.ArraySize);
       case D3D11_RTV_DIMENSION_TEXTURE2D:
-        return textureRange(resource, extent, desc.Texture2D.MipSlice, 1, 0, 1);
+        return textureRange(resource, desc.Texture2D.MipSlice, 1, 0, 1);
       case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
-        return textureRange(resource, extent, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice,
+        return textureRange(resource, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice,
           desc.Texture2DArray.ArraySize);
       case D3D11_RTV_DIMENSION_TEXTURE2DMS:
-        return textureRange(resource, extent, 0, 1, 0, 1);
+        return textureRange(resource, 0, 1, 0, 1);
       case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
-        return textureRange(resource, extent, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
+        return textureRange(resource, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
       case D3D11_RTV_DIMENSION_TEXTURE3D:
-        return textureRange(resource, extent, desc.Texture3D.MipSlice, 1, 0, 1);
+        return textureRange(resource, desc.Texture3D.MipSlice, 1, 0, 1);
       default:
         return wholeResourceRange(resource);
     }
@@ -161,30 +192,29 @@ namespace dxup {
     using namespace hazard_detail;
     auto* impl = static_cast<D3D11DepthStencilView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
-    const D3D11ViewExtent extent = impl->GetViewExtent();
     D3D11_DEPTH_STENCIL_VIEW_DESC desc;
     impl->D3D11DepthStencilView::GetDesc(&desc);
     D3D11ViewRange range;
     switch (desc.ViewDimension) {
       case D3D11_DSV_DIMENSION_TEXTURE1D:
-        range = textureRange(resource, extent, desc.Texture1D.MipSlice, 1, 0, 1);
+        range = textureRange(resource, desc.Texture1D.MipSlice, 1, 0, 1);
         break;
       case D3D11_DSV_DIMENSION_TEXTURE1DARRAY:
-        range = textureRange(resource, extent, desc.Texture1DArray.MipSlice, 1, desc.Texture1DArray.FirstArraySlice,
+        range = textureRange(resource, desc.Texture1DArray.MipSlice, 1, desc.Texture1DArray.FirstArraySlice,
           desc.Texture1DArray.ArraySize);
         break;
       case D3D11_DSV_DIMENSION_TEXTURE2D:
-        range = textureRange(resource, extent, desc.Texture2D.MipSlice, 1, 0, 1);
+        range = textureRange(resource, desc.Texture2D.MipSlice, 1, 0, 1);
         break;
       case D3D11_DSV_DIMENSION_TEXTURE2DARRAY:
-        range = textureRange(resource, extent, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice,
+        range = textureRange(resource, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice,
           desc.Texture2DArray.ArraySize);
         break;
       case D3D11_DSV_DIMENSION_TEXTURE2DMS:
-        range = textureRange(resource, extent, 0, 1, 0, 1);
+        range = textureRange(resource, 0, 1, 0, 1);
         break;
       case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY:
-        range = textureRange(resource, extent, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
+        range = textureRange(resource, 0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize);
         break;
       default:
         range = wholeResourceRange(resource);
@@ -202,22 +232,21 @@ namespace dxup {
     using namespace hazard_detail;
     auto* impl = static_cast<D3D11UnorderedAccessView*>(view);
     ID3D11Resource* resource = impl->GetResourceRaw();
-    const D3D11ViewExtent extent = impl->GetViewExtent();
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
     impl->D3D11UnorderedAccessView::GetDesc(&desc);
     switch (desc.ViewDimension) {
       case D3D11_UAV_DIMENSION_TEXTURE1D:
-        return textureRange(resource, extent, desc.Texture1D.MipSlice, 1, 0, 1);
+        return textureRange(resource, desc.Texture1D.MipSlice, 1, 0, 1);
       case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-        return textureRange(resource, extent, desc.Texture1DArray.MipSlice, 1, desc.Texture1DArray.FirstArraySlice,
+        return textureRange(resource, desc.Texture1DArray.MipSlice, 1, desc.Texture1DArray.FirstArraySlice,
           desc.Texture1DArray.ArraySize);
       case D3D11_UAV_DIMENSION_TEXTURE2D:
-        return textureRange(resource, extent, desc.Texture2D.MipSlice, 1, 0, 1);
+        return textureRange(resource, desc.Texture2D.MipSlice, 1, 0, 1);
       case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
-        return textureRange(resource, extent, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice,
+        return textureRange(resource, desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice,
           desc.Texture2DArray.ArraySize);
       case D3D11_UAV_DIMENSION_TEXTURE3D:
-        return textureRange(resource, extent, desc.Texture3D.MipSlice, 1, 0, 1);
+        return textureRange(resource, desc.Texture3D.MipSlice, 1, 0, 1);
       default:
         return wholeResourceRange(resource);
     }

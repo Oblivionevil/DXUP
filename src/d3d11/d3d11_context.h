@@ -985,34 +985,22 @@ namespace dxup {
 
       const bool newTargets = NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL;
       const bool newUavs = NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
-      // What a view covers, computed once per view and not once per pair: a
-      // range costs more than the comparison it is used for, and the same
-      // render target is compared with every new UAV. A null view covers no
-      // part of any resource, like a range of no resource.
-      auto rtvRange = [](ID3D11RenderTargetView* view) {
-        return view ? renderTargetRange(view) : wholeResourceRange(nullptr);
-      };
-      auto uavRange = [](ID3D11UnorderedAccessView* view) {
-        return view ? unorderedAccessRange(view) : wholeResourceRange(nullptr);
+      auto overlaps = [&](ID3D11RenderTargetView* rtv, ID3D11UnorderedAccessView* uav) {
+        if (!rtv || !uav)
+          return false;
+        const D3D11ViewRange uavRange = unorderedAccessRange(uav);
+        return viewResource(rtv) == uavRange.resource && viewRangesOverlap(renderTargetRange(rtv), uavRange);
       };
       // New render targets and new UAVs of the same part of a resource:
-      // D3D11 ignores the call. A call that binds no render target can bind
-      // nothing a UAV overlaps, so neither side is scanned for nothing.
-      const UINT newRenderTargetCount = newTargets
-        ? (std::min)(NumRTVs, UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX))
-        : 0u;
-      if (newRenderTargetCount && newUavs && NumUAVs && ppUnorderedAccessViews) {
-        D3D11ViewRange rtvRanges[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX];
-        for (UINT rt = 0; rt < newRenderTargetCount; rt++)
-          rtvRanges[rt] = rtvRange(ppRenderTargetViews ? ppRenderTargetViews[rt] : nullptr);
-        for (UINT i = 0; i < NumUAVs; i++) {
-          const D3D11ViewRange uav = uavRange(ppUnorderedAccessViews[i]);
-          for (UINT rt = 0; rt < newRenderTargetCount; rt++)
-            if (viewRangesOverlap(rtvRanges[rt], uav)) {
+      // D3D11 ignores the call.
+      if (newTargets && newUavs && NumUAVs && ppUnorderedAccessViews) {
+        const UINT rtvCount = (std::min)(NumRTVs, UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX));
+        for (UINT i = 0; i < NumUAVs; i++)
+          for (UINT rt = 0; rt < rtvCount; rt++)
+            if (overlaps(ppRenderTargetViews ? ppRenderTargetViews[rt] : nullptr, ppUnorderedAccessViews[i])) {
               logMessage(LogLevel::Warn, "OMSetRenderTargetsAndUnorderedAccessViews: render target and UAV overlap, call ignored");
               return;
             }
-        }
       }
 
       if (newTargets) {
@@ -1026,23 +1014,14 @@ namespace dxup {
           pDepthStencilView,
           maxRenderTargetCount);
         // Kept UAVs of the new targets' parts are unbound (native runtime).
-        // Without kept UAVs or render targets there is no pair to compare.
         if (!newUavs) {
           const UINT uavEnd = m_state.om.uavSlotEnd;
-          const UINT rtvCount = m_state.om.numRenderTargets;
-          if (uavEnd && rtvCount) {
-            D3D11ViewRange rtvRanges[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX];
-            for (UINT rt = 0; rt < rtvCount; rt++)
-              rtvRanges[rt] = rtvRange(m_state.om.renderTargets[rt]);
-            for (UINT slot = 0; slot < uavEnd; slot++) {
-              const D3D11ViewRange uav = uavRange(m_state.om.uavs[slot]);
-              for (UINT rt = 0; rt < rtvCount; rt++)
-                if (viewRangesOverlap(rtvRanges[rt], uav)) {
-                  clearPixelUnorderedAccessView(slot);
-                  break;
-                }
-            }
-          }
+          for (UINT slot = 0; slot < uavEnd; slot++)
+            for (UINT rt = 0; rt < m_state.om.numRenderTargets; rt++)
+              if (overlaps(m_state.om.renderTargets[rt], m_state.om.uavs[slot])) {
+                clearPixelUnorderedAccessView(slot);
+                break;
+              }
         }
       }
 
@@ -1052,29 +1031,19 @@ namespace dxup {
       if (!newTargets && NumUAVs) {
         truncateOutputMergerRenderTargets(UAVStartSlot);
         // Kept render targets of the new UAVs' parts are unbound (native).
-        // Without render targets left, no UAV covers one.
-        const UINT rtvCount = m_state.om.numRenderTargets;
-        if (ppUnorderedAccessViews && rtvCount) {
-          D3D11ViewRange rtvRanges[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX];
+        if (ppUnorderedAccessViews) {
           ID3D11RenderTargetView* kept[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX] = {};
-          for (UINT rt = 0; rt < rtvCount; rt++) {
-            kept[rt] = m_state.om.renderTargets[rt];
-            rtvRanges[rt] = rtvRange(kept[rt]);
-          }
-          // A UAV per pass, not an array of them: the render targets are
-          // fewer, and a target that is already unbound is not compared.
-          const UINT uavCount = (std::min)(NumUAVs, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
           bool changed = false;
-          for (UINT i = 0; i < uavCount; i++) {
-            const D3D11ViewRange uav = uavRange(ppUnorderedAccessViews[i]);
-            for (UINT rt = 0; rt < rtvCount; rt++)
-              if (kept[rt] && viewRangesOverlap(rtvRanges[rt], uav)) {
+          for (UINT rt = 0; rt < m_state.om.numRenderTargets; rt++) {
+            kept[rt] = m_state.om.renderTargets[rt];
+            for (UINT i = 0; i < NumUAVs && kept[rt]; i++)
+              if (overlaps(kept[rt], ppUnorderedAccessViews[i])) {
                 kept[rt] = nullptr;
                 changed = true;
               }
           }
           if (changed)
-            setOutputMergerRenderTargets(rtvCount, kept, m_state.om.depthStencilView,
+            setOutputMergerRenderTargets(m_state.om.numRenderTargets, kept, m_state.om.depthStencilView,
                                          D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX);
         }
       }
@@ -6080,48 +6049,39 @@ namespace dxup {
       const UINT clampedMaxRenderTargetCount = (std::min)(maxRenderTargetCount, UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX));
       const UINT storedRenderTargetCount = (std::min)(clampedNumViews, clampedMaxRenderTargetCount);
 
-      // As many targets as the state and the call both end up with, counted
-      // on the views themselves: the trailing nulls are the same ones the
-      // array below would have, since it holds nothing past storedRenderTargetCount.
-      UINT desiredActiveRenderTargetCount = storedRenderTargetCount;
-      while (desiredActiveRenderTargetCount
-          && !(renderTargetViews && renderTargetViews[desiredActiveRenderTargetCount - 1]))
-        desiredActiveRenderTargetCount--;
-
-      // The same targets and the same depth-stencil view: one comparison per
-      // bound slot returns, where filling the array and comparing all of it
-      // costs more the more slots the runtime keeps. Both sides hold nothing
-      // past the active count, so those slots are equal by construction.
-      if (m_state.om.depthStencilView == depthStencilView
-       && m_state.om.numRenderTargets == desiredActiveRenderTargetCount) {
-        bool sameRenderTargets = true;
-        for (UINT slot = 0; slot < desiredActiveRenderTargetCount; slot++) {
-          if (m_state.om.renderTargets[slot] != renderTargetViews[slot]) {
-            sameRenderTargets = false;
-            break;
-          }
-        }
-        // A pixel UAV of a target's slot is unbound even when the targets
-        // stay, so the overlap check comes last.
-        if (sameRenderTargets) {
-          const UINT overlappingUavCount = (std::min)(desiredActiveRenderTargetCount, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
-          bool overlapsPixelUav = false;
-          for (UINT slot = 0; slot < overlappingUavCount; slot++) {
-            if (m_state.om.uavs[slot]) {
-              overlapsPixelUav = true;
-              break;
-            }
-          }
-          if (!overlapsPixelUav)
-            return;
-        }
-      }
-
       ID3D11RenderTargetView* desiredRenderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX] = {};
       for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX; slot++) {
         if (slot < storedRenderTargetCount && renderTargetViews)
           desiredRenderTargets[slot] = renderTargetViews[slot];
       }
+
+      UINT desiredActiveRenderTargetCount = storedRenderTargetCount;
+      while (desiredActiveRenderTargetCount && !desiredRenderTargets[desiredActiveRenderTargetCount - 1])
+        desiredActiveRenderTargetCount--;
+
+      bool hasOverlappingPixelUav = false;
+      const UINT overlappingUavCount = (std::min)(desiredActiveRenderTargetCount, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
+      for (UINT slot = 0; slot < overlappingUavCount; slot++) {
+        if (m_state.om.uavs[slot]) {
+          hasOverlappingPixelUav = true;
+          break;
+        }
+      }
+
+      bool stateUnchanged = !hasOverlappingPixelUav
+        && m_state.om.depthStencilView == depthStencilView
+        && m_state.om.numRenderTargets == desiredActiveRenderTargetCount;
+      if (stateUnchanged) {
+        for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT_MAX; slot++) {
+          if (m_state.om.renderTargets[slot] != desiredRenderTargets[slot]) {
+            stateUnchanged = false;
+            break;
+          }
+        }
+      }
+
+      if (stateUnchanged)
+        return;
 
       static int setOmRtLogCount = 0;
       if (setOmRtLogCount < 48) {
@@ -7659,9 +7619,6 @@ namespace dxup {
         ID3D11ShaderResourceView* const* ppViews) {
       prefetchForBind<D3D11ShaderResourceView>(ppViews, state.srvs, startSlot, numViews,
         D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX);
-      // Whether the device forces multisampling is a setting of the device,
-      // not of the views: read once for the slots this call binds.
-      const bool forcedMsaa = m_device->HasForcedMsaa();
       for (UINT i = 0; i < numViews; i++) {
         UINT slot = startSlot + i;
         if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX)
@@ -7674,7 +7631,7 @@ namespace dxup {
         if (requested == state.srvs[slot])
           continue;
         ID3D11ShaderResourceView* view = readableView(requested);
-        if (view && forcedMsaa) {
+        if (view && m_device->HasForcedMsaa()) {
           // Deferred contexts record the read; the immediate context brings
           // the image up to date when a shader that reads the slot runs.
           if (m_isDeferred)
