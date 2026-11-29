@@ -48,6 +48,45 @@ namespace dxup::d3d12::dxbc {
     std::memcpy(p, &value, 4);
   }
 
+  // The tokens of a code chunk read where they are, in the shader's own
+  // bytes: an analysis that only looks costs no copy, and an index past the
+  // end reads as 0 instead of past the chunk.
+  class CodeTokens {
+  public:
+    CodeTokens(const uint8_t* data, uint32_t size) : m_data(data), m_size(size) {}
+    // Code is a token count that covers the chunk's bytes, which every walk
+    // below checks before it trusts an instruction in it.
+    bool complete() const { return m_size >= 8 && !(m_size & 3) && word(1) == count(); }
+    uint32_t count() const { return m_size / 4; }
+    uint32_t word(size_t at) const { return at < count() ? readU32(m_data + at * 4) : 0u; }
+    // The bytes of the token at `at`, which the caller has bounded by
+    // count(). Nothing here decides what an index past the end means: the
+    // token walks read a value (word, which answers 0) and this hands out an
+    // address, so an index past the end would be the caller's mistake and
+    // the chunk's end is where it would point.
+    const uint8_t* bytes(size_t at) const { return m_data + at * 4; }
+    // Tokens of the instruction at `at` (custom data gives its length in the
+    // next token); 0 when malformed or past the end.
+    uint32_t instructionLength(size_t at) const {
+      // Ahead of the subtraction below, which wraps for an index past the
+      // end into a length that looks like an instruction.
+      if (at >= count())
+        return 0;
+      const uint32_t opcode = word(at);
+      uint32_t length = (opcode >> 24) & 0x7f;
+      if ((opcode & 0x7ff) == 0x35)
+        length = at + 1 < count() ? word(at + 1) : 0;
+      return length <= count() - at ? length : 0;
+    }
+    // The tokens the operand at `at` takes, which end at `end`; 0 when they
+    // are not there. The same read as operandLengthCode, bounded by the chunk
+    // this view was made over.
+    uint32_t operandLength(size_t at, size_t end) const;
+  private:
+    const uint8_t* m_data;
+    uint32_t       m_size;
+  };
+
   // Hash of bytecode, eight bytes a step (a byte-wise FNV costs about four
   // cycles a byte, and shaders are kilobytes).
   inline uint64_t wordHash(const void* code, size_t size) {
@@ -144,6 +183,9 @@ namespace dxup::d3d12::dxbc {
       return false;
     signature.chunk = type;
     signature.elements.clear();
+    // The signatures a shader is created with count their elements first:
+    // resizing without the count moves the names again for every one added.
+    signature.elements.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
       const uint8_t* e = data + first + i * stride;
       const bool streamed = type != kISGN && type != kOSGN;
@@ -460,31 +502,28 @@ namespace dxup::d3d12::dxbc {
   // interpolates inputs other than the pixel position, discards pixels,
   // writes unordered access views or reads the coverage mask.
   inline uint32_t pixelShaderTraitsCode(const uint8_t* data, uint32_t size) {
-    if (size < 8 || (size & 3))
-      return 0;
-    std::vector<uint32_t> tokens(size / 4);
-    std::memcpy(tokens.data(), data, size);
-    if (tokens[1] != tokens.size() || (tokens[0] >> 16) != 0)
+    const CodeTokens tokens(data, size);
+    if (!tokens.complete() || (tokens.word(0) >> 16) != 0)
       return 0;
     uint32_t traits = 0;
     size_t at = 2;
-    while (at < tokens.size()) {
-      const uint32_t opcode = tokens[at] & 0x7ff;
-      const uint32_t length = instructionLength(tokens, at);
+    while (at < tokens.count()) {
+      const uint32_t opcode = tokens.word(at) & 0x7ff;
+      const uint32_t length = tokens.instructionLength(at);
       if (!length)
         return traits;
-      const uint32_t mode = (tokens[at] >> 11) & 0xf;
+      const uint32_t mode = (tokens.word(at) >> 11) & 0xf;
       const bool interpolated = mode >= 2 && mode <= 5;
       // dcl_input_ps; dcl_input_ps_siv names its system value last, 1 is
       // the position.
-      if ((opcode == 0x62 && interpolated) || (opcode == 0x64 && interpolated && tokens[at + length - 1] != 1))
+      if ((opcode == 0x62 && interpolated) || (opcode == 0x64 && interpolated && tokens.word(at + length - 1) != 1))
         traits |= 1u;
       else if (opcode == 0x0d)
         traits |= 2u;
       else if (opcode >= 0x9c && opcode <= 0x9e)
         traits |= 4u;
       // dcl_input of the input coverage mask (operand type 0x23).
-      else if (opcode == 0x5f && length > 1 && ((tokens[at + 1] >> 12) & 0xff) == 0x23)
+      else if (opcode == 0x5f && length > 1 && ((tokens.word(at + 1) >> 12) & 0xff) == 0x23)
         traits |= 8u;
       at += length;
     }
@@ -495,16 +534,13 @@ namespace dxup::d3d12::dxbc {
   // 128 slots. False when the code cannot tell (shader model 5.1 ranges).
   inline bool shaderResourceSlotsCode(const uint8_t* data, uint32_t size, uint64_t mask[2]) {
     mask[0] = mask[1] = 0;
-    if (size < 8 || (size & 3))
-      return false;
-    std::vector<uint32_t> tokens(size / 4);
-    std::memcpy(tokens.data(), data, size);
-    if (tokens[1] != tokens.size())
+    const CodeTokens tokens(data, size);
+    if (!tokens.complete())
       return false;
     size_t at = 2;
-    while (at < tokens.size()) {
-      const uint32_t opcode = tokens[at] & 0x7ff;
-      const uint32_t length = instructionLength(tokens, at);
+    while (at < tokens.count()) {
+      const uint32_t opcode = tokens.word(at) & 0x7ff;
+      const uint32_t length = tokens.instructionLength(at);
       if (!length)
         return false;
       if (!isDeclaration(opcode) && !isHullShaderSection(opcode))
@@ -514,12 +550,12 @@ namespace dxup::d3d12::dxbc {
       if (opcode == 0x58 || opcode == 0xa1 || opcode == 0xa2) {
         if (length < 3)
           return false;
-        const uint32_t operand = tokens[at + 1];
+        const uint32_t operand = tokens.word(at + 1);
         const uint32_t indexDimension = (operand >> 20) & 3;
         const uint32_t indexRepresentation = (operand >> 22) & 7;
         if (indexDimension != 1 || indexRepresentation != 0)
           return false;
-        const uint32_t slot = tokens[at + 2];
+        const uint32_t slot = tokens.word(at + 2);
         if (slot >= 128)
           return false;
         mask[slot >> 6] |= 1ull << (slot & 63);
@@ -535,16 +571,13 @@ namespace dxup::d3d12::dxbc {
   inline bool resourceDimensionsCode(const uint8_t* data, uint32_t size, uint8_t srv[128], uint8_t uav[64]) {
     std::memset(srv, 0, 128);
     std::memset(uav, 0, 64);
-    if (size < 8 || (size & 3))
-      return false;
-    std::vector<uint32_t> tokens(size / 4);
-    std::memcpy(tokens.data(), data, size);
-    if (tokens[1] != tokens.size())
+    const CodeTokens tokens(data, size);
+    if (!tokens.complete())
       return false;
     size_t at = 2;
-    while (at < tokens.size()) {
-      const uint32_t opcode = tokens[at] & 0x7ff;
-      const uint32_t length = instructionLength(tokens, at);
+    while (at < tokens.count()) {
+      const uint32_t opcode = tokens.word(at) & 0x7ff;
+      const uint32_t length = tokens.instructionLength(at);
       if (!length)
         return false;
       if (!isDeclaration(opcode) && !isHullShaderSection(opcode))
@@ -554,12 +587,12 @@ namespace dxup::d3d12::dxbc {
       const bool isSrv = opcode == 0x58 || opcode == 0xa1 || opcode == 0xa2;
       const bool isUav = opcode >= 0x9c && opcode <= 0x9e;
       if ((isSrv || isUav) && length >= 3) {
-        const uint32_t operand = tokens[at + 1];
+        const uint32_t operand = tokens.word(at + 1);
         if (((operand >> 20) & 3) == 1 && ((operand >> 22) & 7) == 0) {
-          const uint32_t slot = tokens[at + 2];
+          const uint32_t slot = tokens.word(at + 2);
           const uint8_t dimension = opcode == 0xa1 || opcode == 0x9d ? 11
                                   : opcode == 0xa2 || opcode == 0x9e ? 12
-                                  : uint8_t((tokens[at] >> 11) & 0x1f);
+                                  : uint8_t((tokens.word(at) >> 11) & 0x1f);
           if (isSrv && slot < 128)
             srv[slot] = dimension;
           else if (isUav && slot < 64)
@@ -590,17 +623,17 @@ namespace dxup::d3d12::dxbc {
   };
 
   // The tokens one operand takes, or 0 when they run past the end.
-  inline uint32_t operandLength(const uint32_t* tokens, uint32_t available) {
+  inline uint32_t operandLengthCode(const uint8_t* tokens, uint32_t available) {
     if (!available)
       return 0;
-    const uint32_t operand = tokens[0];
+    const uint32_t operand = readU32(tokens);
     uint32_t at = 1;
     // Extended operand tokens (modifiers, minimum precision) chain.
     bool extended = (operand >> 31) != 0;
     while (extended) {
       if (at >= available)
         return 0;
-      extended = (tokens[at++] >> 31) != 0;
+      extended = (readU32(tokens + at++ * 4) >> 31) != 0;
     }
     const uint32_t type = (operand >> 12) & 0xff;
     const uint32_t components = operand & 3;
@@ -622,7 +655,7 @@ namespace dxup::d3d12::dxbc {
       if (representation >= 2 && representation <= 4) {
         if (at >= available)
           return 0;
-        const uint32_t relative = operandLength(tokens + at, available - at);
+        const uint32_t relative = operandLengthCode(tokens + at * 4, available - at);
         if (!relative)
           return 0;
         at += relative;
@@ -631,6 +664,20 @@ namespace dxup::d3d12::dxbc {
         return 0;
     }
     return at;
+  }
+
+  inline uint32_t operandLength(const uint32_t* tokens, uint32_t available) {
+    return operandLengthCode(reinterpret_cast<const uint8_t*>(tokens), available);
+  }
+
+  inline uint32_t CodeTokens::operandLength(size_t at, size_t end) const {
+    // Both ends checked before the subtraction: an end below the operand, or
+    // an operand past the chunk, would wrap it into a count of tokens that is
+    // not there, and the walk would take the operand for shorter than it is.
+    const size_t last = end < count() ? end : count();
+    if (at >= last)
+      return 0;
+    return operandLengthCode(bytes(at), uint32_t(last - at));
   }
 
   inline uint16_t uavAccessOfOpcode(uint32_t opcode) {
@@ -665,17 +712,16 @@ namespace dxup::d3d12::dxbc {
   // encodings): callers then assume every declared view is read and written.
   inline bool uavAccessCode(const uint8_t* data, uint32_t size, uint16_t access[64]) {
     std::memset(access, 0, 64 * sizeof(uint16_t));
-    if (size < 8 || (size & 3))
+    const CodeTokens tokens(data, size);
+    if (!tokens.complete())
       return false;
-    std::vector<uint32_t> tokens(size / 4);
-    std::memcpy(tokens.data(), data, size);
-    const uint32_t major = (tokens[0] >> 4) & 0xf, minor = tokens[0] & 0xf;
-    if (tokens[1] != tokens.size() || major > 5 || (major == 5 && minor > 0))
+    const uint32_t major = (tokens.word(0) >> 4) & 0xf, minor = tokens.word(0) & 0xf;
+    if (major > 5 || (major == 5 && minor > 0))
       return false;
     size_t at = 2;
-    while (at < tokens.size()) {
-      const uint32_t opcode = tokens[at] & 0x7ff;
-      const uint32_t length = instructionLength(tokens, at);
+    while (at < tokens.count()) {
+      const uint32_t opcode = tokens.word(at) & 0x7ff;
+      const uint32_t length = tokens.instructionLength(at);
       if (!length)
         return false;
       // fcall carries a function table index before its operand.
@@ -684,24 +730,24 @@ namespace dxup::d3d12::dxbc {
       if (!isDeclaration(opcode)) {
         // Extended opcode tokens chain; the operands follow.
         uint32_t operandAt = uint32_t(at) + 1;
-        bool extended = (tokens[at] >> 31) != 0;
+        bool extended = (tokens.word(at) >> 31) != 0;
         while (extended && operandAt < at + length)
-          extended = (tokens[operandAt++] >> 31) != 0;
+          extended = (tokens.word(operandAt++) >> 31) != 0;
         const uint32_t end = uint32_t(at + length);
         while (operandAt < end) {
-          const uint32_t operandSize = operandLength(&tokens[operandAt], end - operandAt);
+          const uint32_t operandSize = tokens.operandLength(operandAt, end);
           if (!operandSize)
             return false;
-          const uint32_t operand = tokens[operandAt];
+          const uint32_t operand = tokens.word(operandAt);
           if (((operand >> 12) & 0xff) == 0x1e) {
             // u# with a one-dimensional immediate index.
             uint32_t tokenAt = operandAt + 1;
             bool extendedOperand = (operand >> 31) != 0;
             while (extendedOperand && tokenAt < end)
-              extendedOperand = (tokens[tokenAt++] >> 31) != 0;
-            if (((operand >> 20) & 3) != 1 || ((operand >> 22) & 7) != 0 || tokenAt >= end || tokens[tokenAt] >= 64)
+              extendedOperand = (tokens.word(tokenAt++) >> 31) != 0;
+            if (((operand >> 20) & 3) != 1 || ((operand >> 22) & 7) != 0 || tokenAt >= end || tokens.word(tokenAt) >= 64)
               return false;
-            access[tokens[tokenAt]] |= uavAccessOfOpcode(opcode);
+            access[tokens.word(tokenAt)] |= uavAccessOfOpcode(opcode);
           }
           operandAt += operandSize;
         }
@@ -726,17 +772,16 @@ namespace dxup::d3d12::dxbc {
   inline bool declaredSlotCountsCode(const uint8_t* data, uint32_t size, uint32_t& cbv, uint32_t& srv,
                                      uint32_t& sampler, uint32_t& uav) {
     cbv = srv = sampler = uav = 0;
-    if (size < 8 || (size & 3))
+    const CodeTokens tokens(data, size);
+    if (!tokens.complete())
       return false;
-    std::vector<uint32_t> tokens(size / 4);
-    std::memcpy(tokens.data(), data, size);
-    const uint32_t major = (tokens[0] >> 4) & 0xf, minor = tokens[0] & 0xf;
-    if (tokens[1] != tokens.size() || major > 5 || (major == 5 && minor > 0))
+    const uint32_t major = (tokens.word(0) >> 4) & 0xf, minor = tokens.word(0) & 0xf;
+    if (major > 5 || (major == 5 && minor > 0))
       return false;
     size_t at = 2;
-    while (at < tokens.size()) {
-      const uint32_t opcode = tokens[at] & 0x7ff;
-      const uint32_t length = instructionLength(tokens, at);
+    while (at < tokens.count()) {
+      const uint32_t opcode = tokens.word(at) & 0x7ff;
+      const uint32_t length = tokens.instructionLength(at);
       if (!length)
         return false;
       // dcl_resource(_raw, _structured), dcl_constantbuffer, dcl_sampler,
@@ -749,11 +794,11 @@ namespace dxup::d3d12::dxbc {
       if (count) {
         if (length < 3)
           return false;
-        const uint32_t operand = tokens[at + 1];
+        const uint32_t operand = tokens.word(at + 1);
         const uint32_t dimension = (operand >> 20) & 3;
         if ((operand >> 31) || dimension != (opcode == 0x59 ? 2u : 1u) || ((operand >> 22) & 7) != 0)
           return false;
-        const uint32_t slot = tokens[at + 2];
+        const uint32_t slot = tokens.word(at + 2);
         if (slot >= 128)
           return false;
         *count = (std::max)(*count, slot + 1);
