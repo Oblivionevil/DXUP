@@ -31,6 +31,16 @@ namespace dxup::d3d12 {
 
     class RecordWriter {
     public:
+      // A record is written where it ends up: the file keeps its length ahead
+      // of its fields, and the writer leaves room for that length. A length
+      // needs no second pass over the bytes, so what is built here is what
+      // the file gets.
+      RecordWriter() {
+        data.resize(sizeof(uint32_t));
+        // A record of a handful of elements and state objects fits in this;
+        // one that does not grows once here instead of a dozen times.
+        data.reserve(1024);
+      }
       template<typename T>
       void put(T value) {
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
@@ -41,6 +51,11 @@ namespace dxup::d3d12 {
         put(length);
         if (length)
           data.insert(data.end(), text, text + length);
+      }
+      std::vector<uint8_t> finish() {
+        const uint32_t length = static_cast<uint32_t>(data.size() - sizeof(uint32_t));
+        std::memcpy(data.data(), &length, sizeof(length));
+        return std::move(data);
       }
       std::vector<uint8_t> data;
     };
@@ -218,7 +233,7 @@ namespace dxup::d3d12 {
       for (uint32_t i = 0; i < soStrides; i++)
         w.put(desc.soBufferStrides[i]);
       w.put(desc.rasterizedStream);
-      return std::move(w.data);
+      return w.finish();
     }
 
     // One record's fields, in the order encodePipeline writes them. Only the
@@ -551,9 +566,11 @@ namespace dxup::d3d12 {
         return;
     }
     DeferredPsoDiskWrite write;
+    // The record with its length already ahead of it, which is the writer's
+    // to append as it stands.
     write.record = encodePipeline(desc);
     // Loading would take a larger record for damage and stop there.
-    if (write.record.size() > kMaxRecordSize)
+    if (write.record.size() - sizeof(uint32_t) > kMaxRecordSize)
       return;
     {
       std::lock_guard<std::mutex> lock(m_psoDiskWriteMutex);
@@ -565,7 +582,8 @@ namespace dxup::d3d12 {
   void D3D12BackendDevice::appendPipelineRecord(const std::vector<uint8_t>& record) {
     // Runs on the disk writer thread only. The file stays shared: other
     // devices of the process (Trine 4 has three) and other processes append
-    // too, each record in one write at the end of the file.
+    // too, each record in one write at the end of the file. The record
+    // arrives with the length the file keeps ahead of its fields.
     if (m_stateCacheFailed.load(std::memory_order_relaxed))
       return;
     if (m_stateCacheHandle == INVALID_HANDLE_VALUE) {
@@ -603,12 +621,10 @@ namespace dxup::d3d12 {
         return;
       }
     }
-    std::vector<uint8_t> data(sizeof(uint32_t) + record.size());
-    const uint32_t size = static_cast<uint32_t>(record.size());
-    std::memcpy(data.data(), &size, sizeof(size));
-    std::memcpy(data.data() + sizeof(size), record.data(), record.size());
+    // The record as storePipelineRecord built it: its length, then its
+    // fields, the bytes a load reads back.
     DWORD written = 0;
-    WriteFile(m_stateCacheHandle, data.data(), DWORD(data.size()), &written, nullptr);
+    WriteFile(m_stateCacheHandle, record.data(), DWORD(record.size()), &written, nullptr);
   }
 
   void D3D12BackendDevice::closePipelineStateCache() {
