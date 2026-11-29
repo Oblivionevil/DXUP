@@ -1286,8 +1286,13 @@ namespace dxup::d3d12 {
       m_cmdList->RSSetViewports(m_trackedViewportCount, m_trackedViewports);
     if (m_trackedScissorCount)
       m_cmdList->RSSetScissorRects(m_trackedScissorCount, m_trackedScissors);
-    if (m_trackedTopology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
-      m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
+    // The topology whatever it is, undefined included: a pass sets a triangle
+    // list, and what the setters compare against has to be what the list
+    // holds. A pass may set the stencil reference and the blend factor too,
+    // so those come back here as well.
+    m_cmdList->IASetPrimitiveTopology(m_trackedTopology);
+    m_cmdList->OMSetStencilRef(m_trackedStencilRef);
+    m_cmdList->OMSetBlendFactor(m_trackedBlendFactor);
     // The pass's root signature dropped the application's root arguments.
     // The tracked root signature stays: a draw with the same pipeline binds
     // nothing, and a command list reset sets the tracked one again (a
@@ -9384,8 +9389,7 @@ namespace dxup::d3d12 {
     }
     resumePredication(paused);
 
-    // Give the application its state back.
-    m_cmdList->OMSetStencilRef(m_trackedStencilRef);
+    // Give the application its state back (the stencil reference too).
     restoreAfterInternalPass();
     m_copyOpsSinceFlush++;
 #else
