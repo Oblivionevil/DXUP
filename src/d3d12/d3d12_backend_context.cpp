@@ -2783,7 +2783,15 @@ namespace dxup::d3d12 {
     // them before it records. With legacy barriers every batch drains the
     // GPU, and a batch of its own here made two per pass change. Binding
     // render targets records no access; D3D12 checks the states when a draw
-    // or clear uses them.
+    // or clear uses them. Binds without commands between them (an
+    // application switching targets and views without drawing) would let
+    // the list grow without end: folded once it gets long, flushed if
+    // folding leaves it long.
+    if (m_pendingBarriers.size() > kMaxPendingBindBarriers) {
+      foldPendingBarriers();
+      if (m_pendingBarriers.size() > kMaxPendingBindBarriers)
+        flushBarriers();
+    }
     if (!effectiveCount && !hasDsv) {
       bool omSetSucceeded = true;
       if (m_trackedRTVCount || m_trackedDSVBound)

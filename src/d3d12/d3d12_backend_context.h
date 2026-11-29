@@ -913,6 +913,8 @@ namespace dxup::d3d12 {
     // Draws after which a pass change submits ended occlusion queries while
     // the GPU is still busy (bindRenderTargets).
     static constexpr uint32_t kOcclusionSubmitMinDraws = 128;
+    // Pending barriers bindRenderTargets lets grow before folding them.
+    static constexpr size_t kMaxPendingBindBarriers = 64;
 
     // Current pipeline state
     ID3D12PipelineState*   m_currentPSO           = nullptr;
