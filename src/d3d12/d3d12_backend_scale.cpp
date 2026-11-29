@@ -271,18 +271,33 @@ namespace dxup::d3d12 {
      || dstDesc.Width != srcDesc.width || dstDesc.Height != srcDesc.height
      || !(dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
       return false;
-    // Read and written through one format, as its UNORM sibling where it is
-    // sRGB: neither side decodes, so the bits travel as they are. Only a
-    // typeless resource may be viewed with another member of its family, and
-    // a typed sRGB one has to be that format already, which the sibling is
-    // not: that case keeps the copy.
+    // Read and written through one format: the resources' own, or another
+    // member of the family they were made typeless for, which the backend
+    // does only where the views are meant to take it (kResourceMiscCastable,
+    // the swap chain proxies). Anything else takes the copy: a typed
+    // resource takes no other view, and a typed sRGB one has to keep its
+    // own, which stores what a UNORM view decoded.
     const DXGI_FORMAT readFormat = unormOf(srcFormat);
     const DXGI_FORMAT writeFormat = unormOf(dstFormat);
     if (readFormat != writeFormat || !isCopyExactFormat(readFormat))
       return false;
     const DXGI_FORMAT srcResourceFormat = srcResource->GetDesc().Format;
-    if ((srcResourceFormat != readFormat && !isTypelessFormat(srcResourceFormat))
-     || (dstDesc.Format != readFormat && !isTypelessFormat(dstDesc.Format)))
+    const bool familyViews = (srcDesc.miscFlags & kResourceMiscCastable) != 0
+      && isTypelessFormat(srcResourceFormat) && isTypelessFormat(dstDesc.Format);
+    // The history is made from the colour's descriptor, so both ends are one
+    // format: the family question is asked once, of a resource whose views
+    // this format already is.
+    if (srcResourceFormat != dstDesc.Format || (srcResourceFormat != readFormat && !familyViews))
+      return false;
+    // A view description reports no failure: ask first whether the format
+    // can be read and rendered at all, so that this returns before anything
+    // is recorded for a pass that will not run.
+    constexpr uint32_t kNeeded = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+      | D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support = { readFormat };
+    if (FAILED(m_device->getDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+          sizeof(support)))
+     || (support.Support1 & kNeeded) != kNeeded)
       return false;
     initMipGenResources();
     if (!m_mipGenRootSignature || !m_mipGenVsBytecode)
@@ -292,21 +307,9 @@ namespace dxup::d3d12 {
       return false;
     ensureDescriptorHeapSpace();
 
-    holdBatchResource(dst);
-    // The state DXUP's own passes leave what they read (kShaderReadState):
-    // the application's next binding of the colour needs no transition.
-    transitionResource(src, kShaderReadState);
-    flushBarriers();
-    // The target leaves and returns to the state its owner keeps it in
-    // between frames (the calibration passes name it their copy dest).
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource   = dst;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = dstRestingState;
-    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    m_cmdList->ResourceBarrier(1, &barrier);
-
+    // Both views into place before the first barrier: this pass either fully
+    // runs or leaves the list and the shared render target descriptor as it
+    // found them.
     auto* device = m_device->getDevice();
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
     srvDesc.Format = readFormat;
@@ -327,6 +330,21 @@ namespace dxup::d3d12 {
     rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     m_cmdList.drain();
     device->CreateRenderTargetView(dst, &rtvDesc, m_mipGenRtv);
+
+    holdBatchResource(dst);
+    // The state DXUP's own passes leave what they read (kShaderReadState):
+    // the application's next binding of the colour needs no transition.
+    transitionResource(src, kShaderReadState);
+    flushBarriers();
+    // The target leaves and returns to the state its owner keeps it in
+    // between frames (the calibration passes name it their copy dest).
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource   = dst;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = dstRestingState;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    m_cmdList->ResourceBarrier(1, &barrier);
     m_cmdList->OMSetRenderTargets(1, &m_mipGenRtv, FALSE, nullptr);
 
     m_cmdList->SetPipelineState(pso);
