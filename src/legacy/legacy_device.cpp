@@ -5823,12 +5823,15 @@ namespace dxup::legacy {
     };
     // One rect over the whole target clears it as ClearRenderTargetView
     // does (a game clearing its depth or colour in a single call took the
-    // quad path, with a pipeline and a draw for it).
+    // quad path, with a pipeline and a draw for it). Signed and not empty:
+    // a rect left of or above the target clamps to one at 0 whose right and
+    // bottom are negative, which as unsigned covered any target.
     const Rect only = count == 1 && rects ? clipped(rects[0]) : Rect{};
-    const bool whole = (!count && full.left == 0 && full.top == 0 && uint32_t(full.right) >= targetWidth
-                        && uint32_t(full.bottom) >= targetHeight)
-                    || (count == 1 && rects && only.left <= 0 && only.top <= 0 && uint32_t(only.right) >= targetWidth
-                        && uint32_t(only.bottom) >= targetHeight);
+    const bool whole = (!count && full.left == 0 && full.top == 0 && full.right >= int32_t(targetWidth)
+                        && full.bottom >= int32_t(targetHeight))
+                    || (count == 1 && rects && only.left <= 0 && only.top <= 0 && only.left < only.right
+                        && only.top < only.bottom && only.right >= int32_t(targetWidth)
+                        && only.bottom >= int32_t(targetHeight));
     for (uint32_t i = 0; i < kMaxRenderTargets; i++)
       if (rtvs[i])
         m_renderTargets[i]->markGpuWritten();
