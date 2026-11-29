@@ -3325,6 +3325,38 @@ namespace dxup::d3d12 {
       }
     }
 
+    // The textures a compressed load has hundreds of: their creation keeps a
+    // trace of its own past the images every creation logs.
+    bool isBlockCompressedFormat(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_BC1_TYPELESS:
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS:
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC4_TYPELESS:
+        case DXGI_FORMAT_BC4_UNORM:
+        case DXGI_FORMAT_BC4_SNORM:
+        case DXGI_FORMAT_BC5_TYPELESS:
+        case DXGI_FORMAT_BC5_UNORM:
+        case DXGI_FORMAT_BC5_SNORM:
+        case DXGI_FORMAT_BC6H_TYPELESS:
+        case DXGI_FORMAT_BC6H_UF16:
+        case DXGI_FORMAT_BC6H_SF16:
+        case DXGI_FORMAT_BC7_TYPELESS:
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+          return true;
+
+        default:
+          return false;
+      }
+    }
+
   }
 #endif
 
@@ -3562,7 +3594,13 @@ namespace dxup::d3d12 {
     // Images are created on any thread: each takes a number of its own.
     static std::atomic<uint32_t> s_imageCreateLogCount{ 0 };
     const uint32_t imageLogId = ++s_imageCreateLogCount;
-    if (imageLogId <= 256) {
+    // Block-compressed creations keep a cap of their own, so that a defect
+    // only they show still has lines past the first 256 images while a
+    // compressed load stops queueing on the log's mutex like any other.
+    static std::atomic<uint32_t> s_blockCompressedLogCount{ 0 };
+    const bool blockCompressed = isBlockCompressedFormat(desc.format)
+      || isBlockCompressedFormat(resourceDesc.Format);
+    if (imageLogId <= 256 || (blockCompressed && ++s_blockCompressedLogCount <= 256)) {
       logMessage(LogLevel::Info,
         "createImage-ok: id=%u img=%p res=%p %ux%ux%u mip=%u array=%u sample=%u origFmt=%u resFmt=%u bind=0x%x usage=%u cpu=0x%x misc=0x%x flags=0x%x state=0x%x",
         imageLogId,
