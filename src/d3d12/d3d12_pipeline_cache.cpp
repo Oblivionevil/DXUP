@@ -101,13 +101,16 @@ namespace dxup::d3d12 {
     // the whole load reuses instead of into a string each.
     class NameArena {
     public:
-      // The names one record holds take at most its own length (each costs a
-      // byte more in the buffer than in the record), so the buffer only grows
-      // between records, never while a name of the current one is in use.
+      // A name costs at most its own bytes plus the terminator on top of what
+      // the record spends on it, and the record spends at least its bytes, so
+      // one record's names fit in its length plus a byte for each name a
+      // record can hold. The buffer only grows between records, never while a
+      // name of the current one is in use.
       void begin(size_t recordSize) {
         m_used = 0;
-        if (m_data.size() < recordSize)
-          m_data.resize(recordSize);
+        const size_t needed = recordSize + kMaxNames;
+        if (m_data.size() < needed)
+          m_data.resize(needed);
       }
       const char* add(const uint8_t* text, size_t length) {
         char* target = m_data.data() + m_used;
@@ -118,6 +121,8 @@ namespace dxup::d3d12 {
         return target;
       }
     private:
+      // The input elements and stream-output entries a record can declare.
+      static constexpr size_t kMaxNames = 32 + kMaxSoEntries;
       std::vector<char> m_data;
       size_t            m_used = 0;
     };
