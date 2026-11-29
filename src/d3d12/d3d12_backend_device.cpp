@@ -5974,12 +5974,23 @@ namespace dxup::d3d12 {
         m_psoDiskBlobs.erase(it);
         return blob;
       }
-      if (!m_psoDiskFiles.erase(keyHash))
+      if (!m_psoDiskFiles.count(keyHash))
         return {};
     }
-    // Listed at start, read now (on a compiler thread, mostly).
+    // Listed at start, read now (on a compiler thread, mostly), and out of the
+    // list only once read: a file that cannot be read at this moment keeps its
+    // key, since a pipeline that failed to compile is not one that retries.
     std::vector<uint8_t> blob;
-    readPsoFile(psoDiskPath(keyHash), blob);
+    try {
+      if (!readPsoFile(psoDiskPath(keyHash), blob))
+        return {};
+    } catch (const std::exception&) {
+      return {};
+    }
+    {
+      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+      m_psoDiskFiles.erase(keyHash);
+    }
     if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
       DeleteFileW(psoDiskPath(keyHash).c_str());
       blob.clear();
@@ -6210,97 +6221,116 @@ namespace dxup::d3d12 {
         return;
     }
     std::vector<uint64_t> preferred;
-    {
-      std::lock_guard<std::mutex> lock(m_stateCacheMutex);
-      // The pipelines a stored record names are the ones the application
-      // created in an earlier run, in that order: the shaders it makes again
-      // at the same point come first. The rest of the cache may be content
-      // of another run (or another program's, in a shared folder).
-      preferred.reserve(m_storedPipelineKeys.size() * 2);
-      for (const PsoCacheKey& stored : m_storedPipelineKeys) {
-        const uint64_t hash = PsoDiskKeyHash{}(stored) ^ kRootSignatureLayoutVersion;
-        preferred.push_back(hash);
-        // A pipeline whose shader outputs the targets mask has a file of
-        // its own.
-        preferred.push_back(hash ^ kPixelOutputMaskVersion);
-      }
-    }
-
     std::vector<uint64_t> keys;
-    {
-      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
-      keys.reserve(m_psoDiskFiles.size() + preferred.size());
-      for (uint64_t hash : preferred) {
-        if (m_psoDiskFiles.count(hash))
-          keys.push_back(hash);
-      }
-      keys.insert(keys.end(), m_psoDiskFiles.begin(), m_psoDiskFiles.end());
-    }
-
-    // A cache a game filled over hours does not fit in memory. The files the
-    // budget does not reach stay listed: their pipelines read them.
-    constexpr size_t kPrefetchBudget = kSmallAddressSpace ? (8u << 20) : (32u << 20);
-    size_t bytes = 0, blobs = 0;
-    bool loggedReadFailure = false;
-    for (uint64_t hash : keys) {
-      if (bytes >= kPrefetchBudget)
-        break;
+    bool loggedFailure = false;
+    // One line per run: a pathological cache must not fill the log.
+    auto logFailure = [&loggedFailure](const std::exception& e) {
+      if (loggedFailure)
+        return;
+      loggedFailure = true;
+      logMessage(LogLevel::Warn, "PSO disk cache: reading blobs ahead failed (%s), the rest is read when its pipeline compiles",
+        e.what());
+    };
+    // Everything here allocates, and this thread has no handler: a prefetch
+    // that cannot may not end the game, so a throw only costs the read-ahead.
+    try {
       {
-        // The device's destruction waits for this thread: the next run goes on.
-        std::lock_guard<std::mutex> lock(m_psoDiskWriteMutex);
-        if (m_stopPsoDiskWriter)
-          break;
-      }
-      {
-        // A pipeline may have taken it meanwhile: it read the file itself.
-        std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
-        if (!m_psoDiskFiles.count(hash))
-          continue;
-      }
-      const size_t left = kPrefetchBudget - bytes;
-      // What the budget has left, before the read: a blob larger than that is
-      // not read at all (a 32-bit build has 8 MB, and a blob another build
-      // left behind may be larger than this process can hold).
-      WIN32_FILE_ATTRIBUTE_DATA attributes = {};
-      if (!GetFileAttributesExW(psoDiskPath(hash).c_str(), GetFileExInfoStandard, &attributes)
-       || attributes.nFileSizeHigh || attributes.nFileSizeLow > left)
-        continue;
-      std::vector<uint8_t> blob;
-      try {
-        if (!readPsoFile(psoDiskPath(hash), blob))
-          continue;
-      } catch (const std::exception& e) {
-        // The read allocates the file's size, and a blob another build left
-        // behind can be larger than this process can hold. A pipeline's own
-        // read happens where its callers catch; this thread has none, and a
-        // prefetch may not end the game. The key stays listed, and one such
-        // cache logs one line.
-        if (!loggedReadFailure) {
-          loggedReadFailure = true;
-          logMessage(LogLevel::Warn, "PSO disk cache: a blob was not read ahead (%s), its pipeline reads it", e.what());
+        std::lock_guard<std::mutex> lock(m_stateCacheMutex);
+        // The pipelines a stored record names are ones the application created
+        // in an earlier run: they come first, since the rest of the cache may
+        // be content of another run (or another program's, in a shared folder).
+        // The order within them is the set's (its buckets), not the order the
+        // game asked for them then; that is not known until it asks again.
+        preferred.reserve(m_storedPipelineKeys.size() * 2);
+        for (const PsoCacheKey& stored : m_storedPipelineKeys) {
+          const uint64_t hash = PsoDiskKeyHash{}(stored) ^ kRootSignatureLayoutVersion;
+          preferred.push_back(hash);
+          // A pipeline whose shader outputs the targets mask has a file of
+          // its own.
+          preferred.push_back(hash ^ kPixelOutputMaskVersion);
         }
-        continue;
       }
-      if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
-        DeleteFileW(psoDiskPath(hash).c_str());
-        continue;
+
+      {
+        std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+        // The stored ones that are still listed first, once each, then the
+        // rest: a key of both lists is visited once.
+        std::unordered_set<uint64_t> storedKeys;
+        storedKeys.reserve(preferred.size());
+        keys.reserve(m_psoDiskFiles.size() + preferred.size());
+        for (uint64_t hash : preferred) {
+          if (m_psoDiskFiles.count(hash) && storedKeys.insert(hash).second)
+            keys.push_back(hash);
+        }
+        for (uint64_t hash : m_psoDiskFiles) {
+          if (!storedKeys.count(hash))
+            keys.push_back(hash);
+        }
       }
-      // It grew since, or the budget is not what it was: listed, not read
-      // ahead, which costs its pipeline the inline read and nothing else.
-      if (blob.size() > left)
-        continue;
-      // Under one lock, and the entry only once the blob is in memory: a
-      // pipeline finds it in one container or the other, never in neither.
-      std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
-      if (!m_psoDiskFiles.erase(hash))
-        continue;
-      bytes += blob.size();
-      blobs++;
-      m_psoDiskBlobs.emplace(hash, std::move(blob));
+
+      // A cache a game filled over hours does not fit in memory. The files the
+      // budget does not reach stay listed: their pipelines read them.
+      constexpr size_t kPrefetchBudget = kSmallAddressSpace ? (8u << 20) : (32u << 20);
+      size_t bytes = 0, blobs = 0;
+      for (uint64_t hash : keys) {
+        if (bytes >= kPrefetchBudget)
+          break;
+        try {
+          {
+            // The device's destruction waits for this thread: the next run goes on.
+            std::lock_guard<std::mutex> lock(m_psoDiskWriteMutex);
+            if (m_stopPsoDiskWriter)
+              break;
+          }
+          {
+            // A pipeline may have taken it meanwhile: it read the file itself.
+            std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+            if (!m_psoDiskFiles.count(hash))
+              continue;
+          }
+          const size_t left = kPrefetchBudget - bytes;
+          // What the budget has left, before the read: a blob larger than that
+          // is not read at all (a 32-bit build has 8 MB, and a blob another
+          // build left behind may be larger than this process can hold).
+          WIN32_FILE_ATTRIBUTE_DATA attributes = {};
+          if (!GetFileAttributesExW(psoDiskPath(hash).c_str(), GetFileExInfoStandard, &attributes)
+           || attributes.nFileSizeHigh || attributes.nFileSizeLow > left)
+            continue;
+          std::vector<uint8_t> blob;
+          if (!readPsoFile(psoDiskPath(hash), blob))
+            continue;
+          if (psoBlobOfOtherGpu(blob.data(), blob.size())) {
+            DeleteFileW(psoDiskPath(hash).c_str());
+            continue;
+          }
+          // It grew since, or the budget is not what it was: listed, not read
+          // ahead, which costs its pipeline the inline read and nothing else.
+          if (blob.size() > left)
+            continue;
+          const size_t blobSize = blob.size();
+          // Under one lock: the entry only once the blob is in memory, the key
+          // out of the list only after that (an allocation that fails in
+          // between leaves it listed), and no other thread sees the window.
+          std::lock_guard<std::mutex> lock(m_psoDiskBlobMutex);
+          m_psoDiskBlobs.emplace(hash, std::move(blob));
+          m_psoDiskFiles.erase(hash);
+          bytes += blobSize;
+          blobs++;
+        } catch (const std::exception& e) {
+          // The path, the read (which allocates the file's size) or the entry
+          // could not be made: this blob stays off memory, its pipeline reads
+          // it, where its callers catch, and the key stays listed.
+          logFailure(e);
+          continue;
+        }
+      }
+      if (blobs)
+        logMessage(LogLevel::Info, "PSO disk cache: %zu blobs (%zu KB) read before their pipelines",
+          blobs, bytes >> 10);
+    } catch (const std::exception& e) {
+      // The lists could not be made: nothing is read ahead this run.
+      logFailure(e);
     }
-    if (blobs)
-      logMessage(LogLevel::Info, "PSO disk cache: %zu blobs (%zu KB) read before their pipelines",
-        blobs, bytes >> 10);
 #endif
   }
 
