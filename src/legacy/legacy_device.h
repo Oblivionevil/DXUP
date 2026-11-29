@@ -626,6 +626,9 @@ namespace dxup::legacy {
     };
     void drawQuad(ID3D11PixelShader* shader, const float rect[4], const float texRect[4], const float color[4],
                   float depth, float keyEnabled, uint32_t binds);
+    // What a quad changed that the next draw sets again: its own bindings and
+    // those the caller says (binds) it bound for it.
+    void markQuadBinds(uint32_t binds);
     // A texture bound as a target outside bindTargets (quads): D3D11 may
     // unbind its views from the shader stages, so those slots are unknown.
     void forgetBoundViews(Texture* texture);

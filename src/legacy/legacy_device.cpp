@@ -5725,6 +5725,10 @@ namespace dxup::legacy {
     }
     m_context->RSSetState(m_quadRaster.get());
     m_context->Draw(4, 0);
+    markQuadBinds(binds);
+  }
+
+  void Device::markQuadBinds(uint32_t binds) {
     // The next draw sets again what the quad changed, nothing else (a
     // partial clear or blit each frame rebound every texture, sampler and
     // stream). Its own: constant buffers (with the shader stages), input
@@ -5803,8 +5807,19 @@ namespace dxup::legacy {
     Texture* first = m_renderTargets[0] ? m_renderTargets[0] : m_depthStencil;
     const uint32_t targetWidth = first ? first->width(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.right;
     const uint32_t targetHeight = first ? first->height(m_renderTargets[0] ? m_renderTargetSubresources[0] : 0) : full.bottom;
-    const bool whole = !count && full.left == 0 && full.top == 0 && uint32_t(full.right) >= targetWidth
-      && uint32_t(full.bottom) >= targetHeight;
+    // The rects cut to the viewport and the scissor: what Direct3D 9 clears.
+    auto clipped = [&](const Rect& rect) {
+      return Rect{ (std::max)(rect.left, full.left), (std::max)(rect.top, full.top),
+                   (std::min)(rect.right, full.right), (std::min)(rect.bottom, full.bottom) };
+    };
+    // One rect over the whole target clears it as ClearRenderTargetView
+    // does (a game clearing its depth or colour in a single call took the
+    // quad path, with a pipeline and a draw for it).
+    const Rect only = count == 1 && rects ? clipped(rects[0]) : Rect{};
+    const bool whole = (!count && full.left == 0 && full.top == 0 && uint32_t(full.right) >= targetWidth
+                        && uint32_t(full.bottom) >= targetHeight)
+                    || (count == 1 && rects && only.left <= 0 && only.top <= 0 && uint32_t(only.right) >= targetWidth
+                        && uint32_t(only.bottom) >= targetHeight);
     for (uint32_t i = 0; i < kMaxRenderTargets; i++)
       if (rtvs[i])
         m_renderTargets[i]->markGpuWritten();
@@ -5850,29 +5865,29 @@ namespace dxup::legacy {
     for (Texture* target : m_renderTargets)
       forgetBoundViews(target);
     forgetBoundViews(m_depthStencil);
+    // What every rect's quad draws with: bound once for the clear rather
+    // than per rect, and marked for the next draw as drawQuad marks the
+    // caller's binds (the context keeps these after the clear, not the
+    // states the device holds). Only the scissor cuts the rects.
+    ID3D11DepthStencilView* view = dsv ? dsv : (m_depthStencil ? m_depthStencil->dsv() : nullptr);
+    ID3D11RenderTargetView* targets[kMaxRenderTargets] = {};
+    for (uint32_t t = 0; t < kMaxRenderTargets; t++)
+      targets[t] = m_renderTargets[t] && !m_renderTargets[t]->nullTarget()
+        ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb) : nullptr;
+    m_context->OMSetRenderTargets(kMaxRenderTargets, targets, view);
+    m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
+    m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
+    m_context->RSSetViewports(1, &vp);
+    markQuadBinds(QuadTargets | QuadViewport | QuadStates);
     const uint32_t rectCount = count ? count : 1;
     for (uint32_t i = 0; i < rectCount; i++) {
-      Rect r = count ? rects[i] : full;
-      r.left = (std::max)(r.left, full.left);
-      r.top = (std::max)(r.top, full.top);
-      r.right = (std::min)(r.right, full.right);
-      r.bottom = (std::min)(r.bottom, full.bottom);
+      const Rect r = count ? clipped(rects[i]) : full;
       if (r.left >= r.right || r.top >= r.bottom)
         continue;
-      // drawQuad unbinds everything: targets again each time.
-      ID3D11DepthStencilView* view = dsv ? dsv : (m_depthStencil ? m_depthStencil->dsv() : nullptr);
-      ID3D11RenderTargetView* targets[kMaxRenderTargets] = {};
-      for (uint32_t t = 0; t < kMaxRenderTargets; t++)
-        targets[t] = m_renderTargets[t] && !m_renderTargets[t]->nullTarget()
-          ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb) : nullptr;
-      m_context->OMSetRenderTargets(kMaxRenderTargets, targets, view);
-      m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
-      m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
-      m_context->RSSetViewports(1, &vp);
       D3D11_RECT scissor = { r.left, r.top, r.right, r.bottom };
       m_context->RSSetScissorRects(1, &scissor);
       const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
-      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, QuadTargets | QuadViewport | QuadStates);
+      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, 0);
     }
   }
 
