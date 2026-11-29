@@ -169,6 +169,9 @@ namespace dxup::d3d12::dxbc {
       return false;
     signature.chunk = type;
     signature.elements.clear();
+    // The signatures a shader is created with count their elements first:
+    // resizing without the count moves the names again for every one added.
+    signature.elements.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
       const uint8_t* e = data + first + i * stride;
       const bool streamed = type != kISGN && type != kOSGN;
