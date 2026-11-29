@@ -419,6 +419,13 @@ namespace dxup::legacy {
     bool writeBuffer(ID3D11Buffer* buffer, uint32_t offset, const void* data, uint32_t size, bool discard);
     // Whether textures of a format can be created directly (else converted).
     bool supports(DXGI_FORMAT format, UINT usage) const;
+    // What an upload converts its rows in and packs them back with: kept and
+    // grown across uploads (a frame of small textures made a vector for
+    // each), no larger than this many bytes. Only the thread making the
+    // core's calls touches them, and it makes one call at a time.
+    static constexpr size_t kUploadScratchBytes = 8u << 20;
+    std::vector<uint32_t>& convertScratch() { return m_convertScratch; }
+    std::vector<uint8_t>& packScratch() { return m_packScratch; }
 
     // ---- Presentation ----
     // Shows a surface in the window (scaled to the window's client area).
@@ -672,6 +679,8 @@ namespace dxup::legacy {
     WorkerConstants* m_workerConstants[2] = {};
     uint64_t m_changedConstants[2] = { ~0ull, ~0ull };   // groups of 4 floats changed since the last upload
     std::vector<uint8_t> m_uploadScratch;   // a constant window with def constants
+    std::vector<uint32_t> m_convertScratch;   // rows an upload converts into
+    std::vector<uint8_t> m_packScratch;       // and the rows it packs back
     Ref<ID3D11Device>               m_device;
     Ref<ID3D11DeviceContext>        m_context;
     Ref<IDXGIFactory2>              m_factory;

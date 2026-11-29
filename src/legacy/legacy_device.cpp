@@ -798,13 +798,25 @@ namespace dxup::legacy {
     const uint8_t* src = level.data.data() + srcOffset;
     const uint32_t bw = box.right - box.left, bh = box.bottom - box.top, bd = box.back - box.front;
     const bool keyed = m_colorKeyEnabled;
+    const uint32_t bpp = info.bytesPerBlock;
+    // Converted texels and the ones packed back into the format: the
+    // device's scratch, which keeps what the largest upload so far needed
+    // (a frame of small uploads made a vector for each). Past the cap they
+    // are the upload's own, as they were.
+    const size_t texels = size_t(bw) * bh * bd;
+    const bool kept = texels * bpp <= Device::kUploadScratchBytes;
+    std::vector<uint32_t> ownConverted;
+    std::vector<uint8_t> ownPacked;
+    std::vector<uint32_t>& converted = kept ? m_device->convertScratch() : ownConverted;
+    std::vector<uint8_t>& packed = kept ? m_device->packScratch() : ownPacked;
     if (m_desc.format == FormatA2R10G10B10) {
-      std::vector<uint8_t> swapped(size_t(bw) * bh * bd * 4);
+      std::vector<uint8_t>& swapped = packed;   // four bytes a texel, as packed
+      swapped.resize(texels * 4);
       for (uint32_t z = 0; z < bd; z++)
         for (uint32_t y = 0; y < bh; y++)
           std::memcpy(swapped.data() + (size_t(z) * bh + y) * bw * 4, src + size_t(z) * srcSlice + size_t(y) * srcPitch,
                       size_t(bw) * 4);
-      swapRedBlue1010102(swapped.data(), size_t(bw) * bh * bd);
+      swapRedBlue1010102(swapped.data(), texels);
       write(subresource, box, swapped.data(), bw * 4, bw * bh * 4);
       return;
     }
@@ -816,8 +828,7 @@ namespace dxup::legacy {
       }
       return;
     }
-    std::vector<uint32_t> converted(size_t(bw) * bh * bd);
-    const uint32_t bpp = info.bytesPerBlock;
+    converted.resize(texels);
     const bool yuv = m_desc.format == FormatYUY2 || m_desc.format == FormatUYVY;
     for (uint32_t z = 0; z < bd; z++) {
       for (uint32_t y = 0; y < bh; y++) {
@@ -847,9 +858,9 @@ namespace dxup::legacy {
       return;
     }
     // A direct format with a color key or alpha bit to fix: back to the format.
-    std::vector<uint8_t> packed(converted.size() * bpp);
+    packed.resize(texels * bpp);
     const Format packFormat = m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format;
-    for (size_t i = 0; i < converted.size(); i += bw)
+    for (size_t i = 0; i < texels; i += bw)
       rowFromArgb(packFormat, reinterpret_cast<const uint8_t*>(converted.data() + i), 4, bw, packed.data() + i * bpp);
     m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), bw * bpp, bw * bh * bpp);
     level.uploaded = true;
