@@ -739,7 +739,38 @@ namespace dxup::d3d12 {
     // flushBarriers' batches when a resource has several transitions.
     std::vector<D3D12_RESOURCE_BARRIER> m_barrierBatch;
     std::vector<std::pair<ID3D12Resource*, UINT>> m_barrierBatchResources;
-    void foldPendingBarriers();
+    // Both folding a batch and telling whether it can go in one
+    // ResourceBarrier call ask, for every barrier, which one before it last
+    // transitioned the same subresource: scanning the batch backwards per
+    // barrier is quadratic, and a render target bind leaves 64 and more
+    // pending. One open-addressing table answers it in a pass.
+    //
+    // A subresource's key holds its last transition. A resource's key holds
+    // the last whole-resource transition, the last transition of any of its
+    // subresources, and its last UAV barrier: a whole-resource transition
+    // folds only with the last transition of the resource and a subresource's
+    // only with one of its own or a whole one, so the two chains stay apart
+    // while the union is what a whole one meets first.
+    struct PendingBarrierKey {
+      ID3D12Resource* resource    = nullptr;
+      uint32_t        subresource = 0;   // a subresource, or kWholeResourceKey
+      uint32_t        foldIndex   = 0;   // + 1 the last transition of it that is still pending
+      uint32_t        anyIndex    = 0;   // kWholeResourceKey: + 1 that of any subresource
+      uint32_t        uavIndex    = 0;   // kWholeResourceKey: + 1 the resource's last UAV barrier
+      bool            occupied    = false;
+    };
+    static constexpr uint32_t kWholeResourceKey = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    std::vector<PendingBarrierKey> m_pendingBarrierKeys;
+    // The slots in use, so that clearing it costs the keys, not the table.
+    std::vector<uint32_t> m_pendingBarrierKeySlots;
+    // What the key of each pending barrier held before it, restored when a
+    // chain folds back onto where it started and takes both its barriers
+    // with it: the scans then reach the barrier before them.
+    std::vector<uint32_t> m_pendingBarrierFoldBefore, m_pendingBarrierAnyBefore;
+    PendingBarrierKey& pendingBarrierKey(ID3D12Resource* resource, uint32_t subresource);
+    void resetPendingBarrierKeys(size_t barrierCount);
+    bool foldPendingBarriers();
+    bool pendingBarriersRepeatTransitions();
     // The reflected limits of the bound shader of a stage; null without one.
     const ShaderResourceLimits* activeResourceLimits(uint32_t stageIdx) const {
       if (m_isComputePipeline)
