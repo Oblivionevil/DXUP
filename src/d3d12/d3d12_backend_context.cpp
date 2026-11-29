@@ -10035,10 +10035,21 @@ namespace dxup::d3d12 {
             // a transition of another subresource of the resource came in
             // between, which is the newer one for the resource and is what a
             // whole-resource scan would stop at.
+            const uint32_t foldBeforeHit = foldBefore[hit - 1];
+            const uint32_t anyBeforeHit = anyBefore[hit - 1];
             if (exact.foldIndex == hit)
-              exact.foldIndex = foldBefore[hit - 1];
+              exact.foldIndex = foldBeforeHit;
             if (resourceKey.anyIndex == hit)
-              resourceKey.anyIndex = anyBefore[hit - 1];
+              resourceKey.anyIndex = anyBeforeHit;
+            // What the barriers before this one would put back must lead to a
+            // barrier that is still there: one that named this one would put a
+            // scan back on an index that is about to be erased.
+            for (size_t k = 0; k < i; k++) {
+              if (foldBefore[k] == hit)
+                foldBefore[k] = foldBeforeHit;
+              if (anyBefore[k] == hit)
+                anyBefore[k] = anyBeforeHit;
+            }
             cancelled = true;
           }
           continue;
