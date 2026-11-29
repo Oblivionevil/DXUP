@@ -277,10 +277,20 @@ namespace dxup::d3d12 {
   bool D3D12BackendContext::createVelocityCalibration(D3D12BackendImage* color, bool& created) {
     auto* device = m_device->getDevice();
     const D3D12_RESOURCE_DESC colorDesc = color->getResource()->GetDesc();
+    // Drawn into where a copy of a render target is decompressed by the
+    // driver (drawCopyPass in the scale pass file), copied into everywhere
+    // else. Only a colour the backend itself made a render target: that is
+    // what says the format supports one, which creation here would otherwise
+    // fail on (a block compressed or planar image read by a dispatch).
+    const bool drawable = m_device->getVendorId() == 0x1002
+      && (colorDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
     created = false;
     if (m_velocityCalPrevious) {
       const D3D12_RESOURCE_DESC have = m_velocityCalPrevious->GetDesc();
-      if (have.Width == colorDesc.Width && have.Height == colorDesc.Height && have.Format == colorDesc.Format)
+      // The same test as creation's: a colour that becomes a render target
+      // later leaves a history that cannot be drawn into, made again here.
+      if (have.Width == colorDesc.Width && have.Height == colorDesc.Height && have.Format == colorDesc.Format
+       && ((have.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) == drawable)
         return true;
       // Calibrations recorded before may still read the old one.
       retireResource(m_velocityCalPrevious);
@@ -359,14 +369,7 @@ namespace dxup::d3d12 {
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc = colorDesc;
-    // Drawn into where a copy of a render target is decompressed by the
-    // driver (drawCopyPass in the scale pass file), copied into everywhere
-    // else. Only a colour the backend itself made a render target: that is
-    // what says the format supports one, which creation here would otherwise
-    // fail on (a block compressed or planar image read by a dispatch).
-    desc.Flags = m_device->getVendorId() == 0x1002
-      && (colorDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-      ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
+    desc.Flags = drawable ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
     desc.Alignment = 0;
     desc.MipLevels = 1;
     desc.DepthOrArraySize = 1;

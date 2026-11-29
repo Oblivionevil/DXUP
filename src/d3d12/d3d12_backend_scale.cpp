@@ -115,10 +115,12 @@ namespace dxup::d3d12 {
           || format == DXGI_FORMAT_R11G11B10_FLOAT;
     }
 
-    // The formats a quad copies without changing a byte: a texel of at most
-    // 16 bits of unorm (24 would still round back), or of float, is a value
+    // The formats a quad copies without changing a value: a texel of at most
+    // 16 bits of unorm (24 would still round back), or of float, is one
     // single-precision float holds exactly, and the same format written back
-    // rounds to the texel it came from. Others take the copy engine.
+    // rounds to the texel it came from. A NaN keeps its value but not its
+    // payload (the render target write picks one), which compares unequal
+    // either way where the calibration reads it. Others take the copy engine.
     bool isCopyExactFormat(DXGI_FORMAT format) {
       switch (format) {
         case DXGI_FORMAT_R8_UNORM:
@@ -282,11 +284,15 @@ namespace dxup::d3d12 {
     if (readFormat != writeFormat || !isCopyExactFormat(readFormat))
       return false;
     const DXGI_FORMAT srcResourceFormat = srcResource->GetDesc().Format;
+    // Asked of the image's own family: the view is the format the image is
+    // in (or its UNORM sibling), on a resource the backend made typeless for
+    // views of that family (kResourceMiscCastable, the swap chain proxies).
     const bool familyViews = (srcDesc.miscFlags & kResourceMiscCastable) != 0
+      && readFormat == unormOf(srcDesc.format)
       && isTypelessFormat(srcResourceFormat) && isTypelessFormat(dstDesc.Format);
     // The history is made from the colour's descriptor, so both ends are one
-    // format: the family question is asked once, of a resource whose views
-    // this format already is.
+    // format, and the view this proves legal for the colour's family is
+    // legal for the history's too.
     if (srcResourceFormat != dstDesc.Format || (srcResourceFormat != readFormat && !familyViews))
       return false;
     // A view description reports no failure: ask first whether the format
