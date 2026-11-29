@@ -252,24 +252,37 @@ namespace dxup::d3d12 {
   }
 
   bool D3D12BackendContext::drawCopyPass(D3D12BackendImage* src, DXGI_FORMAT srcFormat,
-                                         ID3D12Resource* dst, DXGI_FORMAT dstFormat) {
+                                         ID3D12Resource* dst, DXGI_FORMAT dstFormat,
+                                         D3D12_RESOURCE_STATES dstRestingState) {
 #ifdef _WIN32
     if (!src || !dst || src->isStaging() || dst == src->getResource())
+      return false;
+    ID3D12Resource* const srcResource = src->getResource();
+    if (!srcResource)
       return false;
     const ImageDesc& srcDesc = src->getDesc();
     if (srcDesc.sampleCount > 1 || srcDesc.mipLevels > 1 || srcDesc.arraySize > 1)
       return false;
     const D3D12_RESOURCE_DESC dstDesc = dst->GetDesc();
+    // The destination is drawn into: it has to have been made a render
+    // target, which is also what says its format supports one.
     if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dstDesc.MipLevels != 1
      || dstDesc.DepthOrArraySize != 1 || dstDesc.SampleDesc.Count != 1
-     || dstDesc.Width != srcDesc.width || dstDesc.Height != srcDesc.height)
+     || dstDesc.Width != srcDesc.width || dstDesc.Height != srcDesc.height
+     || !(dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
       return false;
-    // Read and written through the same view format, as their UNORM sibling
-    // where they are sRGB: neither side decodes, so the bits travel as they
-    // are.
+    // Read and written through one format, as its UNORM sibling where it is
+    // sRGB: neither side decodes, so the bits travel as they are. Only a
+    // typeless resource may be viewed with another member of its family, and
+    // a typed sRGB one has to be that format already, which the sibling is
+    // not: that case keeps the copy.
     const DXGI_FORMAT readFormat = unormOf(srcFormat);
     const DXGI_FORMAT writeFormat = unormOf(dstFormat);
     if (readFormat != writeFormat || !isCopyExactFormat(readFormat))
+      return false;
+    const DXGI_FORMAT srcResourceFormat = srcResource->GetDesc().Format;
+    if ((srcResourceFormat != readFormat && !isTypelessFormat(srcResourceFormat))
+     || (dstDesc.Format != readFormat && !isTypelessFormat(dstDesc.Format)))
       return false;
     initMipGenResources();
     if (!m_mipGenRootSignature || !m_mipGenVsBytecode)
@@ -280,15 +293,17 @@ namespace dxup::d3d12 {
     ensureDescriptorHeapSpace();
 
     holdBatchResource(dst);
-    transitionResource(src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // The state DXUP's own passes leave what they read (kShaderReadState):
+    // the application's next binding of the colour needs no transition.
+    transitionResource(src, kShaderReadState);
     flushBarriers();
-    // The target leaves and returns to the copy destination state it rests
-    // in between frames (the calibration passes read it from there).
+    // The target leaves and returns to the state its owner keeps it in
+    // between frames (the calibration passes name it their copy dest).
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource   = dst;
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateBefore = dstRestingState;
     barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
     m_cmdList->ResourceBarrier(1, &barrier);
 
@@ -300,7 +315,7 @@ namespace dxup::d3d12 {
     srvDesc.Texture2D.MipLevels = 1;
     D3D12_CPU_DESCRIPTOR_HANDLE cpuSrv = allocateShaderVisibleCbvSrvUav();
     const uint32_t srvIndex = m_cbvSrvUavHeapOffset - 1;
-    device->CreateShaderResourceView(src->getResource(), &srvDesc, cpuSrv);
+    device->CreateShaderResourceView(srcResource, &srvDesc, cpuSrv);
     D3D12_GPU_DESCRIPTOR_HANDLE gpuSrv;
     gpuSrv.ptr = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart().ptr
       + srvIndex * m_cbvSrvUavDescSize;
@@ -332,11 +347,11 @@ namespace dxup::d3d12 {
     m_cmdList->DrawInstanced(3, 1, 0, 0);
 
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter  = dstRestingState;
     m_cmdList->ResourceBarrier(1, &barrier);
     return true;
 #else
-    (void)src; (void)srcFormat; (void)dst; (void)dstFormat;
+    (void)src; (void)srcFormat; (void)dst; (void)dstFormat; (void)dstRestingState;
     return false;
 #endif
   }

@@ -361,9 +361,12 @@ namespace dxup::d3d12 {
     D3D12_RESOURCE_DESC desc = colorDesc;
     // Drawn into where a copy of a render target is decompressed by the
     // driver (drawCopyPass in the scale pass file), copied into everywhere
-    // else.
-    desc.Flags = m_device->getVendorId() == 0x1002 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                                                   : D3D12_RESOURCE_FLAG_NONE;
+    // else. Only a colour the backend itself made a render target: that is
+    // what says the format supports one, which creation here would otherwise
+    // fail on (a block compressed or planar image read by a dispatch).
+    desc.Flags = m_device->getVendorId() == 0x1002
+      && (colorDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+      ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
     desc.Alignment = 0;
     desc.MipLevels = 1;
     desc.DepthOrArraySize = 1;
@@ -506,7 +509,8 @@ namespace dxup::d3d12 {
     // it; a quad sampling it reads it compressed (as the Direct3D 9 front
     // end's stretch does).
     if (m_device->getVendorId() != 0x1002
-     || !drawCopyPass(color, colorFormat, m_velocityCalPrevious.Get(), colorFormat)) {
+     || !drawCopyPass(color, colorFormat, m_velocityCalPrevious.Get(), colorFormat,
+        D3D12_RESOURCE_STATE_COPY_DEST)) {
       transitionResource(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
       flushBarriers();
       m_cmdList->CopyResource(m_velocityCalPrevious.Get(), color->getResource());
@@ -740,7 +744,8 @@ namespace dxup::d3d12 {
     // This frame's color for the next frame, sampled rather than copied on
     // AMD (calibrateVelocity says why).
     if (m_device->getVendorId() != 0x1002
-     || !drawCopyPass(color, colorFormat, m_velocityCalPrevious.Get(), colorFormat)) {
+     || !drawCopyPass(color, colorFormat, m_velocityCalPrevious.Get(), colorFormat,
+        D3D12_RESOURCE_STATE_COPY_DEST)) {
       transitionResource(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
       flushBarriers();
       m_cmdList->CopyResource(m_velocityCalPrevious.Get(), color->getResource());

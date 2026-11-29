@@ -1368,9 +1368,11 @@ namespace dxup::d3d12 {
                        bool bindHeaps = true);
     // A same-size copy of an image drawn as a quad: the source stays a
     // render target the driver reads compressed (AMD decompresses one read
-    // in the copy source state). False where a quad cannot copy exactly.
+    // in the copy source state). The destination leaves and returns to the
+    // state its owner keeps it in (dstRestingState). False, the caller
+    // copying instead, where a quad cannot copy exactly.
     bool drawCopyPass(D3D12BackendImage* src, DXGI_FORMAT srcFormat, ID3D12Resource* dst,
-                      DXGI_FORMAT dstFormat);
+                      DXGI_FORMAT dstFormat, D3D12_RESOURCE_STATES dstRestingState);
     ComPtr<ID3DBlob> m_mipGenVsBytecode;
     // Downsampling shaders for 1D, 2D and 3D images (all as arrays but 3D).
     std::array<ComPtr<ID3DBlob>, 3> m_mipGenPsBytecode;
