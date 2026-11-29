@@ -421,7 +421,7 @@ namespace dxup::legacy {
     bool supports(DXGI_FORMAT format, UINT usage) const;
     // What an upload converts its rows in and packs them back with: kept and
     // grown across uploads (a frame of small textures made a vector for
-    // each), no larger than this many bytes. Only the thread making the
+    // each), each no larger than this many bytes. Only the thread making the
     // core's calls touches them, and it makes one call at a time.
     static constexpr size_t kUploadScratchBytes = 8u << 20;
     std::vector<uint32_t>& convertScratch() { return m_convertScratch; }

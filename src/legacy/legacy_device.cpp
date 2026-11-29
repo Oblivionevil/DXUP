@@ -802,9 +802,10 @@ namespace dxup::legacy {
     // Converted texels and the ones packed back into the format: the
     // device's scratch, which keeps what the largest upload so far needed
     // (a frame of small uploads made a vector for each). Past the cap they
-    // are the upload's own, as they were.
+    // are the upload's own, as they were. A converted texel takes four
+    // bytes, the packed one the format's width: the cap is on the wider.
     const size_t texels = size_t(bw) * bh * bd;
-    const bool kept = texels * bpp <= Device::kUploadScratchBytes;
+    const bool kept = texels * (std::max)(4u, bpp) <= Device::kUploadScratchBytes;
     std::vector<uint32_t> ownConverted;
     std::vector<uint8_t> ownPacked;
     std::vector<uint32_t>& converted = kept ? m_device->convertScratch() : ownConverted;
