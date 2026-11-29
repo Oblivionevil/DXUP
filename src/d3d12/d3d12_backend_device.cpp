@@ -1178,6 +1178,48 @@ namespace dxup::d3d12 {
     }
   }
 
+  const D3D12BackendImage::CopyableLayout* D3D12BackendImage::getCopyableLayout(ID3D12Device* device) {
+    const uint8_t state = m_copyableLayoutState.load(std::memory_order_acquire);
+    if (state)
+      return state == 1 ? &m_copyableLayout : nullptr;
+    std::lock_guard<std::mutex> lock(m_copyableLayoutMutex);
+    if (!m_copyableLayoutState.load(std::memory_order_relaxed))
+      m_copyableLayoutState.store(fillCopyableLayout(device) ? 1 : 2, std::memory_order_release);
+    return m_copyableLayoutState.load(std::memory_order_relaxed) == 1 ? &m_copyableLayout : nullptr;
+  }
+
+  bool D3D12BackendImage::fillCopyableLayout(ID3D12Device* device) {
+    CopyableLayout& layout = m_copyableLayout;
+    layout = CopyableLayout();
+    if (!device)
+      return false;
+    const D3D12_RESOURCE_DESC desc = getTextureDesc();
+    const UINT subresources = getMipLevelCount() * getArraySubresourceCount() * getPlaneCount();
+    if (!subresources)
+      return false;
+    layout.footprints.resize(subresources);
+    layout.numRows.resize(subresources);
+    layout.rowSizes.resize(subresources);
+    layout.totalSizes.resize(subresources);
+    UINT64 totalBytes = 0;
+    device->GetCopyableFootprints(&desc, 0, subresources, 0, layout.footprints.data(),
+      layout.numRows.data(), layout.rowSizes.data(), &totalBytes);
+    // The device lays nothing out for a description it cannot place; the
+    // caller asks it directly and hears the same.
+    if (!totalBytes || totalBytes == UINT64_MAX) {
+      layout = CopyableLayout();
+      return false;
+    }
+    // Each subresource starts where the one before it ends, so what the set
+    // reserves for one is its room up to the next, padding included.
+    for (UINT subresource = 0; subresource < subresources; subresource++) {
+      const uint64_t offset = layout.footprints[subresource].Offset;
+      const uint64_t next = subresource + 1 < subresources ? layout.footprints[subresource + 1].Offset : totalBytes;
+      layout.totalSizes[subresource] = next > offset ? next - offset : 0;
+    }
+    return true;
+  }
+
   // ============================================================
   // D3D12BackendBufferView
   // ============================================================

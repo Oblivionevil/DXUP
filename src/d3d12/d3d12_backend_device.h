@@ -503,6 +503,8 @@ namespace dxup::d3d12 {
     void retarget(ComPtr<ID3D12Resource> resource, D3D12_RESOURCE_STATES state) {
       m_resource = std::move(resource);
       setCurrentState(state);
+      // Another resource lays its subresources out its own way.
+      invalidateCopyableLayout();
     }
     bool allowsSimultaneousAccess() const { return m_simultaneousAccess; }
 
@@ -537,6 +539,28 @@ namespace dxup::d3d12 {
     D3D12_RESOURCE_DESC getTextureDesc() const {
       return m_stagingBuffer ? m_staging.textureDesc : m_resource->GetDesc();
     }
+
+    // The copyable footprints of every subresource of the image, in the order
+    // the device lays them out. A resource's layout never changes, and a
+    // texture uploaded a subresource at a time asked the device for the same
+    // footprint at every upload; the layout is asked for once, on the first
+    // copy that takes a subresource from it. A copy places a subresource at
+    // the base offset it holds and takes the rest of the footprint from here;
+    // a copy of a region describes another resource and asks the device
+    // itself.
+    struct CopyableLayout {
+      // Offsets are from 0, the way the device lays the whole image out.
+      std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+      std::vector<UINT>                               numRows;
+      std::vector<UINT64>                             rowSizes;
+      // The room the layout reserves for the subresource here: never less than
+      // the query for it alone reports, so a buffer that holds one of them
+      // fits.
+      std::vector<UINT64>                             totalSizes;
+    };
+    // nullptr when the device has no layout for the image; the caller asks the
+    // device then.
+    const CopyableLayout* getCopyableLayout(ID3D12Device* device);
 
     // What the last clear of a view left in the image while nothing wrote it
     // since: the context leaves out a clear that would write the same again,
@@ -647,6 +671,17 @@ namespace dxup::d3d12 {
     uint32_t                  m_interleavedTexelSize = 0;
     std::vector<std::vector<uint8_t>> m_interleaved;
     std::vector<uint8_t>      m_interleavedWritable;
+    // The footprint layout of getCopyableLayout: copies come from the
+    // application thread and the CS worker, the device is asked once.
+    std::mutex                m_copyableLayoutMutex;
+    CopyableLayout            m_copyableLayout;
+    std::atomic<uint8_t>      m_copyableLayoutState{ 0 };   // 0 not asked, 1 here, 2 none
+    bool fillCopyableLayout(ID3D12Device* device);
+    void invalidateCopyableLayout() {
+      std::lock_guard<std::mutex> lock(m_copyableLayoutMutex);
+      m_copyableLayout = CopyableLayout();
+      m_copyableLayoutState.store(0, std::memory_order_release);
+    }
     D3D12_RESOURCE_STATES     m_currentState = D3D12_RESOURCE_STATE_COMMON;
     std::vector<D3D12_RESOURCE_STATES> m_subresourceStates;
     uint32_t                  m_planeCount = 1;
