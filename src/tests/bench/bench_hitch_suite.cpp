@@ -25,17 +25,19 @@
 // the desktop ignored it anyway.
 //
 // DXUP's present path walks the allocator on every present and gates its
-// sub-trims on DXUP_TRIM_INTERVAL_MS. This file supplies a value only when the
-// runner has not, and every suite records the value in force, because at a short
-// interval that walk does work inside all of these frames and not only the
-// residency suite's.
+// sub-trims on DXUP_TRIM_INTERVAL_MS, which DXUP reads through its C runtime's
+// environment snapshot at DLL load: a value set from this process afterwards
+// never reaches it, so this file reports the interval in force - the runner's, or
+// DXUP's ten second default - in every suite, because at a short one that walk
+// does work inside all of these frames and not only the residency suite's.
 //
 // What these ids measure changed when the series, the frame and the present mode
 // were fixed: every series grew to 300 frames (120 for four of them, 200 for
 // streaming), every frame gained a composite draw into the swap chain's back
-// buffer, and the present-mode series measures frames the desktop paced instead
-// of occluded submits that returned at once. A baseline recorded before that is
-// not comparable with one taken after it.
+// buffer, the present-mode series measures frames the desktop paced instead of
+// occluded submits that returned at once, and the limiter paces a light 720p
+// frame instead of the realistic one, which is too slow to sit on its grid. A
+// baseline recorded before that is not comparable with one taken after it.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
@@ -50,7 +52,7 @@ namespace bench {
 
   namespace {
 
-    // The realistic frame six of the suites draw: 1512 draws at 1920x1080, which
+    // The realistic frame five of the suites draw: 1513 draws at 1920x1080, which
     // is a game's draw count for a frame and the load that makes a frame's CPU
     // cost and its GPU cost overlap the way they do in one.
     constexpr UINT kSceneWidth = 1920;
@@ -61,6 +63,15 @@ namespace bench {
     constexpr unsigned kLightPasses = 24;
     constexpr unsigned kParticleDraws = 200;
     constexpr unsigned kPostPasses = 8;
+
+    // The frame the frame-limiter suite paces, kept far below the 16.667 ms slot
+    // in both CPU submit and GPU work: a few hundred draws into one 1280x720
+    // target. Pacing the realistic frame instead would take about 32 ms of 1080p
+    // writes, miss the grid on every frame, and leave a series of whole slot
+    // multiples where a regression cannot move the number the comparison gates.
+    constexpr UINT kPacingWidth = 1280;
+    constexpr UINT kPacingHeight = 720;
+    constexpr unsigned kPacingDraws = 256;
 
     // A 32 by 16 grid of cells, two triangles each: 1024 triangles per draw.
     constexpr unsigned kMeshColumns = 32;
@@ -198,6 +209,16 @@ float4 main(float4 position : SV_Position) : SV_Target {
   color += sourceTexture.SampleLevel(linearSampler, uv + texel, 0) * 0.25f;
   color += sourceTexture.SampleLevel(linearSampler, uv - texel, 0) * 0.25f;
   return float4(color.rgb * params[2].w, 1.0f);
+}
+)";
+    }
+
+    // The pacing frame's only pass: a triangle of the scene mesh into one 720p
+    // target, with nothing in it that could take a millisecond of its own.
+    const char* kForwardPs() {
+      return R"(
+float4 main(float2 uv : TEXCOORD0) : SV_Target {
+  return float4(uv, 0.5f, 1.0f);
 }
 )";
     }
@@ -575,6 +596,90 @@ float4 main(float4 position : SV_Position) : SV_Target {
       immediate->Draw(3, 0);
     }
 
+    // What the frame-limiter suite paces: the scene mesh drawn a few hundred times
+    // into one 1280x720 target, no depth, no blend, no second pass. Its whole point
+    // is to cost far less than the 16.667 ms slot its pacer targets, so that a
+    // missed deadline means the pacer or the present moved rather than the drawing.
+    struct PacingFrame {
+      Target target;
+      ComPtr<ID3D11Buffer> geometry;
+      ComPtr<ID3D11Buffer> constants;
+      ComPtr<ID3D11InputLayout> layout;
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      ComPtr<ID3D11DepthStencilState> depthDisabled;
+      ComPtr<ID3D11RasterizerState> cullNone;
+      UINT vertexCount = 0;
+    };
+
+    bool createPacingFrame(Context& context, PacingFrame& frame, std::string& error) {
+      if (!context.createColorTarget(kPacingWidth, kPacingHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET, frame.target, error))
+        return false;
+      const std::vector<MeshVertex> mesh = buildMeshVertices();
+      frame.vertexCount = static_cast<UINT>(mesh.size());
+      if (!context.createBuffer(static_cast<UINT>(mesh.size() * sizeof(MeshVertex)), D3D11_BIND_VERTEX_BUFFER,
+            0, 0, mesh.data(), frame.geometry, error))
+        return false;
+      if (!createLayoutVertexShader(context, kMeshVs(), kMeshElements, 3, frame.layout, frame.vs, error))
+        return false;
+      if (!context.createPixelShader(kForwardPs(), "main", frame.ps, error))
+        return false;
+      // Unit scale and no offset: the mesh covers the pacing target as it is.
+      const float params[16] = {
+        1.0f, 1.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f,
+        0.9f, 0.7f, 0.5f, 1.0f,
+        1.0f / float(kPacingWidth), 1.0f / float(kPacingHeight), 2.0f, 2.0f,
+      };
+      if (!context.createBuffer(static_cast<UINT>(sizeof(params)), D3D11_BIND_CONSTANT_BUFFER, 0, 0, params,
+            frame.constants, error))
+        return false;
+
+      D3D11_DEPTH_STENCIL_DESC depthDesc = {};
+      depthDesc.DepthEnable = FALSE;
+      depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+      depthDesc.StencilEnable = FALSE;
+      if (FAILED(context.device()->CreateDepthStencilState(&depthDesc,
+            frame.depthDisabled.ReleaseAndGetAddressOf()))) {
+        error = "CreateDepthStencilState(pacing frame) failed";
+        return false;
+      }
+      D3D11_RASTERIZER_DESC rasterizerDesc = {};
+      rasterizerDesc.FillMode = D3D11_FILL_SOLID;
+      rasterizerDesc.CullMode = D3D11_CULL_NONE;
+      rasterizerDesc.DepthClipEnable = TRUE;
+      if (FAILED(context.device()->CreateRasterizerState(&rasterizerDesc,
+            frame.cullNone.ReleaseAndGetAddressOf()))) {
+        error = "CreateRasterizerState(pacing frame) failed";
+        return false;
+      }
+      return true;
+    }
+
+    // One pacing frame: a few hundred draws of the scene mesh into the 720p target.
+    void drawPacingFrame(Context& context, const PacingFrame& frame) {
+      ID3D11DeviceContext* immediate = context.context();
+      ID3D11RenderTargetView* target = frame.target.rtv.Get();
+      immediate->OMSetRenderTargets(1, &target, nullptr);
+      immediate->OMSetDepthStencilState(frame.depthDisabled.Get(), 0);
+      immediate->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+      immediate->RSSetState(frame.cullNone.Get());
+      immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      immediate->IASetInputLayout(frame.layout.Get());
+      ID3D11Buffer* geometry = frame.geometry.Get();
+      const UINT stride = static_cast<UINT>(sizeof(MeshVertex));
+      const UINT offset = 0;
+      immediate->IASetVertexBuffers(0, 1, &geometry, &stride, &offset);
+      ID3D11Buffer* constants = frame.constants.Get();
+      immediate->VSSetConstantBuffers(0, 1, &constants);
+      immediate->VSSetShader(frame.vs.Get(), nullptr, 0);
+      immediate->PSSetShader(frame.ps.Get(), nullptr, 0);
+      context.setViewport(kPacingWidth, kPacingHeight);
+      for (unsigned draw = 0; draw < kPacingDraws; draw++)
+        immediate->Draw(frame.vertexCount, 0);
+    }
+
     // How many frames a suite measures.
     //
     // The frames flag makes a comparison gate worst1Pct, and summarize() takes
@@ -653,37 +758,62 @@ float4 main(float4 position : SV_Position) : SV_Target {
         "metric measures application-side pacing only";
     }
 
-    // Whether this file supplied DXUP_TRIM_INTERVAL_MS, decided once at
-    // registration: false when the runner provided a value or the set did not
-    // take, and the disclosure below says which.
-    bool g_trimIntervalFromBenchmark = false;
-
-    // The interval DXUP_TRIM_INTERVAL_MS holds, empty when none is set.
+    // The interval DXUP_TRIM_INTERVAL_MS holds, empty when the run has none.
     std::string trimIntervalSetting() {
       char text[64] = {};
       const DWORD length = GetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", text, sizeof(text));
       return length > 0 && length < sizeof(text) ? std::string(text) : std::string();
     }
 
+    // The interval DXUP's allocator actually trims on: its own default, ten
+    // seconds, when the variable is absent.
+    double trimIntervalInForce() {
+      const std::string setting = trimIntervalSetting();
+      return setting.empty() ? 10000.0 : std::strtod(setting.c_str(), nullptr);
+    }
+
+    // A series' own length, summed from its frames: what decides whether a trim on
+    // that interval can fall inside it.
+    double seriesDurationMs(const Context::FrameSeries& series) {
+      double total = 0.0;
+      for (double ms : series.ms)
+        total += ms;
+      return total;
+    }
+
+    // DXUP reads DXUP_TRIM_INTERVAL_MS through std::getenv
+    // (d3d12_placed_allocator.h trimIntervalMs), which on MSVC reads the C
+    // runtime's snapshot of the environment taken when d3d11.dll initialised -
+    // before main, because the DLL is import-linked. SetEnvironmentVariableA
+    // cannot reach that snapshot, so this file reads the variable and reports it
+    // instead of setting one: the value the process was launched with is the value
+    // DXUP uses, and only the runner's launch environment (or a shell that already
+    // had it) can put a short one there. The repository's own test app spawns a
+    // child for the same reason.
+    //
     // DXUP's present path calls trimIdleMemory() on every present
-    // (d3d12_backend_context.cpp presentImage), and that walk's sub-trims are
-    // gated by DXUP_TRIM_INTERVAL_MS. At the interval in force here it does
+    // (d3d12_backend_context.cpp presentImage) and that walk's sub-trims are gated
+    // by this interval: when it is short enough to fall inside a series it does
     // allocator, recycle-order and staging-spare work inside the frames of every
     // suite in this group - game_frame, game_frame_gpu, shader_compile, streaming,
-    // residency_trim, frame_limiter and present_mode, not only the residency one
-    // whose subject it is, and on DXUP, whose allocator it is - so each suite
-    // records the interval its own numbers were taken under. One note for the
-    // group would leave a reader of any single metric line guessing.
-    void noteTrimInterval(Context& context, const char* suite) {
+    // residency_trim, frame_limiter and present_mode, on DXUP, whose allocator it
+    // is - so each suite records the interval its own numbers were taken under,
+    // and how many trims fit in them. At the ten second default none does, and a
+    // note that claimed otherwise would be the one thing a reader cannot check.
+    void noteTrimInterval(Context& context, const char* suite, const Context::FrameSeries& series) {
       const std::string setting = trimIntervalSetting();
-      if (setting.empty())
-        return;
-      const double interval = std::strtod(setting.c_str(), nullptr);
+      const double interval = trimIntervalInForce();
       context.recorder().noteNumber(std::string(suite) + ".trim_interval_ms", interval);
-      context.recorder().note(std::string(suite) + ".trim_interval_source",
-        g_trimIntervalFromBenchmark
-          ? "set by this benchmark, so an allocator walk is inside these frames"
-          : "set by the runner, so an allocator walk is inside these frames at its interval");
+      if (setting.empty()) {
+        context.recorder().note(std::string(suite) + ".trim_interval_source",
+          "unset: DXUP trims on its ten second default, so the allocator walk does no sub-trim work inside these "
+          "frames, and only a launch environment that set it reaches DXUP's C runtime");
+        return;
+      }
+      const unsigned trims = interval > 0.0 ? static_cast<unsigned>(seriesDurationMs(series) / interval) : 0u;
+      context.recorder().note(std::string(suite) + ".trim_interval_source", formatString(
+        "from the launch environment, the only path to DXUP's C runtime: about %u trims fall inside this series",
+        trims));
     }
 
     // A winmm entry point the benchmark links no import library for, loaded the
@@ -873,7 +1003,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
     context.recorder().note("hitch.game_frame.work", formatString(
       "%u shadow + %u G-buffer + %u light + %u particle + %u post draws and 1 composite at %ux%u, GPU pipelined",
       kShadowDraws, kGeometryDraws, kLightPasses, kParticleDraws, kPostPasses, kSceneWidth, kSceneHeight));
-    noteTrimInterval(context, "hitch.game_frame");
+    noteTrimInterval(context, "hitch.game_frame", series);
     record(context.recorder(), "hitch", "hitch.game_frame.frame_ms", "ms", series.ms,
       framePolicy(context, 4.0, 0.001));
     return true;
@@ -894,7 +1024,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
       0, [&](unsigned) { drawGameFrame(context, frame); });
     if (!checkSeries(series, "hitch.game_frame_gpu", error))
       return false;
-    noteTrimInterval(context, "hitch.game_frame_gpu");
+    noteTrimInterval(context, "hitch.game_frame_gpu", series);
     record(context.recorder(), "hitch", "hitch.game_frame_gpu.frame_ms", "ms", series.ms,
       framePolicy(context, 4.0, 0.001));
     return true;
@@ -971,7 +1101,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
       return false;
     context.recorder().note("hitch.shader_compile.variants", formatString(
       "%zu distinct ps_5_0 bytecodes, D3DCompile and CreatePixelShader inside the frame", variants.size()));
-    noteTrimInterval(context, "hitch.shader_compile");
+    noteTrimInterval(context, "hitch.shader_compile", series);
     record(context.recorder(), "hitch", "hitch.shader_compile.frame_ms", "ms", series.ms,
       framePolicy(context, 5.0, 0.001));
     return true;
@@ -1035,7 +1165,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
       "sampled by the frame that created it", kTexturesPerFrame, kBuffersPerFrame, kRingFrames));
     // A wider tolerance than a CPU metric's: the allocator hands out different
     // addresses every run, and the driver's heuristics move with them.
-    noteTrimInterval(context, "hitch.streaming");
+    noteTrimInterval(context, "hitch.streaming", series);
     record(context.recorder(), "hitch", "hitch.streaming.frame_ms", "ms", series.ms,
       framePolicy(context, 6.0, 0.001));
     return true;
@@ -1047,9 +1177,10 @@ float4 main(float4 position : SV_Position) : SV_Target {
   // Memory pressure against a running frame loop: two gigabytes of 64 MB
   // textures are resident while every frame allocates one more and releases the
   // oldest, so the driver has to evict to honour an allocation. Eviction and
-  // DXUP's idle trim are the part of residency that lands in a frame; an adapter
-  // that cannot hold the budget skips rather than reporting a frame with no
-  // pressure behind it.
+  // DXUP's idle trim are the part of residency that lands in a frame - the trim
+  // only when the process was launched with a short trim interval, which the
+  // suite's note reports; an adapter that cannot hold the budget skips rather
+  // than reporting a frame with no pressure behind it.
   bool hitchResidencyTrim(Context& context, std::string& error) {
     // What has to be resident for the pressure to be real: the ring, the frame's
     // own targets, and the slot the loop adds before it releases the oldest.
@@ -1110,20 +1241,25 @@ float4 main(float4 position : SV_Position) : SV_Target {
       return false;
     if (!checkSeries(series, "hitch.residency_trim", error))
       return false;
-    // A trim is only measured if one lands inside the series, so the interval the
-    // group registered is read back here and named: unset, DXUP's ten second
-    // default puts no trim in a series this short.
-    char trimInterval[64] = {};
-    const DWORD trimLength = GetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", trimInterval, sizeof(trimInterval));
-    context.recorder().note("hitch.residency_trim.trim_interval",
-      trimLength > 0 && trimLength < sizeof(trimInterval)
-        ? formatString("DXUP_TRIM_INTERVAL_MS=%s, so DXUP's idle trim lands inside the series", trimInterval)
-        : "DXUP_TRIM_INTERVAL_MS unset: DXUP's ten second interval puts no trim inside the series");
+    // The trim is half of what this suite is for, and it only happens when the
+    // process was launched with a short DXUP_TRIM_INTERVAL_MS: DXUP's idle trim
+    // runs on the interval the suite recorded above, and a series of a few seconds
+    // holds one only when that interval is shorter than it. Otherwise these frames
+    // measure eviction alone, which the note states rather than implies.
+    const double interval = trimIntervalInForce();
+    const double duration = seriesDurationMs(series);
+    const unsigned trims = interval > 0.0 ? static_cast<unsigned>(duration / interval) : 0u;
+    context.recorder().note("hitch.residency_trim.trim", trims > 0
+      ? formatString("about %u idle trims fall inside this %.0f ms series at the %u ms interval recorded above, so "
+          "trim work is part of these frames", trims, duration, static_cast<unsigned>(interval))
+      : formatString("no idle trim falls inside this %.0f ms series at the %u ms interval recorded above: these "
+          "frames measure eviction without a trim, and only a process launched with a shorter "
+          "DXUP_TRIM_INTERVAL_MS measures one", duration, static_cast<unsigned>(interval)));
     context.recorder().note("hitch.residency_trim.budget", formatString(
       "%u resident 64 MB RGBA8 textures, one allocation and one release per frame", kRingSize));
     // Eviction is the driver's heuristic, and it moves by more than a percentage
     // between driver versions: the tolerance is wide, the metric is not ignored.
-    noteTrimInterval(context, "hitch.residency_trim");
+    noteTrimInterval(context, "hitch.residency_trim", series);
     record(context.recorder(), "hitch", "hitch.residency_trim.frame_ms", "ms", series.ms,
       framePolicy(context, 10.0, 0.001));
     return true;
@@ -1136,13 +1272,23 @@ float4 main(float4 position : SV_Position) : SV_Target {
   // 16.667 ms slot on a high-resolution timer and a spin, as DXUP's own limiter
   // paces. The metric is the interval between presents, so this measures pacing -
   // the frames that arrive late and the frames that arrive unevenly - and not
-  // throughput. The policy floor is jitter-sized, a quarter of a millisecond, and
-  // deliberately not one display interval: a 16.7 ms floor would also swallow a
-  // frame rate halved from 60 to 30 fps, which is a 16.6 ms difference and has to
-  // be able to fail. The percentage and the frames gate decide.
+  // throughput.
+  //
+  // The frame it paces is the light one, 256 draws into a 1280x720 target, and it
+  // has to be lighter than the slot: the realistic frame the other suites draw is
+  // about 32 ms of 1080p writes, so it would miss the grid on every frame, the
+  // pacer would push the deadline a whole period at a time, and the series would
+  // be whole multiples of 16.667 ms - a frame that got 30% slower would leave the
+  // number the comparison gates exactly where it was. Light, a missed deadline
+  // means the pacer or the present cost moved, which is what the id is for.
+  //
+  // The policy floor is jitter-sized, a quarter of a millisecond, and deliberately
+  // not one display interval: a 16.7 ms floor would also swallow a frame rate
+  // halved from 60 to 30 fps, which is a 16.6 ms difference and has to be able to
+  // fail. The percentage and the frames gate decide.
   bool hitchFrameLimiter(Context& context, std::string& error) {
-    GameFrame frame;
-    if (!createGameFrame(context, frame, error))
+    PacingFrame pacing;
+    if (!createPacingFrame(context, pacing, error))
       return false;
 
     FramePacer pacer;
@@ -1151,7 +1297,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
       // Wait first: the sample then spans the whole slot from the previous
       // present, with the wait inside it where the jitter is.
       pacer.wait();
-      drawGameFrame(context, frame);
+      drawPacingFrame(context, pacing);
       pacer.advance();
     });
     if (!checkSeries(series, "hitch.frame_limiter", error))
@@ -1159,11 +1305,14 @@ float4 main(float4 position : SV_Position) : SV_Target {
     // What paced the series, the resolution it achieved, and how many deadlines
     // it missed: a coarse process has to be visible here rather than folded into
     // the median, and so does a limiter that could not be engaged at all.
+    context.recorder().note("hitch.frame_limiter.work", formatString(
+      "%u draws into %ux%u, light enough that the pacer decides the interval", kPacingDraws, kPacingWidth,
+      kPacingHeight));
     context.recorder().note("hitch.frame_limiter.timer", pacer.pacingDescription());
     context.recorder().noteNumber("hitch.frame_limiter.late_frames", double(pacer.lateFrames()));
     context.recorder().noteNumber("hitch.frame_limiter.skipped_slots", double(pacer.skippedSlots()));
     context.recorder().note("hitch.frame_limiter.limiter", limiterConfigNote());
-    noteTrimInterval(context, "hitch.frame_limiter");
+    noteTrimInterval(context, "hitch.frame_limiter", series);
     record(context.recorder(), "hitch", "hitch.frame_limiter.frame_ms", "ms", series.ms,
       framePolicy(context, 8.0, 0.25));
     return true;
@@ -1199,23 +1348,18 @@ float4 main(float4 position : SV_Position) : SV_Target {
         "compose it and VSync pacing was not measured", series.occluded, series.ms.size());
       return false;
     }
-    noteTrimInterval(context, "hitch.present_mode");
+    noteTrimInterval(context, "hitch.present_mode", series);
     record(context.recorder(), "hitch", "hitch.present_mode.frame_ms", "ms", series.ms,
       framePolicy(context, 4.0, 0.001));
     return true;
   }
 
   void registerHitchSuites(std::vector<Suite>& suites) {
-    // DXUP gates its idle-memory sub-trims on trimIntervalMs(), which it reads
-    // once on first use, so registration - before the device exists and before
-    // any allocation - is the latest point in this file early enough to matter.
-    // The runner owns configuration, so a value it provides is kept and only a
-    // run without one gets the benchmark's interval; every suite records which
-    // was in force and what it was.
-    if (trimIntervalSetting().empty()) {
-      SetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", "500");
-      g_trimIntervalFromBenchmark = !trimIntervalSetting().empty();
-    }
+    // Nothing is configured here. DXUP reads its trim interval through the C
+    // runtime's environment snapshot taken when d3d11.dll loaded, so a variable
+    // this process sets would never reach it: the runner launches the process with
+    // DXUP_TRIM_INTERVAL_MS in its environment, and the suites report the value
+    // that arrived.
     suites.push_back(Suite{ "hitch", "hitch.game_frame", "a realistic 1080p game frame, GPU pipelined",
       &hitchGameFrame });
     suites.push_back(Suite{ "hitch", "hitch.game_frame_gpu", "the same frame, GPU drained every frame",
