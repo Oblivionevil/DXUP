@@ -145,7 +145,7 @@ namespace bench9 {
         { left, top, 0.5f, 1.0f, 0.0f, 0.0f }, { right, top, 0.5f, 1.0f, 1.0f, 0.0f },
         { left, bottom, 0.5f, 1.0f, 0.0f, 1.0f }, { right, bottom, 0.5f, 1.0f, 1.0f, 1.0f },
       };
-      HRESULT hr = device->CreateVertexBuffer(UINT(sizeof(quad)), D3DUSAGE_WRITEONLY, kTexFvf, D3DPOOL_MANAGED,
+      HRESULT hr = device->CreateVertexBuffer(UINT(sizeof(quad)), 0, kTexFvf, D3DPOOL_MANAGED,
         vertices.GetAddressOf(), nullptr);
       if (FAILED(hr)) {
         error = "CreateVertexBuffer(quad) failed: " + bench::formatHResult(hr);
@@ -169,7 +169,7 @@ namespace bench9 {
         { -0.95f, 0.95f, 0.5f, 0.0f, 0.0f }, { -0.85f, 0.95f, 0.5f, 1.0f, 0.0f },
         { -0.95f, 0.75f, 0.5f, 0.0f, 1.0f }, { -0.85f, 0.75f, 0.5f, 1.0f, 1.0f },
       };
-      HRESULT hr = device->CreateVertexBuffer(UINT(sizeof(quad)), D3DUSAGE_WRITEONLY, kWorldFvf, D3DPOOL_MANAGED,
+      HRESULT hr = device->CreateVertexBuffer(UINT(sizeof(quad)), 0, kWorldFvf, D3DPOOL_MANAGED,
         vertices.GetAddressOf(), nullptr);
       if (FAILED(hr)) {
         error = "CreateVertexBuffer(object-space quad) failed: " + bench::formatHResult(hr);
@@ -289,7 +289,7 @@ namespace bench9 {
         { -0.975f, 0.956f, 0.5f, 0.0f, 0.0f }, { -0.875f, 0.956f, 0.5f, 1.0f, 0.0f },
         { -0.975f, 0.778f, 0.5f, 0.0f, 1.0f }, { -0.875f, 0.778f, 0.5f, 1.0f, 1.0f },
       };
-      if (FAILED(hr = device->CreateVertexBuffer(UINT(sizeof(quad)), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED,
+      if (FAILED(hr = device->CreateVertexBuffer(UINT(sizeof(quad)), 0, 0, D3DPOOL_MANAGED,
             setup.vertices.GetAddressOf(), nullptr))) {
         error = "CreateVertexBuffer(shader quad) failed: " + bench::formatHResult(hr);
         return false;
@@ -347,7 +347,11 @@ namespace bench9 {
 
     // The ps_2_0 of the constants suite, reading all eight of its registers.
     std::string pixelConstantsSource() {
-      std::string source = "sampler2D tex0 : register(s0);\nfloat4 tint : register(c0);\n";
+      // SamplerState, not the deprecated sampler2D: the harness compiles with
+      // D3DCOMPILE_ENABLE_STRICTNESS, which rejects sampler2D with X3086 before
+      // the shader can ever run. tex2D works with both, so the ps_2_0 output is
+      // the same.
+      std::string source = "SamplerState tex0 : register(s0);\nfloat4 tint : register(c0);\n";
       for (int i = 0; i < 7; i++)
         source += bench::formatString("float4 q%d : register(c%d);\n", i, i + 1);
       source +=
@@ -377,7 +381,7 @@ VO main(float3 position : POSITION, float2 uv : TEXCOORD0) {
 
     const char* compilePsSource() {
       return R"(
-sampler2D tex0 : register(s0);
+SamplerState tex0 : register(s0);
 float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
 )";
     }
