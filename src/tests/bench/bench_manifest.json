@@ -8,7 +8,8 @@
     "as 'no regression'.",
     "",
     "Ids are stable: bench_compare.py keys baselines on them, so renaming one",
-    "invalidates every stored baseline for it. Add ids, do not rename them."
+    "invalidates every stored baseline for it. Add ids, do not rename them.",
+    "An entry with \"requires\" names what a session must provide for the id to be measurable. \"composited-window\" means the desktop must compose a presented window: on a headless or remote session a present does no work, so those ids are reported as skipped with a reason and the coverage gate relaxes exactly them, by name."
   ],
   "platforms": [
     "native",
@@ -192,6 +193,9 @@
           "why": "Present itself, with the frame paced to the GPU: the cost a translation layer adds outside the draw stream, and where flip-model versus blt-model shows.",
           "metrics": [
             "gpu.present.ms_per_frame"
+          ],
+          "requires": [
+            "composited-window"
           ]
         }
       ],
@@ -248,6 +252,9 @@
           "why": "The same frame with sync and flip-model present, so a change that improves the immediate path by breaking the VSync path is caught.",
           "metrics": [
             "hitch.present_mode.frame_ms"
+          ],
+          "requires": [
+            "composited-window"
           ]
         }
       ],
@@ -266,7 +273,7 @@
         },
         {
           "id": "translate.d3d9_stateblock",
-          "why": "State blocks captured and applied, the D3D9 idiom for switching draw state: DXUP must replay every captured state without re-validating the world.",
+          "why": "State blocks applied, the Direct3D 9 idiom for switching draw state: DXUP must replay every captured state without re-validating the world. Only Apply() is timed - a game captures once at load and applies per object, so a D3DSBT_ALL Capture in the timed region would measure work no frame does.",
           "metrics": [
             "translate.d3d9_stateblock.ms_per_apply"
           ]
@@ -353,6 +360,9 @@
           "why": "Present on this driver with the modes DXUP offers (immediate, VSync, frame-limited): which mode a given driver makes cheap is not the same on NVIDIA and AMD.",
           "metrics": [
             "vendor.present_model.ms_per_present"
+          ],
+          "requires": [
+            "composited-window"
           ]
         },
         {
