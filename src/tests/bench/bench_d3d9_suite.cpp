@@ -10,6 +10,18 @@
 // drained after each sample. Both are what a Direct3D 9 game itself can see:
 // a stall in a translation layer shows up as either.
 //
+// Five ids below measure different work than they did in the first version of
+// this file, so a result recorded before that change is not a baseline for them:
+// translate.d3d9_fvf draws an object-space (D3DFVF_XYZ) stream through world,
+// view and projection instead of a pre-transformed one whose world change was
+// inert; translate.d3d9_stateblock times Apply alone, with the D3DSBT_ALL
+// capture moved out of the timed region; translate.d3d9_mipchain draws a
+// 16x16-pixel quad with a linear mip filter, so the levels past the first are
+// sampled, where it drew a 64x64 quad with no mip filtering; and
+// translate.d3d9_swapchain presents to a shown, composed window, while
+// translate.d3d8_fvf presents inside the timed body every 4096 draws rather
+// than once after all of them.
+//
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_d3d9_common.h"
 
@@ -194,9 +206,10 @@ namespace bench9 {
 
     // Everything the fixed-function suites bind, plus every stage 0 state they
     // draw against, built once per suite so a sample times only its own calls.
-    // The stage state is set here rather than inherited: resetState() resets the
-    // operations only, and a suite that changed an argument before this one
-    // would otherwise decide whether the texture below is sampled at all.
+    // The stage arguments are set here rather than inherited from the suite
+    // before: one that draws the diffuse channel must not decide whether the
+    // texture below is sampled at all, and a suite must report the same number
+    // whichever suites ran ahead of it.
     bool createFixedFunctionSetup(Context& context, FixedFunctionSetup& setup, std::string& error) {
       IDirect3DDevice9* device = context.device();
       if (!createQuadBuffer(device, kQuadLeft, kQuadTop, kQuadRight, kQuadBottom, setup.vertices, error)
@@ -625,12 +638,18 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // translate.d3d9_stateblock
   //
   // State blocks: the Direct3D 9 idiom for a material, captured once at load
-  // time and applied per object. A D3DSBT_ALL capture walks the whole device
-  // state, so it belongs outside the timed region - applying is what a game does
-  // thousands of times a frame, and applying one replays every captured state
-  // through the front end, which is where a translation that re-validates each
-  // state separately pays where it should not. Two sets are captured and
-  // alternated, as a game switches between two materials.
+  // time and applied per object. Capture is outside the timed region on
+  // purpose: a D3DSBT_ALL capture walks the whole device state, which a game
+  // does once when it loads a material set, while Apply is what it does per
+  // object, and one number covering both would attribute neither. Applying
+  // replays every captured state through the front end, which is where a
+  // translation that re-validates each state separately pays where it should
+  // not. Two sets are captured and alternated, as a game switching between two
+  // materials does.
+  //
+  // This is the only suite of the group whose timed region holds no draw, so its
+  // number is not comparable with one that does: a translation that defers
+  // state validation to draw time pays it there and not here.
   bool translateD3d9StateBlock(Context& context, std::string& error) {
     FixedFunctionSetup setup;
     if (!createFixedFunctionSetup(context, setup, error))
@@ -1015,8 +1034,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   //
   // The drain is the suite's own: Direct3D 8 has no query to wait on, and the
   // benchmark's waitGpu() issues its event query on the Direct3D 9 device, so a
-  // present every kPresentEvery draws is what keeps a sample from inheriting
-  // the queue of the one before it.
+  // present every kPresentEvery draws is what drains this queue. The iteration
+  // count is five whole intervals, so a sample's last draw is one of them.
   bool translateD3d8Fvf(Context& context, std::string& error) {
     HMODULE module = LoadLibraryA("d3d8.dll");
     if (!module) {
@@ -1112,8 +1131,9 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     device->SetTextureStageState(0, D3DTEXTURESTAGESTATETYPE(D3DTSS8_MAGFILTER), D3DTEXF_POINT);
     device->SetTextureStageState(0, D3DTEXTURESTAGESTATETYPE(D3DTSS8_MIPFILTER), D3DTEXF_NONE);
 
-    constexpr unsigned kIterations = 20000;
     constexpr unsigned kPresentEvery = 4096;
+    // Five whole drain intervals, so a sample ends on a present of its own.
+    constexpr unsigned kIterations = 5 * kPresentEvery;
     ApiFailure failure;
     const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
       [&](unsigned i) {
@@ -1136,12 +1156,15 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
           failure.observe(call, "IDirect3DDevice8::DrawPrimitive");
           return;
         }
-        // One present every 4096 draws: a queue depth a game's frame reaches,
-        // a drain five or so times per sample, and one present per 4096 draws
-        // in the number below instead of one per draw. A present that fails
-        // stops the drain, so it fails the suite and cannot pass as a cheaper
-        // sample.
-        if ((i & (kPresentEvery - 1)) == (kPresentEvery - 1)) {
+        // One present every 4096 draws, and one on a sample's first draw: the
+        // queue is drained by nothing else, since cpuMsPerIteration drains the
+        // Direct3D 9 device and Direct3D 8 has no query. The count is five whole
+        // intervals, so a sample ends on its own drain; the first draw's present
+        // covers the tail a sample leaves when the harness grows the count past
+        // a whole interval, so no sample starts on more than one interval of
+        // queued work. A present per 4096 draws is also what keeps the present
+        // itself out of a per-draw number measured in microseconds.
+        if (i == 0 || (i & (kPresentEvery - 1)) == (kPresentEvery - 1)) {
           if (FAILED(call = device->Present(nullptr, nullptr, nullptr, nullptr)))
             failure.observe(call, "IDirect3DDevice8::Present");
         }
