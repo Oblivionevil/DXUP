@@ -156,7 +156,11 @@ namespace bench9 {
         LARGE_INTEGER now = {};
         QueryPerformanceCounter(&now);
         series.ms.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
-        previous = now;
+        // The window is serviced between frames, never inside a measured
+        // interval: a shown window on a thread that never pumps is what the
+        // shell calls "not responding" and then stops composing.
+        pumpMessages();
+        QueryPerformanceCounter(&previous);
       }
       waitGpu();
       return series;
@@ -173,6 +177,9 @@ namespace bench9 {
     bool presentVisible() const { return m_presentVisible; }
 
   private:
+    // Drains this thread's message queue so a shown window stays alive.
+    void pumpMessages();
+
     // Counts what a present actually did: a failure means the frame never
     // reached the display, so its time must not be reported as one.
     void notePresent(FrameSeries& series, HRESULT hr) const {

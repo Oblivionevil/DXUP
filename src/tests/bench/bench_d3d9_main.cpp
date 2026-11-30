@@ -183,6 +183,18 @@ namespace bench9 {
     m_presentVisible = visible;
   }
 
+  void Context::pumpMessages() {
+    if (!m_window)
+      return;
+    MSG message = {};
+    while (PeekMessageA(&message, m_window, 0, 0, PM_REMOVE)) {
+      if (message.message == WM_QUIT)
+        break;
+      TranslateMessage(&message);
+      DispatchMessageA(&message);
+    }
+  }
+
   void Context::waitGpu() {
     if (!m_device)
       return;
@@ -202,8 +214,19 @@ namespace bench9 {
       return;
     for (DWORD stage = 0; stage < 8; stage++) {
       m_device->SetTexture(stage, nullptr);
+      // The stage arguments, not only the operation: a suite that points them
+      // at the diffuse channel would otherwise change what the next suite's
+      // texture stage reads, and the same suite would then report a different
+      // number depending on which suites ran before it.
+      m_device->SetTextureStageState(stage, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+      m_device->SetTextureStageState(stage, D3DTSS_COLORARG2, D3DTA_CURRENT);
+      m_device->SetTextureStageState(stage, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+      m_device->SetTextureStageState(stage, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
       m_device->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
       m_device->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+      m_device->SetSamplerState(stage, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+      m_device->SetSamplerState(stage, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+      m_device->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
       m_device->SetTextureStageState(stage, D3DTSS_COLOROP, stage == 0 ? D3DTOP_MODULATE : D3DTOP_DISABLE);
     }
     m_device->SetVertexShader(nullptr);
@@ -215,6 +238,13 @@ namespace bench9 {
     m_device->SetRenderState(D3DRS_LIGHTING, FALSE);
     m_device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     m_device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    // Identity view and projection, so an object-space suite starts from the
+    // transforms the runtime itself starts from.
+    D3DMATRIX identity = {};
+    identity._11 = identity._22 = identity._33 = identity._44 = 1.0f;
+    m_device->SetTransform(D3DTS_VIEW, &identity);
+    m_device->SetTransform(D3DTS_PROJECTION, &identity);
+    m_device->SetTransform(D3DTS_WORLD, &identity);
     D3DVIEWPORT9 viewport = { 0, 0, m_width, m_height, 0.0f, 1.0f };
     m_device->SetViewport(&viewport);
   }

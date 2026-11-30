@@ -269,6 +269,18 @@ namespace bench {
     m_presentVisible = visible;
   }
 
+  void Context::pumpMessages() {
+    if (!m_window)
+      return;
+    MSG message = {};
+    while (PeekMessageA(&message, m_window, 0, 0, PM_REMOVE)) {
+      if (message.message == WM_QUIT)
+        break;
+      TranslateMessage(&message);
+      DispatchMessageA(&message);
+    }
+  }
+
   bool Context::createColorTarget(UINT width, UINT height, DXGI_FORMAT format, UINT bindFlags, Target& target,
                                   std::string& error) {
     target = Target();
