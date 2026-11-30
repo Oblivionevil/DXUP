@@ -260,6 +260,15 @@ namespace bench {
     return m_swapChain ? m_swapChain->Present(syncInterval, flags) : E_FAIL;
   }
 
+  void Context::setPresentVisible(bool visible) {
+    if (!m_window)
+      return;
+    // SW_SHOWNOACTIVATE: a present is only paced to the display for a window
+    // the desktop composes, and a benchmark must not steal focus to get one.
+    ShowWindow(m_window, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    m_presentVisible = visible;
+  }
+
   bool Context::createColorTarget(UINT width, UINT height, DXGI_FORMAT format, UINT bindFlags, Target& target,
                                   std::string& error) {
     target = Target();

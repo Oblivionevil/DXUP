@@ -234,6 +234,26 @@ VSOutput main(uint vertexId : SV_VertexID) {
     // present (occluded window) from a slow one.
     HRESULT present(unsigned syncInterval, unsigned flags);
 
+    // The swap chain, for a suite that has to describe or check it (swap
+    // effect, tearing, buffer count) instead of assuming how it was created.
+    IDXGISwapChain* swapChain() const { return m_swapChain.Get(); }
+
+    // Shows the window without activating it, or hides it again.
+    //
+    // A present that waits for the display only waits for a window the desktop
+    // composes. Hidden, DXGI answers at once with DXGI_STATUS_OCCLUDED instead
+    // of pacing to a vblank, so a VSync-path or Present-cost benchmark must
+    // show the window first - otherwise it measures the submit and calls it a
+    // frame.
+    void setPresentVisible(bool visible);
+    bool presentVisible() const { return m_presentVisible; }
+
+    // "hardware" or "warp". A software adapter runs a 4K burst three orders of
+    // magnitude slower, so a GPU-bound suite skips itself there instead of
+    // taking the run hostage.
+    const std::string& driverType() const { return m_driverName; }
+    bool isWarp() const { return m_driverName == "warp"; }
+
     // ----- resource creation ------------------------------------------------
     bool createColorTarget(UINT width, UINT height, DXGI_FORMAT format, UINT bindFlags,
                            Target& target, std::string& error);
@@ -358,11 +378,40 @@ VSOutput main(uint vertexId : SV_VertexID) {
     // stutter and pacing show up.
     template <typename Frame>
     std::vector<double> frameTimesMs(unsigned frames, unsigned warmupFrames, unsigned drainEvery, Frame&& frame) {
-      std::vector<double> result;
-      result.reserve(frames);
+      return frameSeriesMs(frames, warmupFrames, drainEvery, 0, std::forward<Frame>(frame)).ms;
+    }
+
+    // A frame series, and what happened to its presents.
+    //
+    // The timings alone are not a measurement: a present that starts failing
+    // mid-series (device removed, window occluded) turns every later frame into
+    // a cheap one, and the suite would report a faster run. A suite that gates
+    // on a frame series must therefore look at presentFailures and occluded and
+    // fail or skip, rather than record whatever came back.
+    struct FrameSeries {
+      std::vector<double> ms;
+      // Presents that returned a failure code, and presents the desktop did
+      // not compose (DXGI_STATUS_OCCLUDED): both mean the frame was not shown.
+      unsigned presentFailures = 0;
+      unsigned occluded = 0;
+      HRESULT firstFailure = S_OK;
+      bool anyTimed() const { return !ms.empty(); }
+      // A present the desktop ignored did no work, so a series where every
+      // frame was occluded measures the submit path and nothing else.
+      bool allOccluded() const { return !ms.empty() && occluded >= ms.size(); }
+    };
+
+    // Per-frame times in milliseconds with the present mode spelled out:
+    // syncInterval 1 waits for the display (see setPresentVisible, without
+    // which DXGI answers at once), 0 presents immediately.
+    template <typename Frame>
+    FrameSeries frameSeriesMs(unsigned frames, unsigned warmupFrames, unsigned drainEvery, unsigned syncInterval,
+                              Frame&& frame) {
+      FrameSeries series;
+      series.ms.reserve(frames);
       for (unsigned i = 0; i < warmupFrames; i++) {
         frame(i);
-        present(0, 0);
+        notePresent(series, present(syncInterval, 0));
         if (drainEvery == 1)
           waitGpu();
       }
@@ -372,19 +421,32 @@ VSOutput main(uint vertexId : SV_VertexID) {
       QueryPerformanceCounter(&previous);
       for (unsigned i = 0; i < frames; i++) {
         frame(i);
-        present(0, 0);
+        notePresent(series, present(syncInterval, 0));
         if (drainEvery && (i % drainEvery) == (drainEvery - 1))
           waitGpu();
         LARGE_INTEGER now = {};
         QueryPerformanceCounter(&now);
-        result.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
+        series.ms.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
         previous = now;
       }
       waitGpu();
-      return result;
+      return series;
     }
 
   private:
+    // Counts what a present actually did. A failure or an occluded present
+    // means the frame never reached the display, so the suite must not report
+    // its time as one.
+    void notePresent(FrameSeries& series, HRESULT hr) const {
+      if (FAILED(hr)) {
+        series.presentFailures++;
+        if (series.firstFailure == S_OK)
+          series.firstFailure = hr;
+      } else if (hr == DXGI_STATUS_OCCLUDED) {
+        series.occluded++;
+      }
+    }
+
     bool createWindow(std::string& error);
     bool createDeviceAndSwapChain(std::string& error);
     AdapterInfo queryAdapterInfo() const;
@@ -411,6 +473,7 @@ VSOutput main(uint vertexId : SV_VertexID) {
     UINT m_height = 720;
     D3D_FEATURE_LEVEL m_featureLevel = D3D_FEATURE_LEVEL_11_0;
     std::string m_driverName;
+    bool m_presentVisible = false;
   };
 
   // Records a sample set: the summary line a human reads and the JSON line the
