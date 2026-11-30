@@ -17,6 +17,9 @@
 
 namespace bench9 {
 
+  // bench_common.h's smart pointer, in the namespace the suites below use.
+  using bench::ComPtr;
+
   namespace {
 
     // ---- Vertex formats the fixed-function suites draw ----
@@ -37,8 +40,17 @@ namespace bench9 {
       float u, v;
     };
 
+    // An object-space vertex: Direct3D 9 applies world, view and projection to
+    // a D3DFVF_XYZ stream and to no other, so this is the stream whose draw
+    // goes through the fixed-function vertex processing itself.
+    struct WorldVertex {
+      float x, y, z;
+      float u, v;
+    };
+
     constexpr DWORD kTexFvf = D3DFVF_XYZRHW | D3DFVF_TEX1;
     constexpr DWORD kColorTexFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+    constexpr DWORD kWorldFvf = D3DFVF_XYZ | D3DFVF_TEX1;
 
     // Where the per-draw suites cover the back buffer: real geometry on the
     // back buffer, 64x64 pixels of it, so a sample is the translation's CPU
@@ -137,7 +149,31 @@ namespace bench9 {
       return true;
     }
 
-    // The two triangles over that quad.
+    // The quad the transform suite draws, in object space. The identity view and
+    // projection leave those coordinates in clip space, so the world matrix is
+    // the only transform between the stream and the back buffer.
+    bool createWorldQuad(IDirect3DDevice9* device, ComPtr<IDirect3DVertexBuffer9>& vertices, std::string& error) {
+      const WorldVertex quad[4] = {
+        { -0.95f, 0.95f, 0.5f, 0.0f, 0.0f }, { -0.85f, 0.95f, 0.5f, 1.0f, 0.0f },
+        { -0.95f, 0.75f, 0.5f, 0.0f, 1.0f }, { -0.85f, 0.75f, 0.5f, 1.0f, 1.0f },
+      };
+      HRESULT hr = device->CreateVertexBuffer(UINT(sizeof(quad)), D3DUSAGE_WRITEONLY, kWorldFvf, D3DPOOL_MANAGED,
+        vertices.GetAddressOf(), nullptr);
+      if (FAILED(hr)) {
+        error = "CreateVertexBuffer(object-space quad) failed: " + bench::formatHResult(hr);
+        return false;
+      }
+      void* data = nullptr;
+      if (FAILED(hr = vertices->Lock(0, 0, &data, 0))) {
+        error = "Lock(object-space quad) failed: " + bench::formatHResult(hr);
+        return false;
+      }
+      std::memcpy(data, quad, sizeof(quad));
+      vertices->Unlock();
+      return true;
+    }
+
+    // The two triangles over a quad.
     bool createQuadIndices(IDirect3DDevice9* device, ComPtr<IDirect3DIndexBuffer9>& indices, std::string& error) {
       const WORD triangles[6] = { 0, 1, 2, 2, 1, 3 };
       HRESULT hr = device->CreateIndexBuffer(UINT(sizeof(triangles)), D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
@@ -156,8 +192,11 @@ namespace bench9 {
       return true;
     }
 
-    // Everything the fixed-function suites bind, plus the render state they
+    // Everything the fixed-function suites bind, plus every stage 0 state they
     // draw against, built once per suite so a sample times only its own calls.
+    // The stage state is set here rather than inherited: resetState() resets the
+    // operations only, and a suite that changed an argument before this one
+    // would otherwise decide whether the texture below is sampled at all.
     bool createFixedFunctionSetup(Context& context, FixedFunctionSetup& setup, std::string& error) {
       IDirect3DDevice9* device = context.device();
       if (!createQuadBuffer(device, kQuadLeft, kQuadTop, kQuadRight, kQuadBottom, setup.vertices, error)
@@ -167,14 +206,16 @@ namespace bench9 {
         return false;
 
       // Two world transforms, picked per draw: a state change between draws is
-      // what a game's scene graph is made of, and what may not be hoisted.
+      // what a game's scene graph is made of, and what may not be hoisted. The
+      // second moves the quad a twentieth of the back buffer along x, which the
+      // transform suite still draws on screen.
       for (int i = 0; i < 2; i++) {
         std::memset(&setup.world[i], 0, sizeof(D3DMATRIX));
         setup.world[i]._11 = 1.0f;
         setup.world[i]._22 = 1.0f;
         setup.world[i]._33 = 1.0f;
         setup.world[i]._44 = 1.0f;
-        setup.world[i]._41 = i ? 8.0f : 0.0f;
+        setup.world[i]._41 = i ? 0.05f : 0.0f;
       }
 
       device->SetRenderState(D3DRS_LIGHTING, FALSE);
@@ -193,7 +234,11 @@ namespace bench9 {
         device->SetSamplerState(index, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
         device->SetSamplerState(index, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
         device->SetTextureStageState(index, D3DTSS_COLOROP, stage == 0 ? D3DTOP_MODULATE : D3DTOP_DISABLE);
+        device->SetTextureStageState(index, D3DTSS_COLORARG1, stage == 0 ? D3DTA_TEXTURE : D3DTA_CURRENT);
+        device->SetTextureStageState(index, D3DTSS_COLORARG2, D3DTA_CURRENT);
         device->SetTextureStageState(index, D3DTSS_ALPHAOP, stage == 0 ? D3DTOP_MODULATE : D3DTOP_DISABLE);
+        device->SetTextureStageState(index, D3DTSS_ALPHAARG1, stage == 0 ? D3DTA_TEXTURE : D3DTA_CURRENT);
+        device->SetTextureStageState(index, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
       }
       return true;
     }
@@ -380,22 +425,37 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   //
   // Fixed-function vertex processing: SetFVF and an FVF draw with no vertex or
   // pixel shader bound. Direct3D 12 has no fixed-function pipeline, so DXUP
-  // generates the shaders and the pipeline per FVF and per render state that
-  // folds into them, and looks them up per draw. Another texture every draw
-  // and another world transform every sixteen keep the translation from
-  // treating the sample as one unchanging state: a game pays the lookup
-  // thousands of times a frame and the creation once.
+  // generates the vertex and pixel shaders for the FVF and the render state
+  // that folds into them, looks the pipeline up and uploads the transform
+  // constants the generated shader reads, per draw. A game pays that thousands
+  // of times a frame and the shader creation once.
+  //
+  // The stream is object space (D3DFVF_XYZ): Direct3D 9 applies world, view and
+  // projection only to a transformed stream, so a pre-transformed FVF would
+  // bypass the vertex processing this metric names and leave the world change
+  // below inert. View and projection are the identity, which leaves the object
+  // coordinates in clip space and the world transform's translation visible on
+  // the back buffer.
   bool translateD3d9Fvf(Context& context, std::string& error) {
     FixedFunctionSetup setup;
     if (!createFixedFunctionSetup(context, setup, error))
       return false;
     IDirect3DDevice9* device = context.device();
-    bindFixedFunctionQuad(device, setup);
+    if (!createWorldQuad(device, setup.vertices, error))
+      return false;
+    device->SetFVF(kWorldFvf);
+    device->SetStreamSource(0, setup.vertices.Get(), 0, UINT(sizeof(WorldVertex)));
+    device->SetIndices(setup.indices.Get());
+    device->SetTransform(D3DTS_VIEW, &setup.world[0]);
+    device->SetTransform(D3DTS_PROJECTION, &setup.world[0]);
+    device->SetTransform(D3DTS_WORLD, &setup.world[0]);
     constexpr unsigned kIterations = 20000;
     ApiFailure failure;
     double cycles = 0.0;
     const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
       [&](unsigned i) {
+        // Every sixteen draws another world transform: the state a translation
+        // may not treat as constant for the whole sample.
         if ((i & 15) == 0) {
           const HRESULT transformed = device->SetTransform(D3DTS_WORLD, &setup.world[(i >> 4) & 1]);
           if (FAILED(transformed)) {
@@ -498,8 +558,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     }
     const std::string vertexSource = vertexConstantsSource();
     const std::string pixelSource = pixelConstantsSource();
-    bench::ComPtr<ID3DBlob> vertexBytecode;
-    bench::ComPtr<ID3DBlob> pixelBytecode;
+    ComPtr<ID3DBlob> vertexBytecode;
+    ComPtr<ID3DBlob> pixelBytecode;
     if (!compiler.compile(vertexSource.c_str(), "main", "vs_2_0", vertexBytecode, error)
      || !compiler.compile(pixelSource.c_str(), "main", "ps_2_0", pixelBytecode, error))
       return false;
@@ -564,21 +624,28 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // ---------------------------------------------------------------------------
   // translate.d3d9_stateblock
   //
-  // State blocks: the Direct3D 9 idiom for a material, captured at load time
-  // and applied per object. Applying one replays every captured state through
-  // the front end, which is where a translation that re-validates each state
-  // separately pays where it should not. The block is captured again after
-  // each apply, as a game switching between two state sets does.
+  // State blocks: the Direct3D 9 idiom for a material, captured once at load
+  // time and applied per object. A D3DSBT_ALL capture walks the whole device
+  // state, so it belongs outside the timed region - applying is what a game does
+  // thousands of times a frame, and applying one replays every captured state
+  // through the front end, which is where a translation that re-validates each
+  // state separately pays where it should not. Two sets are captured and
+  // alternated, as a game switches between two materials.
   bool translateD3d9StateBlock(Context& context, std::string& error) {
     FixedFunctionSetup setup;
     if (!createFixedFunctionSetup(context, setup, error))
       return false;
     IDirect3DDevice9* device = context.device();
-    // The state a game captures: a stream, an FVF, a texture, a transform and
-    // blended rendering.
+    // The state both sets share: the stream, the FVF and the two triangles.
     device->SetFVF(kTexFvf);
     device->SetStreamSource(0, setup.vertices.Get(), 0, UINT(sizeof(TlTexVertex)));
     device->SetIndices(setup.indices.Get());
+
+    // The two sets the series alternates, captured here and applied there.
+    ComPtr<IDirect3DStateBlock9> blended;
+    ComPtr<IDirect3DStateBlock9> opaque;
+
+    // The first set: blended, the first texture and the first world transform.
     device->SetTexture(0, setup.first.Get());
     device->SetTransform(D3DTS_WORLD, &setup.world[0]);
     device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -586,30 +653,40 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-
-    ComPtr<IDirect3DStateBlock9> block;
-    HRESULT hr = device->CreateStateBlock(D3DSBT_ALL, block.GetAddressOf());
+    HRESULT hr = device->CreateStateBlock(D3DSBT_ALL, blended.GetAddressOf());
     if (FAILED(hr)) {
       error = "CreateStateBlock(D3DSBT_ALL) failed: " + bench::formatHResult(hr);
       return false;
     }
-    if (FAILED(hr = block->Capture())) {
+    if (FAILED(hr = blended->Capture())) {
       error = "IDirect3DStateBlock9::Capture failed: " + bench::formatHResult(hr);
       return false;
     }
+
+    // The second set: opaque, the other texture, the other transform and a
+    // stage that passes the texture through.
+    device->SetTexture(0, setup.second.Get());
+    device->SetTransform(D3DTS_WORLD, &setup.world[1]);
+    device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    if (FAILED(hr = device->CreateStateBlock(D3DSBT_ALL, opaque.GetAddressOf()))) {
+      error = "CreateStateBlock(D3DSBT_ALL) failed: " + bench::formatHResult(hr);
+      return false;
+    }
+    if (FAILED(hr = opaque->Capture())) {
+      error = "IDirect3DStateBlock9::Capture failed: " + bench::formatHResult(hr);
+      return false;
+    }
+
     constexpr unsigned kIterations = 5000;
     ApiFailure failure;
     const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
-      [&](unsigned) {
-        HRESULT call = block->Apply();
-        if (FAILED(call)) {
-          failure.observe(call, "IDirect3DStateBlock9::Apply");
-          return;
-        }
-        // The other set the game would switch back to, captured from the state
-        // this apply left behind.
-        if (FAILED(call = block->Capture()))
-          failure.observe(call, "IDirect3DStateBlock9::Capture");
+      [&](unsigned i) {
+        IDirect3DStateBlock9* block = (i & 1) ? opaque.Get() : blended.Get();
+        const HRESULT applied = block->Apply();
+        if (FAILED(applied))
+          failure.observe(applied, "IDirect3DStateBlock9::Apply");
       });
     if (failure.failed) {
       failure.describe(error);
@@ -640,8 +717,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
         bench::formatHResult(hr).c_str());
       return false;
     }
-    // A diffuse triangle with no texture: the vertex colours are what the
-    // stage passes through.
+    // A diffuse triangle with no texture: this suite's stage state is its own,
+    // and every suite that binds a texture sets the arguments it samples with.
     device->SetFVF(kColorTexFvf);
     device->SetStreamSource(0, buffer.Get(), 0, UINT(sizeof(TlVertex)));
     device->SetTexture(0, nullptr);
@@ -650,8 +727,10 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
     device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
     device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
     device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
     constexpr unsigned kIterations = 5000;
     ApiFailure failure;
@@ -695,12 +774,22 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // Direct3D 12 pool keeps the copy the runtime may evict, so every level, its
   // upload and its residency are the translation's work. Streaming games
   // create textures inside the frame, which is where this cost is felt.
+  //
+  // The draw is minified on purpose: 16x16 pixels of back buffer from a 512x512
+  // texture is a 32:1 reduction, so the linear mip filter reads the levels
+  // around 5 of the ten the texture has. A quad the texture's own size would
+  // sample level 0 and prove nothing about the other nine.
   bool translateD3d9Mipchain(Context& context, std::string& error) {
     constexpr UINT kSize = 512;
+    constexpr float kMinified = 16.0f;
     FixedFunctionSetup setup;
     if (!createFixedFunctionSetup(context, setup, error))
       return false;
     IDirect3DDevice9* device = context.device();
+    if (!createQuadBuffer(device, kQuadLeft, kQuadTop, kQuadLeft + kMinified, kQuadTop + kMinified,
+          setup.vertices, error))
+      return false;
+    device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
     bindFixedFunctionQuad(device, setup);
     constexpr unsigned kIterations = 128;
     ApiFailure failure;
@@ -747,8 +836,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
       error = "SKIP: no D3D shader compiler";
       return false;
     }
-    bench::ComPtr<ID3DBlob> vertexBytecode;
-    bench::ComPtr<ID3DBlob> pixelBytecode;
+    ComPtr<ID3DBlob> vertexBytecode;
+    ComPtr<ID3DBlob> pixelBytecode;
     if (!compiler.compile(compileVsSource(), "main", "vs_2_0", vertexBytecode, error)
      || !compiler.compile(compilePsSource(), "main", "ps_2_0", pixelBytecode, error))
       return false;
@@ -864,6 +953,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // not the queue depth of the frames before it. The series is a frame-time
   // distribution, so a comparison gates the 1% low too: no change may trade a
   // better median for worse stutter.
+  //
+  // The window is shown for the series (without taking the focus) and hidden
+  // again after it: a Direct3D 9 present is only paced to the display of a
+  // window the desktop composes, and a present that failed did not put a frame
+  // anywhere - its time is not a frame time, so a series with a failure fails
+  // the suite rather than reporting the faster frames of a lost device.
   bool translateD3d9Swapchain(Context& context, std::string& error) {
     IDirect3DDevice9* device = context.device();
     FixedFunctionSetup setup;
@@ -880,17 +975,11 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     device->SetTexture(0, setup.first.Get());
     device->SetTransform(D3DTS_WORLD, &setup.world[0]);
 
-    // A present that never succeeds would make every sample a measurement of a
-    // failed call, so the path is proven once before the series.
-    const HRESULT present = context.present();
-    if (FAILED(present)) {
-      error = "IDirect3DDevice9::Present failed: " + bench::formatHResult(present);
-      return false;
-    }
     constexpr unsigned kFrames = 240;
     constexpr unsigned kWarmupFrames = 40;
     ApiFailure failure;
-    const std::vector<double> samples = context.frameTimesMs(kFrames, kWarmupFrames, 1u, [&](unsigned) {
+    context.setPresentVisible(true);
+    const Context::FrameSeries series = context.frameSeriesMs(kFrames, kWarmupFrames, 1u, [&](unsigned) {
       HRESULT call = device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff102030u, 1.0f, 0);
       if (FAILED(call)) {
         failure.observe(call, "IDirect3DDevice9::Clear");
@@ -899,11 +988,17 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
       if (FAILED(call = device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2)))
         failure.observe(call, "DrawIndexedPrimitive");
     });
+    context.setPresentVisible(false);
     if (failure.failed) {
       failure.describe(error);
       return false;
     }
-    bench::record(context.recorder(), "translate", "translate.d3d9_swapchain.ms_per_frame", "ms", samples,
+    if (series.presentFailures != 0) {
+      error = bench::formatString("%u of %u presents failed, the first with %s", series.presentFailures,
+        kFrames + kWarmupFrames, bench::formatHResult(series.firstFailure).c_str());
+      return false;
+    }
+    bench::record(context.recorder(), "translate", "translate.d3d9_swapchain.ms_per_frame", "ms", series.ms,
       bench::MetricPolicy{ true, 4.0, 0.0, true });
     return true;
   }
@@ -917,6 +1012,11 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // Direct3D 8 draw arrives at Direct3D 9 and then at Direct3D 12, so its cost
   // is not the sum of the two layers': an optimization for either one can
   // regress this.
+  //
+  // The drain is the suite's own: Direct3D 8 has no query to wait on, and the
+  // benchmark's waitGpu() issues its event query on the Direct3D 9 device, so a
+  // present every kPresentEvery draws is what keeps a sample from inheriting
+  // the queue of the one before it.
   bool translateD3d8Fvf(Context& context, std::string& error) {
     HMODULE module = LoadLibraryA("d3d8.dll");
     if (!module) {
@@ -1013,9 +1113,10 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     device->SetTextureStageState(0, D3DTEXTURESTAGESTATETYPE(D3DTSS8_MIPFILTER), D3DTEXF_NONE);
 
     constexpr unsigned kIterations = 20000;
+    constexpr unsigned kPresentEvery = 4096;
     ApiFailure failure;
     const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
-      [&](unsigned) {
+      [&](unsigned i) {
         // The four calls a Direct3D 8 fixed-function draw costs: the FVF as the
         // vertex-shader handle, the stream, the texture, the draw.
         HRESULT call = device->SetVertexShader(kColorTexFvf);
@@ -1031,12 +1132,24 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
           failure.observe(call, "IDirect3DDevice8::SetTexture");
           return;
         }
-        if (FAILED(call = device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2)))
+        if (FAILED(call = device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2))) {
           failure.observe(call, "IDirect3DDevice8::DrawPrimitive");
+          return;
+        }
+        // One present every 4096 draws: a queue depth a game's frame reaches,
+        // a drain five or so times per sample, and one present per 4096 draws
+        // in the number below instead of one per draw. A present that fails
+        // stops the drain, so it fails the suite and cannot pass as a cheaper
+        // sample.
+        if ((i & (kPresentEvery - 1)) == (kPresentEvery - 1)) {
+          if (FAILED(call = device->Present(nullptr, nullptr, nullptr, nullptr)))
+            failure.observe(call, "IDirect3DDevice8::Present");
+        }
       });
-    // Direct3D 8 has no event query to wait on: a present is its only drain,
-    // made once so nothing this suite submitted is left for the next one.
-    device->Present(nullptr, nullptr, nullptr, nullptr);
+    // Whatever the last present did not cover, so nothing this suite submitted
+    // is left for the next one.
+    if (FAILED(hr = device->Present(nullptr, nullptr, nullptr, nullptr)))
+      failure.observe(hr, "IDirect3DDevice8::Present");
     device.reset();
     if (failure.failed) {
       failure.describe(error);
@@ -1054,7 +1167,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
       &translateD3d9TextureStage });
     suites.push_back(Suite{ "translate.d3d9_constants", "200 vertex and 32 pixel shader floats set per draw",
       &translateD3d9Constants });
-    suites.push_back(Suite{ "translate.d3d9_stateblock", "state block applied and captured again",
+    suites.push_back(Suite{ "translate.d3d9_stateblock", "two state blocks applied, alternating",
       &translateD3d9StateBlock });
     suites.push_back(Suite{ "translate.d3d9_lock_unlock", "64 KB dynamic vertex buffer locked, written, drawn",
       &translateD3d9LockUnlock });
