@@ -9,7 +9,8 @@
     "",
     "Ids are stable: bench_compare.py keys baselines on them, so renaming one",
     "invalidates every stored baseline for it. Add ids, do not rename them.",
-    "An entry with \"requires\" names what a session must provide for the id to be measurable. \"composited-window\" means the desktop must compose a presented window: on a headless or remote session a present does no work, so those ids are reported as skipped with a reason and the coverage gate relaxes exactly them, by name."
+    "An entry with \"requires\" names what a session must provide for the id to be measurable. \"composited-window\" means the desktop must compose a presented window: on a headless or remote session a present does no work, so those ids are reported as skipped with a reason and the coverage gate relaxes exactly them, by name.",
+    "\"hardware-adapter\" means the id needs a real GPU: a software adapter streams the same bytes through WARP, which is minutes rather than milliseconds, so those ids skip there instead of taking the run hostage."
   ],
   "platforms": [
     "native",
@@ -116,6 +117,9 @@
           "why": "Full-screen passes at 4K writing and reading real formats: the bandwidth ceiling every other GPU metric is relative to.",
           "metrics": [
             "gpu.bandwidth.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
           ]
         },
         {
@@ -123,6 +127,9 @@
           "why": "A chain of dependent passes. Barriers and render-pass overhead cost GPU time here that no CPU metric sees, and legacy barriers differ from enhanced ones per driver.",
           "metrics": [
             "gpu.barrier_chain.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
           ]
         },
         {
@@ -130,6 +137,9 @@
           "why": "Alternating render targets without a dependency: the case barrier folding and hoisting is supposed to make free.",
           "metrics": [
             "gpu.rt_alternate.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
           ]
         },
         {
@@ -151,6 +161,9 @@
           "why": "Clears at scale, including the clear-skip optimization: a skipped clear must save GPU time without changing pixels.",
           "metrics": [
             "gpu.clear.ms_per_clear"
+          ],
+          "requires": [
+            "hardware-adapter"
           ]
         },
         {
@@ -172,6 +185,9 @@
           "why": "Anisotropic texture sampling at 4K: the filter is the GPU's, the sampler and view DXUP's. Also the metric a forced-anisotropy setting moves.",
           "metrics": [
             "gpu.sampling.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
           ]
         },
         {
@@ -304,6 +320,9 @@
           "why": "The D3D9 present path: a back buffer copy DXUP may or may not need, per frame.",
           "metrics": [
             "translate.d3d9_swapchain.ms_per_frame"
+          ],
+          "requires": [
+            "composited-window"
           ]
         },
         {

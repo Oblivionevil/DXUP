@@ -94,9 +94,4 @@ namespace bench {
     return summary;
   }
 
-  // Frames per second from a per-frame time in milliseconds.
-  inline double fps(double frameMs) {
-    return frameMs > 0.0 ? 1000.0 / frameMs : 0.0;
-  }
-
 } // namespace bench

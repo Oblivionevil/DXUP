@@ -361,9 +361,16 @@ VSOutput main(uint vertexId : SV_VertexID) {
         m_context->End(m_disjoint.Get());
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjointData = {};
         UINT64 begin = 0, end = 0;
-        while (m_context->GetData(m_disjoint.Get(), &disjointData, sizeof(disjointData), 0) != S_OK) {}
-        while (m_context->GetData(m_begin.Get(), &begin, sizeof(begin), 0) != S_OK) {}
-        while (m_context->GetData(m_end.Get(), &end, sizeof(end), 0) != S_OK) {}
+        // Polled, not spun forever: a removed device never answers a timestamp
+        // query, and a benchmark that hangs takes the numbers it already
+        // measured with it. A sample the GPU cannot describe stays 0.0, which
+        // the suites reject.
+        if (!waitForQuery(m_disjoint.Get(), &disjointData, sizeof(disjointData))
+         || !waitForQuery(m_begin.Get(), &begin, sizeof(begin))
+         || !waitForQuery(m_end.Get(), &end, sizeof(end))) {
+          result.push_back(0.0);
+          continue;
+        }
         result.push_back(disjointData.Disjoint || end <= begin
           ? 0.0
           : double(end - begin) * 1000.0 / double(disjointData.Frequency));
@@ -443,6 +450,12 @@ VSOutput main(uint vertexId : SV_VertexID) {
     }
 
   private:
+    // Waits for one query to answer, and gives up when the device is gone.
+    // Returns false when the answer will never come (removal, a lost device, a
+    // failed call), so a caller can record a sample it cannot trust instead of
+    // hanging with the run's earlier results unflushed.
+    bool waitForQuery(ID3D11Query* query, void* data, unsigned bytes);
+
     // Drains this thread's message queue so a shown window stays alive.
     void pumpMessages();
 
@@ -498,13 +511,6 @@ VSOutput main(uint vertexId : SV_VertexID) {
       id.c_str(), summary.median, unit.c_str(), summary.mean, summary.worst1Pct, summary.p99,
       summary.spreadPct, summary.hitches, summary.count);
     std::fflush(stdout);
-  }
-
-  // Runs one suite body and records why it did not run when it skipped.
-  inline bool runSuite(Context& context, const Suite& suite, std::string& error) {
-    if (!suite.body(context, error))
-      return false;
-    return true;
   }
 
   // Every suite file registers its own: bench_main.cpp calls these once.

@@ -269,6 +269,22 @@ namespace bench {
     m_presentVisible = visible;
   }
 
+  bool Context::waitForQuery(ID3D11Query* query, void* data, unsigned bytes) {
+    if (!query)
+      return false;
+    for (unsigned spin = 0;; spin++) {
+      const HRESULT hr = m_context->GetData(query, data, bytes, 0);
+      if (hr == S_OK)
+        return true;
+      if (FAILED(hr))
+        return false;
+      // Every 256 polls the device is asked whether it still exists: a removed
+      // device answers no query, and the alternative to giving up is a hang.
+      if ((spin & 0xFFu) == 0xFFu && m_device && FAILED(m_device->GetDeviceRemovedReason()))
+        return false;
+    }
+  }
+
   void Context::pumpMessages() {
     if (!m_window)
       return;

@@ -126,8 +126,13 @@ namespace bench9 {
     struct FrameSeries {
       std::vector<double> ms;
       unsigned presentFailures = 0;
+      // Presents the desktop did not compose. Direct3D 9 answers S_PRESENT_OCCLUDED
+      // (a success code) for those, so without this counter a headless session
+      // records submit times and calls them frames.
+      unsigned occluded = 0;
       HRESULT firstFailure = S_OK;
       bool anyTimed() const { return !ms.empty(); }
+      bool allOccluded() const { return !ms.empty() && occluded >= ms.size(); }
     };
 
     // Per-frame times in milliseconds, one Present per frame, the GPU drained
@@ -187,6 +192,8 @@ namespace bench9 {
         series.presentFailures++;
         if (series.firstFailure == S_OK)
           series.firstFailure = hr;
+      } else if (hr == S_PRESENT_OCCLUDED) {
+        series.occluded++;
       }
     }
 

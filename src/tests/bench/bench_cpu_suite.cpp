@@ -435,9 +435,21 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       immediate->End(query.Get());
       UINT64 pixels = 0;
       // D3D11_ASYNC_GETDATA_DON'T_FLUSH would let the CPU run on; a game that
-      // needs the answer stalls, and so does this sample.
-      while (immediate->GetData(query.Get(), &pixels, sizeof(pixels), 0) != S_OK) {
+      // needs the answer stalls, and so does this sample. The stall is bounded:
+      // a removed device never answers, and `failed` is what turns that into a
+      // reported failure instead of a hang.
+      bool answered = false;
+      for (unsigned spin = 0; spin < 1u << 22; spin++) {
+        const HRESULT hr = immediate->GetData(query.Get(), &pixels, sizeof(pixels), 0);
+        if (hr == S_OK) {
+          answered = true;
+          break;
+        }
+        if (FAILED(hr) || FAILED(context.device()->GetDeviceRemovedReason()))
+          break;
       }
+      if (!answered)
+        failed = true;
     });
     if (failed) {
       error = "GetData(OCCLUSION) did not answer";
@@ -527,7 +539,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
     for (double& sample : samples)
       sample /= double(kDrawsPerList);
     record(context.recorder(), "cpu", "cpu.deferred_context.ms_per_draw", "ms", samples,
-      MetricPolicy{ true, 4.0, 0.002 });
+      MetricPolicy{ true, 4.0, 0.0005 });
     return true;
   }
 
@@ -550,7 +562,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       immediate->VSSetShader(setup.vs.Get(), nullptr, 0);
       immediate->PSSetShader(setup.ps.Get(), nullptr, 0);
     });
-    record(context.recorder(), "cpu", "cpu.clear_state.ms_per_call", "ms", samples, MetricPolicy{ true, 3.0, 0.0005 });
+    record(context.recorder(), "cpu", "cpu.clear_state.ms_per_call", "ms", samples, MetricPolicy{ true, 3.0, 0.0001 });
     return true;
   }
 
