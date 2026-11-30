@@ -15,11 +15,13 @@
 // reported as a change in barrier cost.
 //
 // Metric ids are the contract with bench_manifest.json and must not change. This
-// rework changed what three of them measure: barrier_cost is now a difference
-// against the same loop with the transitions removed, present_model a visible
-// chain drained every frame instead of a hidden one drained every eighth, and
-// residency CPU time with an upload per creation instead of GPU timestamps over
-// empty surfaces. No baseline recorded before it describes this code.
+// rework changed what three of them measure: barrier_cost is now a round trip
+// the GPU is timed on, against the same draws with no transitions (see the note
+// above that suite for why a CPU timer sees nothing of it), present_model a
+// visible chain drained every frame instead of a hidden one drained every
+// eighth, and residency CPU time with an upload per creation instead of GPU
+// timestamps over empty surfaces. No baseline recorded before it describes this
+// code.
 #include "bench_common.h"
 
 #include <array>
@@ -244,194 +246,260 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   // ---------------------------------------------------------------------------
   // vendor.barrier_cost
   //
-  // What one barrier batch costs on this driver. NVIDIA and AMD differ by
-  // several microseconds per batch on legacy barriers, which is exactly the cost
-  // DXUP's folding and batching heuristics trade against: a heuristic that pays
-  // on one GPU silently loses on the other.
+  // What one barrier batch costs on this driver: the GPU time a render-target to
+  // shader-resource round trip of a 4K surface takes and is consumed in a draw,
+  // measured against the same draws without the round trip. NVIDIA and AMD
+  // differ here, and it is what DXUP's folding and batching heuristics trade: a
+  // fold that pays on one GPU costs on the other.
   //
-  // A batch is a few microseconds: four state calls and a draw for a round trip,
-  // so the floor this metric records against is 0.1 us and the tolerance, not
-  // the floor, is what gates a change.
+  // It is GPU time, not wall time on the calling thread, because that is where
+  // this cost is. Measured both ways on the reference machine (RTX 5070, driver
+  // 32.0.16.2140), the same round trip costs:
+  //   * 0.10 us per batch of wall time at 64x64, 512, 720p, 1080p and 4K, with
+  //     one corner of the surface written or the whole surface written - the
+  //     four state calls that carry the transition at 24 ns each, and nothing of
+  //     the transition itself, because the driver enqueues it and the CPU never
+  //     waits. That is what the previous shape of this suite recorded: 75 ns per
+  //     batch with a 379-712% spread, against a 100 ns tick shared over eight
+  //     batches.
+  //   * 1.15 us per batch of GPU time, at every one of those sizes and both
+  //     dirty areas, 0.57 us per transition - 1.17 us with the pass below, whose
+  //     count of round trips is 128. A window of a millisecond holds a thousand
+  //     batches, which is the range a timestamp query resolves with a percent of
+  //     noise.
+  // So the estimator is the same paired one - the round trip in one pass, the
+  // same draws without it in the next, adjacent, difference per pair - applied
+  // to timestamps instead of a QPC around the calls.
   //
-  // The transitions are measured against the same loop without them, and both
-  // halves are timed inside one block, eight batches each, so a difference is
-  // taken across one block of drift instead of across two series minutes apart.
-  // The draw submission a front end costs is what cpu.draw_batch measures and
-  // cancels out here. One one-at-a-time batch is two transitions of one surface;
-  // one grouped batch moves 32 surfaces out of render-target state in a single
-  // call and back in four eight-wide calls, 64 transitions, the return trip
-  // included because the surfaces have to be render targets again for the next
-  // batch to have anything to transition.
+  // A batch is one round trip: two transitions of the one surface, carried by
+  // four state calls and consumed by two draws. The first draw writes the
+  // surface while it is the render target, the second reads it as a shader
+  // resource. Both transitions are real; a round trip whose render-target half
+  // only binds the view and draws somewhere else gives the driver nothing to
+  // resolve.
   //
-  // The two halves differ only in the transitions, so a difference that is not
-  // positive means the layer folded the round trip into the draw: that is a
-  // measurement of zero, recorded as zero, not a broken run.
+  // The rasterizer is scissored: the target the driver transitions is 4K, the
+  // pixels shaded are 64x64. Measured, one full-screen 4K draw is 38.7 us of GPU
+  // time on this card - 780 times the 0.05 us a scissored draw costs - which
+  // would make the metric a fill-rate measurement and the pass sixty times
+  // longer; the draws that remain are in both halves of the pair and cancel.
   //
-  // No subresource is ever bound in two roles at once: the read slots are
-  // cleared before a surface becomes a render target, and the render targets are
-  // replaced before a surface is read, so no implicit copy lands inside a batch.
+  // Both halves are drained before they are timed - the harness does it inside
+  // gpuMsPerPass - so a timestamp interval covers the pass and not the wait for
+  // the driver's queue, and every pair starts from an idle GPU.
+  //
+  // No subresource is ever bound in two roles at once: the read slot is cleared
+  // before the surface becomes a render target, and the render target is
+  // replaced before the surface is read, so no implicit copy lands inside a
+  // batch.
   bool vendorBarrierCost(Context& context, std::string& error) {
-    static constexpr unsigned kBlocks = 128;
-    static constexpr unsigned kRoundsPerBlock = 8;
-    static constexpr unsigned kGroupedSurfaces = 32;
-    static constexpr unsigned kTargetsPerCall = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
-    static constexpr unsigned kTransitionsPerRoundTrip = 2;
-    static constexpr unsigned kTransitionsPerGroupedBatch = 2 * kGroupedSurfaces;
-    static constexpr UINT kSurfaceSize = 64;
+    // 4K: what a post-processing, shadow or reflection pass round-trips in a
+    // game. The transition costs the same at every size measured here, so this
+    // is the size a driver that does price by surface would charge at.
+    static constexpr UINT kSurfaceWidth = 3840;
+    static constexpr UINT kSurfaceHeight = 2160;
+    // What the rasterizer covers of it: a real draw, few enough pixels that the
+    // draws do not become the measurement.
+    static constexpr LONG kCoveredWidth = 64;
+    static constexpr LONG kCoveredHeight = 64;
+    // 128 round trips is ~165 us of GPU in one pass and ~20 us in the pass
+    // without them: both far above the resolution of a timestamp interval, and
+    // the difference is ~145 us, or 1.13 us per batch.
+    static constexpr unsigned kRoundTripsPerPass = 128;
+    // The write and the read of one round trip; the draw-only pass issues the
+    // same number per batch.
+    static constexpr unsigned kDrawsPerBatch = 2;
+    // A sample is the median of this many pairs, and the pairs before the first
+    // sample are thrown away: pipelines, descriptors and clocks settle on first
+    // use.
+    static constexpr unsigned kPairsPerSample = 64;
+    static constexpr unsigned kWarmupPairs = 8;
+    // Under 10 us a draw-only pass is a timestamp interval with an uncertainty
+    // around it, not a measurement. The answer to that is a workload someone
+    // raised, so this is a skip that names the number.
+    static constexpr double kMinBaselineMs = 0.010;
+    // A pair whose halves did not both report GPU time (a disjoint counter, a
+    // removed device) is not a sample. One in twenty is the point where the
+    // pairs that answered no longer describe the runs that did not.
+    static constexpr double kMaxRejectedShare = 0.05;
 
     std::vector<Target> roundTrip;
-    std::vector<Target> pool;
-    if (!createSurfaces(context, 1, kSurfaceSize, kSurfaceSize,
-          D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, roundTrip, error)
-     || !createSurfaces(context, kGroupedSurfaces, kSurfaceSize, kSurfaceSize,
-          D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, pool, error))
+    if (!createSurfaces(context, 1, kSurfaceWidth, kSurfaceHeight,
+          D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, roundTrip, error))
       return false;
 
     Target sink;
-    if (!context.createColorTarget(kSurfaceSize, kSurfaceSize, DXGI_FORMAT_R8G8B8A8_UNORM,
+    if (!context.createColorTarget(kSurfaceWidth, kSurfaceHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
           D3D11_BIND_RENDER_TARGET, sink, error))
       return false;
+
+    // Scissor only, no culling change: the full-screen triangle is drawn as
+    // usual and the rasterizer covers a corner of the 4K target.
+    D3D11_RASTERIZER_DESC rasterDesc = {};
+    rasterDesc.FillMode = D3D11_FILL_SOLID;
+    rasterDesc.CullMode = D3D11_CULL_NONE;
+    rasterDesc.ScissorEnable = TRUE;
+    rasterDesc.DepthClipEnable = TRUE;
+    ComPtr<ID3D11RasterizerState> scissored;
+    const HRESULT rasterHr = context.device()->CreateRasterizerState(&rasterDesc, scissored.ReleaseAndGetAddressOf());
+    if (FAILED(rasterHr)) {
+      error = "CreateRasterizerState failed: " + formatHResult(rasterHr);
+      return false;
+    }
 
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     if (!createDrawPipeline(context, vs, ps, error))
       return false;
-    bindDrawPipeline(context, vs.Get(), ps.Get(), kSurfaceSize, kSurfaceSize);
+    bindDrawPipeline(context, vs.Get(), ps.Get(), kSurfaceWidth, kSurfaceHeight);
 
     ID3D11DeviceContext* immediate = context.context();
+    immediate->RSSetState(scissored.Get());
+    D3D11_RECT covered = { 0, 0, kCoveredWidth, kCoveredHeight };
+    immediate->RSSetScissorRects(1, &covered);
+
     ID3D11RenderTargetView* sinkRtv = sink.rtv.Get();
     ID3D11RenderTargetView* roundTripRtv = roundTrip[0].rtv.Get();
     ID3D11ShaderResourceView* roundTripSrv = roundTrip[0].srv.Get();
     ID3D11ShaderResourceView* noView = nullptr;
     immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
 
-    LARGE_INTEGER frequency = {};
-    QueryPerformanceFrequency(&frequency);
-    const double msPerTick = 1000.0 / double(frequency.QuadPart);
-
-    // One timed block: eight round trips, then the same eight draws without
-    // them, each half divided down to one batch.
-    std::vector<double> batches;
-    std::vector<double> withTimes;
-    std::vector<double> withoutTimes;
-    // The harness owns the warm-up, the block length and the drain; the pair
-    // inside the block is what gets recorded, so its own figure is not used.
-    context.cpuMsPerIteration(kBlocks, context.options().samples, [&](unsigned) {
-      LARGE_INTEGER start = {}, middle = {}, end = {};
-      QueryPerformanceCounter(&start);
-      for (unsigned round = 0; round < kRoundsPerBlock; round++) {
+    // A pass with the round trips, and the same draws with none: the two bodies
+    // a pair is timed from.
+    auto roundTripPass = [&]() {
+      for (unsigned round = 0; round < kRoundTripsPerPass; round++) {
         immediate->PSSetShaderResources(0, 1, &noView);
         immediate->OMSetRenderTargets(1, &roundTripRtv, nullptr);
+        immediate->Draw(3, 0);
         immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
         immediate->PSSetShaderResources(0, 1, &roundTripSrv);
         immediate->Draw(3, 0);
       }
-      QueryPerformanceCounter(&middle);
-      for (unsigned round = 0; round < kRoundsPerBlock; round++)
+    };
+    auto drawOnlyPass = [&]() {
+      for (unsigned round = 0; round < kRoundTripsPerPass * kDrawsPerBatch; round++)
         immediate->Draw(3, 0);
-      QueryPerformanceCounter(&end);
-      const double with = double(middle.QuadPart - start.QuadPart) * msPerTick / double(kRoundsPerBlock);
-      const double without = double(end.QuadPart - middle.QuadPart) * msPerTick / double(kRoundsPerBlock);
-      withTimes.push_back(with);
-      withoutTimes.push_back(without);
-      batches.push_back(with - without);
-    });
+    };
 
-    // Only the block WITH the transitions has to be measurable. The block
-    // without them is eight draws of a 64x64 target with nothing else, which on
-    // a fast front end lands under the timer's resolution: a zero there is not a
-    // broken measurement, it is the draw cost being too small to see, and the
-    // difference then equals the whole block - an upper bound that is recorded
-    // with a note rather than treated as an error.
-    if (!requirePositiveSeries(withTimes, "the block with the transitions", error))
-      return false;
-    const bool withoutMeasurable = summarize(withoutTimes).median > 0.0;
+    // One pass of each, timed on the GPU, adjacent, difference per pair. A pair
+    // whose halves do not both report time is dropped and counted.
+    auto measurePair = [&](double& with, double& without, double& difference) {
+      const std::vector<double> withTotals = context.gpuMsPerPass(1, roundTripPass);
+      const std::vector<double> withoutTotals = context.gpuMsPerPass(1, drawOnlyPass);
+      if (withTotals.empty() || withoutTotals.empty()
+       || !(withTotals[0] > 0.0) || !(withoutTotals[0] > 0.0))
+        return false;
+      with = withTotals[0] / double(kRoundTripsPerPass);
+      without = withoutTotals[0] / double(kRoundTripsPerPass);
+      difference = with - without;
+      return true;
+    };
 
-    // The grouped workload, interleaved the same way against the same draws.
-    std::array<ID3D11ShaderResourceView*, kGroupedSurfaces> poolViews = {};
-    std::array<ID3D11ShaderResourceView*, kGroupedSurfaces> clearedViews = {};
-    for (unsigned i = 0; i < kGroupedSurfaces; i++)
-      poolViews[i] = pool[i].srv.Get();
-    std::array<ID3D11RenderTargetView*, kTargetsPerCall> targets = {};
+    for (unsigned pair = 0; pair < kWarmupPairs; pair++) {
+      double with = 0.0, without = 0.0, difference = 0.0;
+      measurePair(with, without, difference);
+    }
 
-    std::vector<double> groupedBatches;
-    std::vector<double> groupedTimes;
-    context.cpuMsPerIteration(kBlocks, context.options().samples, [&](unsigned) {
-      LARGE_INTEGER start = {}, middle = {}, end = {};
-      QueryPerformanceCounter(&start);
-      for (unsigned round = 0; round < kRoundsPerBlock; round++) {
-        // The read slots are cleared before the pool becomes render targets
-        // again, so no surface is ever bound in two roles; the round ends on the
-        // draw, which leaves the state the draw-only block below runs in.
-        immediate->PSSetShaderResources(0, kGroupedSurfaces, clearedViews.data());
-        for (unsigned base = 0; base < kGroupedSurfaces; base += kTargetsPerCall) {
-          for (unsigned i = 0; i < kTargetsPerCall; i++)
-            targets[i] = pool[base + i].rtv.Get();
-          immediate->OMSetRenderTargets(kTargetsPerCall, targets.data(), nullptr);
+    std::vector<double> batches;
+    std::vector<double> withTimes;
+    std::vector<double> withoutTimes;
+    unsigned rejected = 0;
+    const unsigned samples = (std::max)(5u, context.options().samples);
+    for (unsigned sample = 0; sample < samples; sample++) {
+      std::vector<double> pairs;
+      std::vector<double> withPairs;
+      std::vector<double> withoutPairs;
+      pairs.reserve(kPairsPerSample);
+      withPairs.reserve(kPairsPerSample);
+      withoutPairs.reserve(kPairsPerSample);
+      for (unsigned pair = 0; pair < kPairsPerSample; pair++) {
+        double with = 0.0, without = 0.0, difference = 0.0;
+        if (!measurePair(with, without, difference)) {
+          rejected++;
+          continue;
         }
-        immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
-        immediate->PSSetShaderResources(0, kGroupedSurfaces, poolViews.data());
-        immediate->Draw(3, 0);
+        withPairs.push_back(with);
+        withoutPairs.push_back(without);
+        pairs.push_back(difference);
       }
-      QueryPerformanceCounter(&middle);
-      for (unsigned round = 0; round < kRoundsPerBlock; round++)
-        immediate->Draw(3, 0);
-      QueryPerformanceCounter(&end);
-      const double with = double(middle.QuadPart - start.QuadPart) * msPerTick / double(kRoundsPerBlock);
-      const double without = double(end.QuadPart - middle.QuadPart) * msPerTick / double(kRoundsPerBlock);
-      groupedTimes.push_back(with);
-      groupedBatches.push_back(with - without);
-    });
+      // A sample with no usable pair contributes nothing but its rejection.
+      if (pairs.empty())
+        continue;
+      batches.push_back(summarize(pairs).median);
+      withTimes.push_back(summarize(withPairs).median);
+      withoutTimes.push_back(summarize(withoutPairs).median);
+    }
 
-    if (!requirePositiveSeries(groupedTimes, "the grouped batch block", error))
+    // The scissor was this suite's, and the next suite expects the state it
+    // found.
+    immediate->RSSetState(nullptr);
+
+    if (batches.empty()) {
+      error = formatString(
+        "SKIP: no pair of passes reported GPU time in %u pairs (the driver reported a disjoint counter or the "
+        "device was removed), so this driver's timestamp queries cannot measure a barrier batch",
+        kPairsPerSample * samples);
       return false;
-
-    // A difference below zero is noise around a round trip the layer folded
-    // away; it is recorded as zero rather than as a negative duration, and the
-    // count says how much of the series landed there.
-    unsigned clamped = 0;
-    for (double& batch : batches) {
-      if (!(batch > 0.0)) {
-        batch = 0.0;
-        clamped++;
-      }
-    }
-    unsigned groupedClamped = 0;
-    for (double& batch : groupedBatches) {
-      if (!(batch > 0.0)) {
-        batch = 0.0;
-        groupedClamped++;
-      }
     }
 
-    const double medianWith = summarize(withTimes).median;
-    const double medianWithout = summarize(withoutTimes).median;
-    const double oneBatch = summarize(batches).median;
-    const double groupedBatch = summarize(groupedBatches).median;
+    const Summary with = summarize(withTimes);
+    const Summary without = summarize(withoutTimes);
+    const Summary batch = summarize(batches);
+    const double rejectedShare = double(rejected) / double(rejected + kPairsPerSample * samples);
+    if (rejectedShare > kMaxRejectedShare) {
+      error = formatString(
+        "SKIP: %u of %u pairs reported no GPU time for both halves (%.1f%%): the timestamp queries on this "
+        "driver do not describe every pass, so a difference between two of them is not a measurement",
+        rejected, rejected + kPairsPerSample * samples, rejectedShare * 100.0);
+      return false;
+    }
+
+    if (!(without.median * double(kRoundTripsPerPass) >= kMinBaselineMs)) {
+      error = formatString(
+        "SKIP: the draw-only pass of %u draws measured %.4f us of GPU time, under the %.4f us below which a "
+        "timestamp interval is mostly its own uncertainty. The workload needs more draws per pass before this "
+        "metric means anything on this machine",
+        kRoundTripsPerPass * kDrawsPerBatch, without.median * 1000.0 * double(kRoundTripsPerPass),
+        kMinBaselineMs * 1000.0);
+      return false;
+    }
+
+    if (!(batch.median > 0.0)) {
+      error = formatString(
+        "SKIP: the round trip measured %.4f us of GPU time per batch, so the pass with the transitions was not "
+        "slower than the same draws without them. Either the layer folded the round trip into the draw or the "
+        "surface is still resident as a shader resource when it is read, and neither is a barrier cost",
+        batch.median * 1000.0);
+      return false;
+    }
 
     Recorder& recorder = context.recorder();
+    // 8% is a little over the spread this measures (well under 2%), and the
+    // floor is a tenth of a microsecond: below that the difference is a
+    // timestamp interval's own uncertainty and not a cost.
     record(recorder, "vendor", "vendor.barrier_cost.ms_per_batch", "ms", batches,
       MetricPolicy{ true, 8.0, 0.0001 });
-    recorder.noteNumber("vendor.barrier_cost.ms_median_with_transitions", medianWith);
-    recorder.noteNumber("vendor.barrier_cost.ms_median_without_transitions", medianWithout);
-    if (!withoutMeasurable)
-      recorder.note("vendor.barrier_cost.baseline_below_resolution",
-        "the block without the transitions measured below the timer's resolution, so the recorded "
-        "difference equals the whole block and is an upper bound that includes draw submission");
-    recorder.noteNumber("vendor.barrier_cost.ms_per_batch_32", groupedBatch);
-    recorder.noteNumber("vendor.barrier_cost.clamped_samples", double(clamped));
-    recorder.noteNumber("vendor.barrier_cost.clamped_grouped_samples", double(groupedClamped));
-    if (!(oneBatch > 0.0)) {
-      recorder.note("vendor.barrier_cost.folded",
-        "the round trip cost nothing measurable on this driver: the block with the transitions and the block "
-        "without them took the same time, so this batch is recorded as zero");
-    }
+    recorder.noteNumber("vendor.barrier_cost.ms_per_batch_with_transitions", with.median);
+    recorder.noteNumber("vendor.barrier_cost.ms_per_batch_draw_only", without.median);
+    recorder.noteNumber("vendor.barrier_cost.signal_over_baseline", with.median / without.median);
+    recorder.noteNumber("vendor.barrier_cost.transitions_per_batch", 2.0);
+    recorder.noteNumber("vendor.barrier_cost.round_trips_per_pass", double(kRoundTripsPerPass));
+    recorder.noteNumber("vendor.barrier_cost.pairs_per_sample", double(kPairsPerSample));
+    recorder.noteNumber("vendor.barrier_cost.rejected_pairs", double(rejected));
+    recorder.noteNumber("vendor.barrier_cost.surface_bytes",
+      double(kSurfaceWidth) * double(kSurfaceHeight) * 4.0);
+    recorder.note("vendor.barrier_cost.timer",
+      "GPU timestamps around each pass (ID3D11Query of type TIMESTAMP + TIMESTAMP_DISJOINT), the GPU drained "
+      "before every pass, so the interval covers the pass and not the driver's queue");
     recorder.note("vendor.barrier_cost.batch_def", formatString(
-      "one batch is one submission of pending transitions: %u transitions of one surface in five calls including "
-      "the draw, against %u transitions of %u surfaces in eight calls including the draw for the grouped figure. "
-      "Both are timed in the same block as the same draws without transitions, subtracted per block, and the "
-      "metric is the one-at-a-time batch",
-      kTransitionsPerRoundTrip, kTransitionsPerGroupedBatch, kGroupedSurfaces));
+      "one batch is one render-target to shader-resource round trip of one %ux%u surface: two transitions, four "
+      "state calls and %u draws, of which the first writes the surface and the second reads it. The rasterizer "
+      "covers %ldx%ld of the target, so the surface the driver transitions is the whole target while the pixels "
+      "shaded are few. One pass holds %u of them and is timed on the GPU; the pass after it holds the same %u "
+      "draws without the transitions, and the metric is the median over pairs of the difference, divided by the "
+      "%u round trips",
+      kSurfaceWidth, kSurfaceHeight, kDrawsPerBatch, kCoveredWidth, kCoveredHeight,
+      kRoundTripsPerPass, kRoundTripsPerPass * kDrawsPerBatch, kRoundTripsPerPass));
     return true;
   }
 
