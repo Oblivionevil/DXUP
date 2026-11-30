@@ -5,9 +5,13 @@
 // NVIDIA and AMD differ in what a barrier batch, a descriptor table update, a
 // present and a residency change cost, and a driver update moves those numbers
 // with no change to DXUP at all. A baseline recorded here is therefore only
-// comparable with a baseline from the same adapter and the same driver, which is
-// why every suite writes what the adapter reported beside what it measured, and
-// why a suite that cannot run says so instead of recording a zero.
+// comparable with a baseline from the same adapter and the same driver: every
+// suite writes what the adapter reported beside what it measured, and a run that
+// measured nothing fails instead of recording a zero.
+//
+// Where a metric names a translation-layer cost, the same loop is timed with and
+// without the transitions and only the difference is recorded, so a regression
+// in draw submission cannot be reported as a change in barrier cost.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
@@ -77,6 +81,43 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       return true;
     }
 
+    // A surface created with content: the whole level is on the CPU side of the
+    // call, so every creation copies 64 MB into the allocation instead of
+    // handing back whatever the driver last left there.
+    bool createUploadSurface(ID3D11Device* device, UINT size, const void* content, Target& target,
+                             HRESULT& hr, std::string& error) {
+      target = Target();
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = size;
+      desc.Height = size;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      D3D11_SUBRESOURCE_DATA data = {};
+      data.pSysMem = content;
+      data.SysMemPitch = size * 4;
+      data.SysMemSlicePitch = size * 4 * size;
+      hr = device->CreateTexture2D(&desc, &data, target.texture.ReleaseAndGetAddressOf());
+      if (FAILED(hr)) {
+        error = formatString("CreateTexture2D(%ux%u with content) failed: %s", size, size,
+          formatHResult(hr).c_str());
+        return false;
+      }
+      hr = device->CreateShaderResourceView(target.texture.Get(), nullptr, target.srv.ReleaseAndGetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateShaderResourceView failed: " + formatHResult(hr);
+        return false;
+      }
+      target.width = size;
+      target.height = size;
+      target.format = desc.Format;
+      target.bindFlags = desc.BindFlags;
+      return true;
+    }
+
     std::string featureLevelName(D3D_FEATURE_LEVEL level) {
       switch (level) {
         case D3D_FEATURE_LEVEL_11_1: return "11_1";
@@ -85,10 +126,19 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       }
     }
 
-    // Whether this driver lets a swap chain tear. Tearing is a property of the
-    // flip model, so the answer also says whether a frame-limited present can
-    // skip the queue at all. The device and its factory are Direct3D 11 API, not
-    // a DDI query; a factory older than DXGI 1.5 answers "unknown".
+    std::string swapEffectName(DXGI_SWAP_EFFECT effect) {
+      switch (effect) {
+        case DXGI_SWAP_EFFECT_DISCARD: return "DXGI_SWAP_EFFECT_DISCARD (blt model)";
+        case DXGI_SWAP_EFFECT_SEQUENTIAL: return "DXGI_SWAP_EFFECT_SEQUENTIAL (blt model)";
+        case DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: return "DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL (flip model)";
+        case DXGI_SWAP_EFFECT_FLIP_DISCARD: return "DXGI_SWAP_EFFECT_FLIP_DISCARD (flip model)";
+        default: return formatString("swap effect %u", static_cast<unsigned>(effect));
+      }
+    }
+
+    // Whether this driver lets a swap chain tear, as an adapter and factory
+    // capability. Whether the chain being measured can use it is a separate
+    // question, answered by its own description.
     bool presentAllowsTearing(ID3D11Device* device, bool& supported) {
       supported = false;
       ComPtr<IDXGIDevice> dxgiDevice;
@@ -107,6 +157,42 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       return true;
     }
 
+    // The adapter's dedicated memory: what a residency ring has to be sized
+    // against, since only past it does a creation force another surface out.
+    unsigned long long adapterDedicatedMemory(ID3D11Device* device) {
+      ComPtr<IDXGIDevice> dxgiDevice;
+      ComPtr<IDXGIAdapter> adapter;
+      if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.ReleaseAndGetAddressOf())))
+       || FAILED(dxgiDevice->GetAdapter(adapter.ReleaseAndGetAddressOf())))
+        return 0;
+      DXGI_ADAPTER_DESC desc = {};
+      if (FAILED(adapter->GetDesc(&desc)))
+        return 0;
+      return static_cast<unsigned long long>(desc.DedicatedVideoMemory);
+    }
+
+    // The value of an environment variable the runner set, or an empty string.
+    std::string environmentString(const char* name) {
+      char value[512] = {};
+      const DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
+      return length > 0 && length < sizeof(value) ? std::string(value) : std::string();
+    }
+
+    // A residency create that ran out of memory is a device the ring does not
+    // fit on, and the suite skips with the budget in the message. Anything else
+    // is a defect and fails the run.
+    bool residencyCreateFailed(HRESULT hr, unsigned long long ringBytes, unsigned long long dedicated,
+                               const std::string& createError, std::string& error) {
+      if (hr == E_OUTOFMEMORY) {
+        error = formatString(
+          "SKIP: the residency ring needs %llu MiB and the adapter reports %llu MiB of dedicated memory - %s",
+          ringBytes >> 20, dedicated >> 20, createError.c_str());
+        return false;
+      }
+      error = createError;
+      return false;
+    }
+
   } // namespace
 
   // ---------------------------------------------------------------------------
@@ -117,25 +203,32 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   // DXUP's folding and batching heuristics trade against: a heuristic that pays
   // on one GPU silently loses on the other.
   //
-  // The same 256 render-target to shader-resource round trips are submitted two
-  // ways. (a) One round trip per draw: one surface's two transitions, submitted
-  // together by the draw that follows them. (b) The same 256 transitions in
-  // eight batches of 32: 32 surfaces leave render-target state in one
-  // PSSetShaderResources call, and return to it eight targets at a time, the
-  // widest write-state bind Direct3D 11 allows. Only submission costs are timed;
-  // no pixel work is involved.
+  // The transitions are measured against the same loop without them, so only the
+  // difference is recorded: the draw submission a front end costs is what
+  // cpu.draw_batch measures and must not land here. One one-at-a-time batch is
+  // two transitions of one surface, submitted by the draw that follows. One
+  // grouped batch moves 32 surfaces out of render-target state in a single call
+  // and back in four eight-wide calls, 64 transitions, the return trip included
+  // because the surfaces have to be render targets again for the next batch to
+  // have anything to transition.
+  //
+  // No subresource is ever bound in two roles at once: the read slots are
+  // cleared before a surface becomes a render target, and the render targets are
+  // replaced before a surface is read, so no implicit copy lands inside a batch.
   bool vendorBarrierCost(Context& context, std::string& error) {
-    constexpr unsigned kRoundTrips = 256;
-    constexpr unsigned kGroupedTransitions = 32;
-    constexpr unsigned kGroupedBatches = 8;
-    constexpr unsigned kTargetsPerCall = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
-    constexpr UINT kSurfaceSize = 64;
+    static constexpr unsigned kRoundTrips = 256;
+    static constexpr unsigned kGroupedSurfaces = 32;
+    static constexpr unsigned kGroupedBatches = 8;
+    static constexpr unsigned kTargetsPerCall = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+    static constexpr unsigned kTransitionsPerRoundTrip = 2;
+    static constexpr unsigned kTransitionsPerGroupedBatch = 2 * kGroupedSurfaces;
+    static constexpr UINT kSurfaceSize = 64;
 
     std::vector<Target> roundTrip;
     std::vector<Target> pool;
     if (!createSurfaces(context, 1, kSurfaceSize, kSurfaceSize,
           D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, roundTrip, error)
-     || !createSurfaces(context, kGroupedTransitions, kSurfaceSize, kSurfaceSize,
+     || !createSurfaces(context, kGroupedSurfaces, kSurfaceSize, kSurfaceSize,
           D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, pool, error))
       return false;
 
@@ -152,55 +245,89 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     ID3D11DeviceContext* immediate = context.context();
     ID3D11RenderTargetView* sinkRtv = sink.rtv.Get();
-    immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
-
-    // (a) One surface written and read again, its two transitions submitted by
-    // the draw that follows them: one batch per iteration.
     ID3D11RenderTargetView* roundTripRtv = roundTrip[0].rtv.Get();
     ID3D11ShaderResourceView* roundTripSrv = roundTrip[0].srv.Get();
-    const std::vector<double> perRoundTrip = context.cpuMsPerIteration(kRoundTrips, context.options().samples,
+    ID3D11ShaderResourceView* noView = nullptr;
+    immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
+
+    // With the transitions: a surface written, unbound, read again, then drawn.
+    const std::vector<double> withTransitions = context.cpuMsPerIteration(kRoundTrips, context.options().samples,
       [&](unsigned) {
+        immediate->PSSetShaderResources(0, 1, &noView);
         immediate->OMSetRenderTargets(1, &roundTripRtv, nullptr);
-        immediate->PSSetShaderResources(0, 1, &roundTripSrv);
         immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
+        immediate->PSSetShaderResources(0, 1, &roundTripSrv);
         immediate->Draw(3, 0);
       });
 
-    // (b) The same transitions grouped 32 to a batch.
-    std::array<ID3D11ShaderResourceView*, kGroupedTransitions> poolViews = {};
-    for (unsigned i = 0; i < kGroupedTransitions; i++)
-      poolViews[i] = pool[i].srv.Get();
+    // The same draw, the same shader, the same target, no transition in front.
+    immediate->PSSetShaderResources(0, 1, &roundTripSrv);
+    immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
+    const std::vector<double> drawOnly = context.cpuMsPerIteration(kRoundTrips, context.options().samples,
+      [&](unsigned) { immediate->Draw(3, 0); });
 
-    std::vector<double> perBatch = context.cpuMsPerIteration(kGroupedBatches, context.options().samples,
+    if (withTransitions.size() != drawOnly.size()) {
+      error = "the two barrier series returned a different number of samples";
+      return false;
+    }
+    const double medianWith = summarize(withTransitions).median;
+    const double medianWithout = summarize(drawOnly).median;
+    if (medianWithout >= medianWith) {
+      error = formatString("the draw-only loop (%f ms) is not cheaper than the loop with transitions (%f ms), "
+        "so their difference is not a barrier cost", medianWithout, medianWith);
+      return false;
+    }
+
+    std::vector<double> perBatch;
+    perBatch.reserve(withTransitions.size());
+    for (size_t i = 0; i < withTransitions.size(); i++)
+      perBatch.push_back(withTransitions[i] - drawOnly[i]);
+
+    // The grouped workload: 32 surfaces out in one call, back eight at a time.
+    std::array<ID3D11ShaderResourceView*, kGroupedSurfaces> poolViews = {};
+    std::array<ID3D11ShaderResourceView*, kGroupedSurfaces> clearedViews = {};
+    for (unsigned i = 0; i < kGroupedSurfaces; i++)
+      poolViews[i] = pool[i].srv.Get();
+    std::array<ID3D11RenderTargetView*, kTargetsPerCall> targets = {};
+
+    std::vector<double> grouped = context.cpuMsPerIteration(kGroupedBatches, context.options().samples,
       [&](unsigned) {
         for (unsigned batch = 0; batch < kGroupedBatches; batch++) {
-          immediate->PSSetShaderResources(0, kGroupedTransitions, poolViews.data());
+          // The sink replaces the render targets of the last batch before the
+          // read slots bind the pool again, so no surface is ever in two roles.
           immediate->OMSetRenderTargets(1, &sinkRtv, nullptr);
+          immediate->PSSetShaderResources(0, kGroupedSurfaces, poolViews.data());
           immediate->Draw(3, 0);
-          for (unsigned base = 0; base < kGroupedTransitions; base += kTargetsPerCall) {
-            ID3D11RenderTargetView* targets[kTargetsPerCall] = {};
+          immediate->PSSetShaderResources(0, kGroupedSurfaces, clearedViews.data());
+          for (unsigned base = 0; base < kGroupedSurfaces; base += kTargetsPerCall) {
             for (unsigned i = 0; i < kTargetsPerCall; i++)
               targets[i] = pool[base + i].rtv.Get();
-            immediate->OMSetRenderTargets(kTargetsPerCall, targets, nullptr);
+            immediate->OMSetRenderTargets(kTargetsPerCall, targets.data(), nullptr);
           }
         }
       });
-    // A sample covers all eight batches; the figure is the cost of one.
-    for (double& sample : perBatch)
+    // A sample covers all eight batches, so the figure is the cost of one.
+    for (double& sample : grouped)
       sample /= double(kGroupedBatches);
 
-    const double oneBatch = summarize(perRoundTrip).median;
-    const double groupedBatch = summarize(perBatch).median;
+    const double groupedWithDraw = summarize(grouped).median;
+    if (groupedWithDraw <= medianWithout) {
+      error = formatString("a batch of %u surfaces (%f ms) is not more expensive than the draw-only loop (%f ms)",
+        kGroupedSurfaces, groupedWithDraw, medianWithout);
+      return false;
+    }
+
     Recorder& recorder = context.recorder();
-    record(recorder, "vendor", "vendor.barrier_cost.ms_per_batch", "ms", perRoundTrip,
+    record(recorder, "vendor", "vendor.barrier_cost.ms_per_batch", "ms", perBatch,
       MetricPolicy{ true, 8.0, 0.0005 });
-    recorder.noteNumber("vendor.barrier_cost.ms_per_batch_one", oneBatch);
-    recorder.noteNumber("vendor.barrier_cost.ms_per_batch_32", groupedBatch);
-    recorder.note("vendor.barrier_cost.batch_def",
-      "one batch is one submission of pending transitions: (a) a single surface's round trip per draw, "
-      "(b) 32 surfaces in one PSSetShaderResources call plus their return to render-target state eight targets at a time");
-    recorder.noteNumber("vendor.barrier_cost.ms_per_transition_one", oneBatch * 0.5);
-    recorder.noteNumber("vendor.barrier_cost.ms_per_transition_32", groupedBatch / double(kGroupedTransitions * 2));
+    recorder.noteNumber("vendor.barrier_cost.ms_median_with_transitions", medianWith);
+    recorder.noteNumber("vendor.barrier_cost.ms_median_without_transitions", medianWithout);
+    recorder.noteNumber("vendor.barrier_cost.ms_per_batch_32", groupedWithDraw - medianWithout);
+    recorder.note("vendor.barrier_cost.batch_def", formatString(
+      "one batch is one submission of pending transitions: %u transitions of one surface in five calls including "
+      "the draw, against %u transitions of %u surfaces in eight calls including the draw for the grouped figure. "
+      "Both are the same draw-only loop subtracted, and the metric is the one-at-a-time batch",
+      kTransitionsPerRoundTrip, kTransitionsPerGroupedBatch, kGroupedSurfaces));
     return true;
   }
 
@@ -213,14 +340,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   // strategy that is free on one can be the most expensive call in the frame on
   // the other.
   //
-  // Each iteration rebuilds the whole table with different views, the way a
-  // material loop does, so no bind is elided as redundant. Direct3D 11 exposes
-  // 128 shader-resource slots per stage, so that is the table size a draw can be
-  // bound to; the one-at-a-time path is the metric, and the single-call path is
-  // recorded beside it so the ratio between them is in the file.
+  // The one-at-a-time path is the metric, because it is the path a material loop
+  // takes and the one DXUP can regress. The single-call path is recorded beside
+  // it as information: the pair only means anything while one call is cheaper
+  // than a slot-by-slot build, so the suite fails rather than record a pair that
+  // has inverted. Every iteration rebuilds the whole table with different views,
+  // so no bind is elided as redundant.
   bool vendorDescriptorGrowth(Context& context, std::string& error) {
-    constexpr unsigned kTableViews = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-    constexpr unsigned kIterations = 200;
+    static constexpr unsigned kTableViews = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    static constexpr unsigned kIterations = 200;
 
     std::vector<Target> surfaces;
     if (!createSurfaces(context, kTableViews, 4, 4, D3D11_BIND_SHADER_RESOURCE, surfaces, error))
@@ -262,16 +390,24 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       });
 
     const double batchedTable = summarize(batched).median;
+    const double grownTable = summarize(grown).median;
+    if (batchedTable > grownTable) {
+      error = formatString("one call grew the table in %f ms and one view at a time took %f ms, so the ratio "
+        "this suite exists to record is inverted", batchedTable, grownTable);
+      return false;
+    }
+
     Recorder& recorder = context.recorder();
     record(recorder, "vendor", "vendor.descriptor_growth.ms_per_table", "ms", grown,
       MetricPolicy{ true, 8.0, 0.002 });
     recorder.noteNumber("vendor.descriptor_growth.ms_per_table_batched", batchedTable);
-    recorder.noteNumber("vendor.descriptor_growth.table_views", double(kTableViews));
-    recorder.noteNumber("vendor.descriptor_growth.max_srv_slots_bound", double(kTableViews));
-    recorder.note("vendor.descriptor_growth.table_def",
-      "the widest table a Direct3D 11 draw can be bound to is 128 views "
-      "(D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT); a 1024-view table has no Direct3D 11 representation, "
-      "so the growth measured here is 1 call against 128");
+    recorder.noteNumber("vendor.descriptor_growth.ms_per_table_one_at_a_time", grownTable);
+    recorder.noteNumber("vendor.descriptor_growth.table_views_requested", double(kTableViews));
+    recorder.note("vendor.descriptor_growth.table_def", formatString(
+      "the table is the %u views Direct3D 11 can bind to one draw, which is the width the suite asked for: the "
+      "pixel shader reads slot 0 only, so a driver may legitimately drop the other slots and this note says nothing "
+      "about what it accepted. The one-at-a-time path is gated as the metric, the single-call path is information",
+      kTableViews));
     recorder.note("vendor.descriptor_growth.binding_tier",
       "not reachable: Direct3D 11 does not expose the D3D12 resource binding tier, and this benchmark stays in "
       "the Direct3D 11 API");
@@ -283,53 +419,80 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   //
   // What Present costs on this driver with the modes DXUP offers. Which mode a
   // driver makes cheap is not the same on NVIDIA and AMD, so the immediate path
-  // is measured on its own, with the queue drained every eight frames so the
-  // sample is the swap chain's submission and not the driver's queue depth.
+  // is measured on its own.
+  //
+  // The window is shown for the series: a present is only paced to the display
+  // for a window the desktop composes, and a hidden one answers at once instead
+  // of presenting. Every frame is drained, so each sample is one present and the
+  // work it waited for rather than the submit path with the queue filling behind
+  // it. A present the desktop ignored is not a cheap frame, so the series fails
+  // when one failed and skips when every one was occluded.
   bool vendorPresentModel(Context& context, std::string& error) {
-    constexpr unsigned kFrames = 240;
-    constexpr unsigned kWarmUpFrames = 32;
-    constexpr unsigned kDrainEvery = 8;
-    constexpr unsigned kPresentProbes = 8;
+    static constexpr unsigned kFrames = 240;
+    static constexpr unsigned kWarmUpFrames = 32;
+    static constexpr unsigned kDrainEveryFrame = 1;
+    static constexpr unsigned kSyncInterval = 0;
 
-    Recorder& recorder = context.recorder();
-    // What this driver reports about its present path. The swap chain is the
-    // harness's one chain, created with the blt model by bench_common.cpp; a
-    // suite cannot reach its description, so the model is what the harness
-    // created rather than a probed value, and tearing is asked of DXGI directly.
-    bool tearingSupported = false;
-    recorder.note("vendor.present_model.swap_effect", "DXGI_SWAP_EFFECT_DISCARD (blt model)");
-    recorder.note("vendor.present_model.tearing_supported",
-      presentAllowsTearing(context.device(), tearingSupported) ? (tearingSupported ? "true" : "false") : "unknown");
-    recorder.note("vendor.present_model.sync_interval", "0");
-    recorder.noteNumber("vendor.present_model.width", double(context.backBufferWidth()));
-    recorder.noteNumber("vendor.present_model.height", double(context.backBufferHeight()));
-    recorder.note("vendor.present_model.format",
-      formatString("%u", static_cast<unsigned>(context.backBufferFormat())));
-
-    // A hidden window that DXGI decides is occluded answers DXGI_STATUS_OCCLUDED
-    // and then no present happened: the suite skips rather than time a short
-    // circuit, because a made-up number is worse than a recorded skip.
-    for (unsigned probe = 0; probe < kPresentProbes; probe++) {
-      const HRESULT hr = context.present(0, 0);
-      if (hr == DXGI_STATUS_OCCLUDED) {
-        error = "SKIP: the benchmark window is occluded, so Present measures nothing";
-        return false;
-      }
-      if (FAILED(hr)) {
-        error = "Present(sync interval 0) failed: " + formatHResult(hr);
-        return false;
-      }
+    IDXGISwapChain* chain = context.swapChain();
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    if (!chain || FAILED(chain->GetDesc(&desc))) {
+      error = "the swap chain could not be described, so this Present path cannot be recorded";
+      return false;
     }
 
+    Recorder& recorder = context.recorder();
+    recorder.note("vendor.present_model.swap_effect", swapEffectName(desc.SwapEffect));
+    recorder.noteNumber("vendor.present_model.buffer_count", double(desc.BufferCount));
+    recorder.noteNumber("vendor.present_model.swap_chain_flags", double(desc.Flags));
+    recorder.noteNumber("vendor.present_model.width", double(desc.BufferDesc.Width));
+    recorder.noteNumber("vendor.present_model.height", double(desc.BufferDesc.Height));
+    recorder.note("vendor.present_model.format",
+      formatString("%u", static_cast<unsigned>(desc.BufferDesc.Format)));
+
+    // Tearing is an adapter and factory capability; the chain being measured is
+    // a separate object, and its own description says whether it could use it.
+    bool tearingSupported = false;
+    const bool tearingKnown = presentAllowsTearing(context.device(), tearingSupported);
+    const bool chainAllowsTearing = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+    recorder.note("vendor.present_model.tearing_capability",
+      tearingKnown ? (tearingSupported ? "supported" : "unsupported") : "unknown");
+    recorder.note("vendor.present_model.tearing_note", chainAllowsTearing
+      ? "the chain description requests DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, so the series below can present with tearing"
+      : "adapter capability only: the chain description does not request DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, so "
+        "the series below is not a teared present path");
+
+    context.setPresentVisible(true);
+    recorder.noteNumber("vendor.present_model.visible", context.presentVisible() ? 1.0 : 0.0);
+    recorder.noteNumber("vendor.present_model.drain_every_frames", double(kDrainEveryFrame));
+    recorder.note("vendor.present_model.present_mode",
+      "sync interval 0 with the window visible, every frame drained: one sample is one present and the GPU work it waited for");
+
     // 240 frames, or more if the run asks for a longer series: the frame itself
-    // holds no work, so a sample is the swap chain's own cost.
+    // holds no work, so a sample is this swap chain's own cost.
     const unsigned frames = (std::max)(kFrames, context.options().samples);
-    const std::vector<double> samples = context.frameTimesMs(frames, kWarmUpFrames, kDrainEvery,
-      [](unsigned) {});
-    record(recorder, "vendor", "vendor.present_model.ms_per_present", "ms", samples,
-      MetricPolicy{ true, 10.0, 0.02 });
-    recorder.noteNumber("vendor.present_model.drain_every_frames", double(kDrainEvery));
+    const Context::FrameSeries series = context.frameSeriesMs(frames, kWarmUpFrames, kDrainEveryFrame,
+      kSyncInterval, [](unsigned) {});
+    context.setPresentVisible(false);
+
     recorder.noteNumber("vendor.present_model.frames", double(frames));
+    recorder.noteNumber("vendor.present_model.occluded_presents", double(series.occluded));
+    recorder.noteNumber("vendor.present_model.failed_presents", double(series.presentFailures));
+    if (series.presentFailures != 0) {
+      error = formatString("Present failed on %u of %zu frames, the first with %s", series.presentFailures,
+        series.ms.size(), formatHResult(series.firstFailure).c_str());
+      return false;
+    }
+    if (series.allOccluded()) {
+      error = "SKIP: the desktop did not compose the benchmark window, so every present measured the submit path";
+      return false;
+    }
+    if (!series.anyTimed()) {
+      error = "the frame series produced no samples";
+      return false;
+    }
+
+    record(recorder, "vendor", "vendor.present_model.ms_per_present", "ms", series.ms,
+      MetricPolicy{ true, 10.0, 0.02 });
     return true;
   }
 
@@ -342,12 +505,28 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   // setting must record the same floor as one without it; a game must not pay
   // for being shown a different GPU.
   //
-  // The adapter and vendor id the device reported are written beside the number,
-  // because that pair is what makes two runs of this suite comparable. The
-  // runner sets the configuration; this suite reads none of it.
+  // A spoofed device reports the spoofed GPU, so the identity in the run line is
+  // the identity the game was shown and cannot by itself say whether a spoof was
+  // configured. The configured vendor and the d3d11.dll the process loaded are
+  // therefore recorded beside it: those two are what make a spoofed run
+  // comparable only with another run of the same configuration.
   bool vendorSpoof(Context& context, std::string& error) {
     Recorder& recorder = context.recorder();
     const AdapterInfo& info = recorder.info();
+    const std::string configured = environmentString("DXUP_BENCH_SPOOF");
+
+    std::string d3d11Path;
+    HMODULE d3d11 = GetModuleHandleA("d3d11.dll");
+    if (d3d11) {
+      char path[MAX_PATH] = {};
+      const DWORD length = GetModuleFileNameA(d3d11, path, sizeof(path));
+      if (length > 0 && length < sizeof(path))
+        d3d11Path = path;
+    }
+
+    recorder.note("vendor.spoof.configured_vendor",
+      configured.empty() ? std::string("none: DXUP_BENCH_SPOOF is not set, so nothing was spoofed") : configured);
+    recorder.note("vendor.spoof.d3d11_module", d3d11Path.empty() ? std::string("unknown") : d3d11Path);
     recorder.note("vendor.spoof.adapter", info.adapter);
     recorder.note("vendor.spoof.vendor", info.vendor);
     recorder.note("vendor.spoof.vendor_id", formatString("0x%04X", info.vendorId));
@@ -355,6 +534,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     recorder.note("vendor.spoof.driver", info.driver);
     recorder.note("vendor.spoof.implementation", info.implementation);
     recorder.note("vendor.spoof.feature_level", featureLevelName(context.device()->GetFeatureLevel()));
+    recorder.note("vendor.spoof.identity_note",
+      "adapter, vendor and ids above are what the device reported, which is the spoofed identity when "
+      "configured_vendor is set; compare a spoofed run only with a run of the same configured_vendor and module");
 
     Target target;
     if (!context.createColorTarget(1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, target, error))
@@ -370,7 +552,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     ID3D11RenderTargetView* rtv = target.rtv.Get();
     immediate->OMSetRenderTargets(1, &rtv, nullptr);
 
-    constexpr unsigned kIterations = 20000;
+    static constexpr unsigned kIterations = 20000;
     double cycles = 0.0;
     const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
       [&](unsigned) { immediate->Draw(3, 0); }, &cycles);
@@ -382,30 +564,44 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   // ---------------------------------------------------------------------------
   // vendor.residency
   //
-  // Eviction and re-upload. A ring of 24 surfaces of 64 MB holds 1.5 GB, more
-  // than an 8 GB card keeps comfortably resident beside a game, and every
-  // iteration releases one surface and creates another: the driver has to make
-  // the new allocation resident and the GPU has to touch it. Heap sizing and
-  // residency behaviour differ per vendor, and this is the stutter an 8 GB card
-  // shows when a game streams textures.
+  // Eviction and re-upload of a texture set. The ring is sized to three quarters
+  // of the adapter's dedicated memory, which is past the budget a driver keeps
+  // resident for one process, so each iteration that creates a surface forces
+  // another one out and the driver pages: the stutter an 8 GB card shows when a
+  // game streams textures.
   //
-  // GPU time, not wall time, because the cost of the upload is on the GPU: a
-  // sample is 16 evictions, each followed by a draw that reads the surface it
-  // created, so the driver has to make that surface resident before the draw
-  // retires. The draw touches a corner of the surface, so the figure is what a
-  // residency acquire costs this driver rather than the bandwidth of copying
-  // 64 MB. A device that cannot hold the ring is skipped with the reason, never
-  // measured as a fast zero.
+  // Every surface is created with 64 MB of content, so a re-creation uploads the
+  // whole level instead of taking whatever the allocator hands back, and the
+  // draw after each creation reads the surface it created. CPU time is the
+  // measurement, because an eviction and that upload are driver calls on the
+  // calling thread; the harness drains the GPU after every sample, so the upload
+  // is consumed rather than queued. A device the ring does not fit on skips with
+  // the budget in the message, never a fast zero.
   bool vendorResidency(Context& context, std::string& error) {
-    constexpr UINT kRingSize = 24;
-    constexpr UINT kSurfaceSize = 4096;   // 4096 x 4096 RGBA8 = 64 MB
-    constexpr UINT kDrawSize = 64;
-    constexpr unsigned kEvictionsPerSample = 16;
+    static constexpr UINT kSurfaceSize = 4096;   // 4096 x 4096 RGBA8 = 64 MB
+    static constexpr UINT kSurfaceBytes = kSurfaceSize * kSurfaceSize * 4;
+    static constexpr UINT kDrawSize = 64;
+    static constexpr unsigned kEvictionsPerSample = 16;
+    static constexpr unsigned kMinimumRing = 24;
 
-    std::vector<Target> ring;
-    if (!createSurfaces(context, kRingSize, kSurfaceSize, kSurfaceSize, D3D11_BIND_SHADER_RESOURCE, ring, error)) {
-      error = "SKIP: this device cannot allocate the 1.5 GB residency ring - " + error;
-      return false;
+    ID3D11Device* device = context.device();
+    const unsigned long long dedicated = adapterDedicatedMemory(device);
+    // Three quarters of the adapter's memory, or the 1.5 GB ring when the
+    // adapter reports none: below the budget no creation can force a page, and
+    // the suite would time allocation and nothing else.
+    unsigned long long ringBytes = dedicated > 0 ? (dedicated / 4ull) * 3ull : (1536ull << 20);
+    unsigned ringSize = static_cast<unsigned>((ringBytes + kSurfaceBytes - 1) / kSurfaceBytes);
+    if (ringSize < kMinimumRing)
+      ringSize = kMinimumRing;
+    ringBytes = static_cast<unsigned long long>(ringSize) * kSurfaceBytes;
+
+    std::vector<unsigned char> content(kSurfaceBytes, static_cast<unsigned char>(0x3c));
+    std::vector<Target> ring(ringSize);
+    for (unsigned slot = 0; slot < ringSize; slot++) {
+      std::string createError;
+      HRESULT hr = S_OK;
+      if (!createUploadSurface(device, kSurfaceSize, content.data(), ring[slot], hr, createError))
+        return residencyCreateFailed(hr, ringBytes, dedicated, createError, error);
     }
 
     Target drawTarget;
@@ -423,9 +619,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     ID3D11RenderTargetView* rtv = drawTarget.rtv.Get();
     immediate->OMSetRenderTargets(1, &rtv, nullptr);
 
-    // Read every surface once before the clock starts: the first read of a
-    // surface is what makes the driver acquire it, and that acquisition is the
-    // cost being measured, not a warm-up the first sample would otherwise hide.
+    // Read every surface once before the clock starts so each view is bound at
+    // least once and the first sample is not paying for descriptor creation.
     for (Target& surface : ring) {
       ID3D11ShaderResourceView* view = surface.srv.Get();
       immediate->PSSetShaderResources(0, 1, &view);
@@ -435,53 +630,63 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     unsigned cursor = 0;
     bool createFailed = false;
-    std::vector<double> samples = context.gpuMsPerPass(context.options().samples, [&]() {
-      for (unsigned i = 0; i < kEvictionsPerSample; i++) {
+    HRESULT createFailure = S_OK;
+    std::string createError;
+    const std::vector<double> samples = context.cpuMsPerIteration(kEvictionsPerSample, context.options().samples,
+      [&](unsigned) {
         if (createFailed)
           return;
-        const unsigned slot = cursor % kRingSize;
+        const unsigned slot = cursor % ringSize;
         cursor++;
         // Unbind before releasing: the context holds a reference until it does,
-        // and a release of a bound view is a different path from the one an
-        // eviction takes.
+        // and a release of a bound view is not the path an eviction takes.
         ID3D11ShaderResourceView* noView = nullptr;
         immediate->PSSetShaderResources(0, 1, &noView);
         ring[slot] = Target();
-        if (!context.createColorTarget(kSurfaceSize, kSurfaceSize, DXGI_FORMAT_R8G8B8A8_UNORM,
-              D3D11_BIND_SHADER_RESOURCE, ring[slot], error)) {
+        HRESULT hr = S_OK;
+        if (!createUploadSurface(device, kSurfaceSize, content.data(), ring[slot], hr, createError)) {
           createFailed = true;
+          createFailure = hr;
           return;
         }
         ID3D11ShaderResourceView* view = ring[slot].srv.Get();
         immediate->PSSetShaderResources(0, 1, &view);
         immediate->Draw(3, 0);
-      }
-    });
+      });
     if (createFailed)
-      return false;
-    if (samples.empty()) {
-      error = "GPU timestamp queries returned no samples";
-      return false;
-    }
-    bool measured = false;
+      return residencyCreateFailed(createFailure, ringBytes, dedicated, createError, error);
+
+    // A sample that is not a positive duration measured nothing, whether the
+    // clock refused to advance or the loop ran without an eviction; a median
+    // built out of those is not a fast eviction.
+    std::vector<double> measured;
+    measured.reserve(samples.size());
+    unsigned rejected = 0;
     for (double sample : samples) {
       if (sample > 0.0)
-        measured = true;
+        measured.push_back(sample);
+      else
+        rejected++;
     }
-    if (!measured) {
-      error = "the driver reported a disjoint GPU timestamp counter, so no eviction was measured";
+    const double median = summarize(measured).median;
+    if (!(median > 0.0)) {
+      error = formatString("no eviction was measured: %u of %zu samples were not positive", rejected, samples.size());
       return false;
     }
-    for (double& sample : samples)
-      sample /= double(kEvictionsPerSample);
 
     Recorder& recorder = context.recorder();
-    const unsigned long long surfaceBytes = static_cast<unsigned long long>(kSurfaceSize) * kSurfaceSize * 4ull;
-    record(recorder, "vendor", "vendor.residency.ms_per_evict", "ms", samples, MetricPolicy{ true, 15.0, 0.05 });
-    recorder.noteNumber("vendor.residency.surface_bytes", double(surfaceBytes));
-    recorder.noteNumber("vendor.residency.ring_bytes", double(surfaceBytes * kRingSize));
-    recorder.noteNumber("vendor.residency.adapter_memory_bytes", double(recorder.info().memoryBytes));
-    recorder.noteNumber("vendor.residency.evictions_per_sample", double(kEvictionsPerSample));
+    record(recorder, "vendor", "vendor.residency.ms_per_evict", "ms", measured, MetricPolicy{ true, 15.0, 0.05 });
+    recorder.noteNumber("vendor.residency.surfaces", double(ringSize));
+    recorder.noteNumber("vendor.residency.surface_bytes", double(kSurfaceBytes));
+    recorder.noteNumber("vendor.residency.ring_bytes", double(ringBytes));
+    recorder.noteNumber("vendor.residency.adapter_memory_bytes", double(dedicated));
+    recorder.noteNumber("vendor.residency.ring_share_of_adapter",
+      dedicated > 0 ? double(ringBytes) / double(dedicated) : 0.0);
+    recorder.noteNumber("vendor.residency.rejected_samples", double(rejected));
+    recorder.note("vendor.residency.ring_def",
+      "the ring is three quarters of the adapter's dedicated memory, or 1.5 GB when the adapter reports none; "
+      "a zero share means the adapter reported no dedicated memory. Every surface is created with 64 MB of "
+      "content, so each re-creation uploads it again");
     return true;
   }
 
@@ -494,7 +699,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       &vendorPresentModel });
     suites.push_back(Suite{ "vendor", "vendor.spoof", "draws under whichever vendor the device reports",
       &vendorSpoof });
-    suites.push_back(Suite{ "vendor", "vendor.residency", "texture eviction and re-upload in a 1.5 GB ring",
+    suites.push_back(Suite{ "vendor", "vendor.residency", "texture eviction and re-upload past the budget",
       &vendorResidency });
   }
 
