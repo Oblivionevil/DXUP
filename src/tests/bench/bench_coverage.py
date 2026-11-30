@@ -2,7 +2,7 @@
 
   python bench_coverage.py --manifest PATH --results FILE [FILE ...]
                            [--require-platform native] [--require-platform dxup]
-                           [--min-samples 5] [--max-spread 20] [--strict] [--json OUT]
+                           [--min-samples 5] [--max-spread 10] [--strict] [--json OUT]
 
 The manifest names every risk a performance change can introduce and the metric
 ids that prove the risk was measured. A run missing an id is reported under its
@@ -14,13 +14,17 @@ incomplete (or a --strict finding failed), 2 usage error or unreadable input.
 """
 import argparse
 import json
+import math
 import os
 import sys
 
 RESULTS_SCHEMA = 'dxup-bench/1'
 MANIFEST_SCHEMA = 'dxup-bench-manifest/1'
 DEFAULT_MIN_SAMPLES = 5
-DEFAULT_MAX_SPREAD = 20.0
+# The noise budget, defined once: bench_compare.py imports this number, so a
+# metric can never pass coverage here and be refused as noise there.
+DEFAULT_NOISE_PCT = 10.0
+DEFAULT_MAX_SPREAD = DEFAULT_NOISE_PCT
 
 
 class InputError(Exception):
@@ -161,28 +165,52 @@ def metric_findings(appearances, min_samples, max_spread):
     worst_spread = None
     worst_spread_file = None
     zero_file = None
+    missing_median_file = None
+    bad_spread_file = None
+    missing_count_file = None
     for appearance in appearances:
         count = appearance.get('count')
-        if isinstance(count, (int, float)):
-            if worst_count is None or count < worst_count:
-                worst_count = count
-                worst_count_file = appearance['file']
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
+            if missing_count_file is None:
+                missing_count_file = appearance['file']
+        elif worst_count is None or count < worst_count:
+            worst_count = count
+            worst_count_file = appearance['file']
         spread = appearance.get('spreadPct')
-        if isinstance(spread, (int, float)):
-            if worst_spread is None or spread > worst_spread:
-                worst_spread = spread
-                worst_spread_file = appearance['file']
+        if isinstance(spread, bool) or not isinstance(spread, (int, float)) or \
+                not math.isfinite(float(spread)):
+            if bad_spread_file is None:
+                bad_spread_file = appearance['file']
+        elif worst_spread is None or spread > worst_spread:
+            worst_spread = spread
+            worst_spread_file = appearance['file']
         median = appearance.get('median')
-        if median == 0 and zero_file is None:
+        if isinstance(median, bool) or not isinstance(median, (int, float)) or \
+                not math.isfinite(float(median)):
+            # A line without a usable median measured nothing, and a comparison
+            # can never gate it: that is a coverage gap, not a thin sample.
+            if missing_median_file is None:
+                missing_median_file = appearance['file']
+        elif median == 0 and zero_file is None:
             zero_file = appearance['file']
     if worst_count is not None and worst_count < min_samples:
         findings.append('%d sample(s) < %d required' % (worst_count, min_samples))
-    if worst_spread is not None and worst_spread > max_spread:
+    if missing_count_file is not None:
+        findings.append('count missing: the metric line does not say how many samples '
+                        'it summarises')
+    if bad_spread_file is not None:
+        findings.append('spreadPct missing or not a finite number: the metric measured '
+                        'nothing usable')
+    elif worst_spread is not None and worst_spread > max_spread:
         findings.append('spread %s%% > %s%%' % (format_number(worst_spread),
                                                 format_number(max_spread)))
+    if missing_median_file is not None:
+        findings.append('median missing or not a finite number: the metric measured '
+                        'nothing a comparison could gate')
     if zero_file is not None:
         findings.append('median 0: the metric measured nothing')
-    files = [worst_count_file, worst_spread_file, zero_file]
+    files = [worst_count_file, worst_spread_file, missing_count_file, bad_spread_file,
+             missing_median_file, zero_file]
     files = [name for name in files if name]
     return findings, (files[0] if files else None)
 

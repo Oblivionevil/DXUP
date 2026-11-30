@@ -98,12 +98,17 @@ function Show-Usage {
 }
 
 function Assert-CleanLabel {
-  param([string]$Name)
+  param(
+    [string]$Name,
+    [switch]$MakeBaseline
+  )
 
-  if ($Name -eq 'baseline') {
-    # The default baseline directory is artifacts\benchmarks\baseline: a run
-    # labelled the same would be deleted as the baseline on the next update.
-    throw "-Label '$Name' collides with the default baseline directory. Choose another label."
+  if ($Name -eq 'baseline' -and -not $MakeBaseline) {
+    # artifacts\benchmarks\baseline is the default baseline directory: a plain
+    # run labelled the same would be replaced as the baseline on the next
+    # update. With -UpdateBaseline the label *is* the destination, which is what
+    # the examples document, so it is allowed.
+    throw "-Label '$Name' is the default baseline directory. Add -UpdateBaseline to record this run as the baseline, or choose another label."
   }
   if ($Name -match '[\\/:*?"<>|]') {
     throw "-Label '$Name' contains a character a directory name cannot carry."
@@ -219,19 +224,35 @@ function Stage-RunDirectory {
     'src\d3d8\d3d8.dll',
     'src\ddraw\ddraw.dll'
   )
-  $copied = 0
   foreach ($relative in $wrappers) {
     if (Copy-OptionalFile -Source (Join-Path $buildRoot $relative) -Destination $Directory) {
-      $copied++
-    } else {
-      Write-Host "    note: $relative is not in the build, not staged"
+      continue
     }
+    Write-Host "    note: $relative is not in the build, not staged"
   }
   if (-not (Test-Path (Join-Path $Directory 'd3d11.dll')) -and
       -not (Test-Path (Join-Path $Directory 'dxgi.dll'))) {
     # Without either, dxup_bench.exe loads Windows' Direct3D 11 and the "dxup"
     # run would be a second native run compared against itself.
     throw "No DXUP wrapper was staged into ${Directory}: the dxup run would load Windows' Direct3D 11. Build src\d3d11 first."
+  }
+  if (-not $NoD3d9 -and -not (Test-Path (Join-Path $Directory 'd3d9.dll'))) {
+    # dxup_bench_d3d9.exe resolves d3d9.dll beside itself first, so a missing
+    # wrapper is not a skipped suite: the executable loads Windows' d3d9.dll and
+    # records native numbers under DXUP_BENCH_IMPL=dxup. The translate group is
+    # behind enable_ddraw (meson_options.txt), so that is the option to check.
+    throw "d3d9.dll was not staged into ${Directory}. A Direct3D 9 run there would measure Windows' runtime and be labelled dxup. Build with -Denable_ddraw=true (meson_options.txt) or pass -NoD3d9."
+  }
+  if (-not $NoD3d9 -and -not (Test-Path (Join-Path $Directory 'd3d8.dll'))) {
+    # The translate group's d3d8 area (translate.d3d8_fvf) goes through
+    # d3d8.dll onto Direct3D 11: without it that metric cannot be measured and
+    # the coverage check would report a gap after every run. A -Suite filter may
+    # exclude the d3d8 suites, and only the filter can say, so it downgrades the
+    # error to a note.
+    if ([string]::IsNullOrEmpty($Suite)) {
+      throw "d3d8.dll was not staged into ${Directory}, and the translate group needs it for translate.d3d8_fvf. Build with -Denable_ddraw=true (meson_options.txt) or pass -NoD3d9."
+    }
+    Write-Host '    note: d3d8.dll is not staged; the d3d8 translate suites will skip'
   }
 }
 
@@ -321,11 +342,7 @@ function Invoke-BenchmarkExecutable {
     $tail = Get-LogTail -Path $LogPath
     throw "$Executable ($Impl, repetition $Repetition) exited with code $exitCode. Log: $LogPath`n$tail"
   }
-  if ($after -le $before) {
-    # A zero exit code with no numbers is how a dead benchmark hides.
-    $tail = Get-LogTail -Path $LogPath
-    throw "$Executable ($Impl, repetition $Repetition) wrote no metric line to $resultsPath. Log: $LogPath`n$tail"
-  }
+  return ($after - $before)
 }
 
 function Get-GpuWorkloadProcesses {
@@ -351,10 +368,10 @@ function Get-GpuWorkloadProcesses {
   return $running
 }
 
-function Get-MetricSpreads {
+function Get-MetricRecords {
   param([string[]]$Paths)
 
-  $values = New-Object System.Collections.Generic.List[double]
+  $records = @()
   foreach ($path in $Paths) {
     foreach ($line in @(Get-Content -LiteralPath $path)) {
       if ([string]::IsNullOrWhiteSpace($line)) {
@@ -364,13 +381,99 @@ function Get-MetricSpreads {
       if ((Get-Field $record 'kind') -ne 'metric') {
         continue
       }
-      $spread = Get-Field $record 'spreadPct'
-      if ($null -ne $spread) {
-        $values.Add([double]$spread)
-      }
+      $records += $record
+    }
+  }
+  return $records
+}
+
+function Get-NoisyMetricText {
+  param($Records, [double]$Budget)
+
+  # Every gate in bench_compare.py is per metric, so one metric above the budget
+  # is what makes a run unusable - not the median over all of them.
+  $texts = @()
+  $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+  foreach ($record in $Records) {
+    $spread = Get-Field $record 'spreadPct'
+    if ($null -eq $spread) {
+      continue
+    }
+    if ([double]$spread -gt $Budget) {
+      $texts += ('{0} {1} ({2}%)' -f [string](Get-Field $record 'suite'),
+        [string](Get-Field $record 'id'),
+        [string]::Format($invariant, '{0:0.0}', [double]$spread))
+    }
+  }
+  return $texts
+}
+
+function Get-SpreadValues {
+  param($Records)
+
+  $values = New-Object System.Collections.Generic.List[double]
+  foreach ($record in $Records) {
+    $spread = Get-Field $record 'spreadPct'
+    if ($null -ne $spread) {
+      $values.Add([double]$spread)
     }
   }
   return $values
+}
+
+function Get-ManifestGroupIds {
+  param([string]$Path, [string]$Group)
+
+  $manifest = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+  $ids = @()
+  foreach ($entry in @(Get-Field $manifest 'groups')) {
+    if ([string](Get-Field $entry 'group') -ne $Group) {
+      continue
+    }
+    foreach ($area in @(Get-Field $entry 'areas')) {
+      foreach ($id in @(Get-Field $area 'metrics')) {
+        $ids += [string]$id
+      }
+    }
+  }
+  return $ids
+}
+
+function Get-RecordedIds {
+  param([string[]]$Paths)
+
+  $seen = @{}
+  $ids = @()
+  foreach ($record in @(Get-MetricRecords -Paths $Paths)) {
+    $id = [string](Get-Field $record 'id')
+    if (-not [string]::IsNullOrEmpty($id) -and -not $seen.ContainsKey($id)) {
+      $seen[$id] = $true
+      $ids += $id
+    }
+  }
+  return $ids
+}
+
+function Get-SideCommit {
+  param([string[]]$Paths)
+
+  $commits = @{}
+  foreach ($path in $Paths) {
+    foreach ($line in @(Get-Content -LiteralPath $path)) {
+      if ([string]::IsNullOrWhiteSpace($line)) {
+        continue
+      }
+      $record = $line | ConvertFrom-Json
+      if ((Get-Field $record 'kind') -ne 'run') {
+        continue
+      }
+      $value = [string](Get-Field $record 'commit')
+      if (-not [string]::IsNullOrEmpty($value)) {
+        $commits[$value] = $true
+      }
+    }
+  }
+  return (@($commits.Keys) -join ',')
 }
 
 function Get-MedianValue {
@@ -405,6 +508,11 @@ if (-not [string]::IsNullOrEmpty($Group)) {
   if ($allowedGroups -notcontains $Group) {
     throw "-Group '$Group' is not one of: $($allowedGroups -join ', ')."
   }
+  if ($Group -eq 'translate' -and $NoD3d9) {
+    # The translate group lives in dxup_bench_d3d9.exe, which -NoD3d9 excludes:
+    # the pair would run nothing and report a pass.
+    throw '-Group translate needs dxup_bench_d3d9.exe; drop -NoD3d9 to run the translate group.'
+  }
 }
 if ($UpdateBaseline -and [string]::IsNullOrEmpty($Baseline)) {
   $baselineDirectory = Join-Path $runRoot 'baseline'
@@ -424,11 +532,12 @@ else {
 if ([string]::IsNullOrEmpty($Label)) {
   $Label = Get-Date -Format 'yyyyMMdd-HHmmss'
 }
-Assert-CleanLabel -Name $Label
-if ($UpdateBaseline -and [System.IO.Path]::GetFullPath($baselineDirectory) -eq
-    [System.IO.Path]::GetFullPath((Join-Path $runRoot $Label))) {
-  throw "-UpdateBaseline would copy $Label onto itself."
-}
+Assert-CleanLabel -Name $Label -MakeBaseline:$UpdateBaseline
+$labelDirectory = Join-Path $runRoot $Label
+# -Label baseline -UpdateBaseline makes the run directory the baseline itself:
+# there is nothing to copy, and copying it onto itself would delete it first.
+$labelIsBaseline = $UpdateBaseline -and -not [string]::IsNullOrEmpty($baselineDirectory) -and
+  [System.IO.Path]::GetFullPath($baselineDirectory) -eq [System.IO.Path]::GetFullPath($labelDirectory)
 
 if ($Build) {
   Invoke-Build
@@ -454,7 +563,6 @@ if ($null -eq $python) {
   throw 'python was not found on PATH. bench_coverage.py and bench_compare.py cannot run; install Python 3.11 or later.'
 }
 
-$labelDirectory = Join-Path $runRoot $Label
 $nativeDirectory = Join-Path $labelDirectory 'native'
 $dxupDirectory = Join-Path $labelDirectory 'dxup'
 
@@ -488,15 +596,16 @@ if (-not $runD3d9 -and -not $NoD3d9) {
 }
 
 $resultFiles = @()
+$implementations = @('native', 'dxup')
 
 for ($rep = 1; $rep -le $Repeat; $rep++) {
-  # Alternating the order spreads thermal drift and background load across both
-  # implementations instead of letting one side always run on a warmer GPU.
-  if ($rep % 2 -eq 1) {
-    $order = @('native', 'dxup')
-  }
-  else {
-    $order = @('dxup', 'native')
+  # Rotating the order spreads thermal drift and background load across the
+  # implementations instead of letting one side always run on a warmer GPU. With
+  # two implementations and an odd count, one side leads by exactly one
+  # repetition; rotation keeps that bound for any count.
+  $order = @()
+  for ($step = 0; $step -lt $implementations.Count; $step++) {
+    $order += $implementations[($rep - 1 + $step) % $implementations.Count]
   }
   foreach ($impl in $order) {
     if ($impl -eq 'dxup') {
@@ -512,20 +621,32 @@ for ($rep = 1; $rep -le $Repeat; $rep++) {
       $baseArguments += "--suite=$Suite"
     }
 
+    # Each executable owns a set of suites, and a -Suite or -Group filter can
+    # match one and not the other. Only the implementation whose runs all wrote
+    # nothing is a dead measurement, so the totals are checked below.
+    $measured = 0
+    $logPaths = @()
     if ($runD3d11) {
       $d3d11Arguments = $baseArguments
       if (-not [string]::IsNullOrEmpty($Group)) {
         $d3d11Arguments += "--group=$Group"
       }
       $logPath = Join-Path $runDirectory "run-$rep.log"
-      Invoke-BenchmarkExecutable -Impl $impl -RunDirectory $runDirectory -Executable 'dxup_bench.exe' `
-        -LogPath $logPath -Repetition $rep -Arguments $d3d11Arguments
+      $measured += Invoke-BenchmarkExecutable -Impl $impl -RunDirectory $runDirectory `
+        -Executable 'dxup_bench.exe' -LogPath $logPath -Repetition $rep -Arguments $d3d11Arguments
+      $logPaths += $logPath
     }
     if ($runD3d9) {
       # The Direct3D 9 runner has no --group: it is only ever the translate group.
       $logPath = Join-Path $runDirectory "run-$rep.d3d9.log"
-      Invoke-BenchmarkExecutable -Impl $impl -RunDirectory $runDirectory -Executable 'dxup_bench_d3d9.exe' `
-        -LogPath $logPath -Repetition $rep -Arguments $baseArguments
+      $measured += Invoke-BenchmarkExecutable -Impl $impl -RunDirectory $runDirectory `
+        -Executable 'dxup_bench_d3d9.exe' -LogPath $logPath -Repetition $rep -Arguments $baseArguments
+      $logPaths += $logPath
+    }
+    if ($measured -le 0) {
+      # A zero exit code with no numbers anywhere is how a dead benchmark hides.
+      $tail = (Get-LogTail -Path $logPaths[0])
+      throw "$impl repetition $rep wrote no metric line to $resultsPath with the current -Suite/-Group filter. Logs: $($logPaths -join ', ')`n$tail"
     }
     if (Test-Path $resultsPath) {
       $resultFiles += $resultsPath
@@ -535,8 +656,10 @@ for ($rep = 1; $rep -le $Repeat; $rep++) {
 # Both implementations append to their own results-<rep>.jsonl, one run line per
 # executable in it, so the coverage tool sees every metric of the run.
 
-$spreads = Get-MetricSpreads -Paths $resultFiles
+$metricRecords = @(Get-MetricRecords -Paths $resultFiles)
+$spreads = Get-SpreadValues -Records $metricRecords
 $medianSpread = Get-MedianValue -Values $spreads
+$noisyMetrics = @(Get-NoisyMetricText -Records $metricRecords -Budget $noiseBudgetPct)
 $worstSpread = $null
 foreach ($spread in $spreads) {
   if ($null -eq $worstSpread -or $spread -gt $worstSpread) {
@@ -577,13 +700,21 @@ $topWorst = @()
 if ($UpdateBaseline) {
   if (-not [string]::IsNullOrEmpty($baselineDirectory)) {
     $resolvedBaseline = [System.IO.Path]::GetFullPath($baselineDirectory)
-    if (Test-Path $resolvedBaseline) {
-      Remove-Item $resolvedBaseline -Recurse -Force
+    if ($labelIsBaseline) {
+      # -Label baseline -UpdateBaseline: the run directory already is the
+      # baseline, so the only thing left is to say so.
+      $comparisonVerdict = "this run is the baseline at $resolvedBaseline"
+      Write-Host "    baseline: $resolvedBaseline (this run is the baseline)"
     }
-    New-Item -ItemType Directory -Path $resolvedBaseline | Out-Null
-    Copy-Item -Path (Join-Path $labelDirectory '*') -Destination $resolvedBaseline -Recurse -Force
-    $comparisonVerdict = "baseline updated at $resolvedBaseline (this run is the new baseline)"
-    Write-Host "    baseline: $resolvedBaseline (replaced by this run)"
+    else {
+      if (Test-Path $resolvedBaseline) {
+        Remove-Item $resolvedBaseline -Recurse -Force
+      }
+      New-Item -ItemType Directory -Path $resolvedBaseline | Out-Null
+      Copy-Item -Path (Join-Path $labelDirectory '*') -Destination $resolvedBaseline -Recurse -Force
+      $comparisonVerdict = "baseline updated at $resolvedBaseline (this run is the new baseline)"
+      Write-Host "    baseline: $resolvedBaseline (replaced by this run)"
+    }
   }
 }
 elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
@@ -597,19 +728,42 @@ elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
   $compareMarkdown = Join-Path $labelDirectory 'compare.md'
   $compareArguments = @($compareTool, '--manifest', $manifestPath,
     '--baseline', $baselineDirectory, '--current', $labelDirectory,
+    '--min-repetitions', [string]$Repeat,
     '--json', $compareJson, '--markdown', $compareMarkdown)
+  if ($narrowed) {
+    # A narrowed run cannot answer for the whole manifest: compare the ids the
+    # run was for. -Group names them through the manifest; a -Suite filter can
+    # only be read from what was recorded, so that is what is used.
+    $onlyIds = @()
+    if (-not [string]::IsNullOrEmpty($Group)) {
+      $onlyIds = @(Get-ManifestGroupIds -Path $manifestPath -Group $Group)
+    }
+    if ($onlyIds.Count -eq 0) {
+      $onlyIds = @(Get-RecordedIds -Paths $resultFiles)
+    }
+    if ($onlyIds.Count -eq 0) {
+      throw "No metric id was recorded, so there is nothing to compare. Baseline: $baselineDirectory"
+    }
+    $compareArguments += @('--only') + $onlyIds
+    Write-Host "    only: $($onlyIds.Count) metric id(s) from this run are compared"
+  }
+  $baselineCommit = Get-SideCommit -Paths (Get-ChildItem -LiteralPath $baselineDirectory -Recurse -Filter '*.jsonl' | ForEach-Object { $_.FullName })
+  if (-not [string]::IsNullOrEmpty($baselineCommit) -and $baselineCommit -ne $commit) {
+    # Comparing across commits is what a baseline is for; the tool wants that
+    # acknowledged, and the two commits printed, so nobody compares by accident.
+    $compareArguments += '--allow-commit-mismatch'
+    Write-Host "    note: baseline commit $baselineCommit, current commit $commit (compared across commits)"
+  }
   & python @compareArguments
   $compareExit = $LASTEXITCODE
+  $comparisonFailed = $compareExit -ne 0
   if ($compareExit -eq 0) {
     $comparisonVerdict = 'PASS'
   }
-  elseif ($compareExit -eq 1) {
-    $comparisonVerdict = 'FAIL (regression or missing metric)'
-    $comparisonFailed = $true
-  }
-  elseif ($compareExit -eq 2) {
-    $comparisonVerdict = 'FAIL (unusable data: another GPU, another driver or a noisy run)'
-    $comparisonFailed = $true
+  elseif ($compareExit -eq 1 -or $compareExit -eq 2) {
+    # A run can hold both a regression and unusable data; exit 2 must not hide
+    # the regression, so the verdict is spelled out from the counts.
+    $comparisonVerdict = "FAIL (see the table above, exit $compareExit)"
   }
   else {
     throw "bench_compare.py failed with exit code $compareExit. Command: python $($compareArguments -join ' ')"
@@ -617,6 +771,19 @@ elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
   if (Test-Path $compareJson) {
     $payload = Get-Content -LiteralPath $compareJson -Raw | ConvertFrom-Json
     $topWorst = @(@(Get-Field $payload 'topWorst') | Where-Object { $null -ne $_ })
+    if ($comparisonFailed) {
+      $counts = Get-Field $payload 'counts'
+      $parts = @()
+      $regressions = [int](Get-Field $counts 'REGRESSION')
+      $unusableCount = [int](Get-Field $counts 'unusable')
+      $missingCount = [int](Get-Field $counts 'missing')
+      if ($regressions -gt 0) { $parts += "$regressions regression(s)" }
+      if ($unusableCount -gt 0) { $parts += "$unusableCount unusable" }
+      if ($missingCount -gt 0) { $parts += "$missingCount missing from the current run" }
+      if ($parts.Count -gt 0) {
+        $comparisonVerdict = "FAIL ($($parts -join ', '))"
+      }
+    }
   }
 }
 
@@ -659,8 +826,13 @@ if ($null -ne $medianSpread) {
   $medianText = [string]::Format($invariant, '{0:0.0}', $medianSpread)
   $worstText = [string]::Format($invariant, '{0:0.0}', $worstSpread)
   Write-Host ("noise:       median spread {0}%, worst {1}% (budget {2}%)" -f $medianText, $worstText, $noiseBudgetPct)
-  if ($medianSpread -gt $noiseBudgetPct) {
-    Write-Warning "the median spread across the recorded metrics is $medianText%, above the $noiseBudgetPct% budget: this run cannot support a verdict. Re-run on a quiet machine."
+  if ($noisyMetrics.Count -gt 0) {
+    # A per-metric gate cannot be summarised by a median: one 19% metric is
+    # enough to make the comparison unusable, whatever the other metrics show.
+    $preview = ($noisyMetrics | Select-Object -First 5) -join ', '
+    Write-Warning ("{0} metric line(s) recorded a spread above the {1}% budget ({2}){3}: this run cannot support a verdict. Re-run on a quiet machine." -f
+      $noisyMetrics.Count, $noiseBudgetPct, $preview,
+      $(if ($noisyMetrics.Count -gt 5) { ', ...' } else { '' }))
   }
 }
 

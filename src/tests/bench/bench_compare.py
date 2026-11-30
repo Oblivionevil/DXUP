@@ -1,39 +1,52 @@
 """Compares two benchmark result sets and decides whether a difference is real.
 
   python bench_compare.py --baseline PATH [PATH ...] --current PATH [PATH ...]
-                          [--manifest PATH] [--tol-scale 1.0]
+                          [--manifest PATH] [--only ID [ID ...]] [--tol-scale 1.0]
                           [--allow-vendor-mismatch] [--allow-driver-mismatch]
+                          [--allow-build-mismatch] [--allow-commit-mismatch]
                           [--min-repetitions 1] [--fail-on-noise 10]
                           [--json OUT] [--markdown OUT]
 
 A PATH is a .jsonl results file or a directory searched recursively for *.jsonl.
 Results are grouped by implementation (native or dxup) and, inside a group, by
-metric id; several appearances of one id (repetitions) are combined before the
-comparison, so a single lucky run cannot decide a verdict.
+metric id; the repetitions of one id, each from its own file, are combined
+before the comparison, so a single lucky run cannot decide a verdict.
 
-Every comparison uses the metric's own policy from the results file: the
-direction that counts as better, the tolerance, the absolute floor, and - for
-frame-time series - the 1% low and hitch gates. A frame metric may never trade a
-better median for more stutter: either gate tripping is a regression, and the
-verdict names the gate.
+Two spreads are reported for every metric and both are gated: the worst spread
+inside a repetition (whether one run is repeatable) and the spread between the
+repetitions (whether the measurement is). A median of medians can sit tight
+while the repetitions disagree, so neither number can stand in for the other.
 
-Data that cannot support a verdict is not compared: a zero, a spread above the
-noise budget, too few repetitions, another GPU or another driver. Those exit 2
-with the reason instead of printing "no regression".
+A baseline is only valid on the hardware, the driver and the build it was
+recorded on, and only under the metric policy it was recorded with. A side that
+mixes GPUs, a driver that changed, a d3d9.dll that went from DXUP's to Windows'
+own, a release baseline against a debug build, a changed directional or frame
+policy: each is unusable data (exit 2, with the reason), never a verdict.
 
 Exit codes: 0 no regressions, 1 at least one regression (or a metric missing
 from the current run), 2 unusable data or a usage error.
 """
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
 
+try:
+    # The noise budget is defined once, in bench_coverage.py, so coverage and
+    # the comparison can never disagree about what "noisy" means.
+    from bench_coverage import DEFAULT_NOISE_PCT
+except ImportError:
+    sys.stderr.write('bench_compare: bench_coverage.py has to sit next to this script: '
+                     'the noise budget is defined there.\n')
+    raise SystemExit(2)
+
 RESULTS_SCHEMA = 'dxup-bench/1'
 MANIFEST_SCHEMA = 'dxup-bench-manifest/1'
-DEFAULT_FAIL_ON_NOISE = 10.0
+DEFAULT_FAIL_ON_NOISE = DEFAULT_NOISE_PCT
 HITCH_TOLERANCE_PER_1000 = 1.0
+D3D9_TAG = '[d3d9: '
 VERDICT_REGRESSION = 'REGRESSION'
 VERDICT_OK = 'ok'
 VERDICT_UNUSABLE = 'unusable'
@@ -86,6 +99,33 @@ def collect_paths(paths):
     return files
 
 
+def split_driver(driver):
+    """(version, the d3d9.dll path the run loaded) from an adapter driver string.
+
+    The Direct3D 9 runner appends which d3d9.dll answered. That path is
+    evidence, not noise: a run that loaded Windows' d3d9.dll measured Windows'
+    runtime whatever DXUP_BENCH_IMPL said, so it is classified instead of
+    stripped.
+    """
+    text = driver or ''
+    start = text.find(D3D9_TAG)
+    if start < 0:
+        return text.strip(), None
+    end = text.find(']', start)
+    path = text[start + len(D3D9_TAG):end if end >= 0 else len(text)].strip()
+    return text[:start].strip(), path or None
+
+
+def module_kind(path):
+    """'system' for Windows' own d3d9.dll, 'staged' for one beside the runner."""
+    if not path:
+        return None
+    windows = os.environ.get('WINDIR') or os.environ.get('SystemRoot') or 'C:\\Windows'
+    home = windows.replace('\\', '/').rstrip('/').lower()
+    normal = path.replace('\\', '/').lower()
+    return 'system' if normal.startswith(home + '/') else 'staged'
+
+
 def read_side(paths):
     """Metric appearances keyed by (impl, id), each carrying its run line."""
     metrics = {}
@@ -122,68 +162,156 @@ def read_side(paths):
             appearance = dict(record)
             appearance['file'] = source
             # The metric line has no hardware of its own: it inherits the run
-            # line that opened the file, which is what the mismatch gates read.
-            for field in ('vendor', 'vendorId', 'deviceId', 'driver', 'commit', 'build'):
+            # line that opened the file, which is what the gates read.
+            version, module = split_driver(run.get('driver'))
+            appearance['driverVersion'] = version
+            appearance['d3d9Path'] = module
+            appearance['d3d9Module'] = module_kind(module)
+            for field in ('vendor', 'vendorId', 'deviceId', 'commit', 'build', 'started'):
                 appearance[field] = run.get(field)
             metrics.setdefault((impl, ident), []).append(appearance)
     return metrics
 
 
-def driver_version(driver):
-    """The version part of a driver string.
+REQUIRED_NUMBERS = ('median', 'spreadPct', 'worst1Pct', 'hitchesPer1000', 'tolPct', 'floor')
 
-    The Direct3D 9 runner appends which d3d9.dll answered to the adapter's
-    driver string, and that path differs between two artifact directories; it
-    describes the run, not the driver, so it must not trip a mismatch.
-    """
-    return (driver or '').split(' [')[0].strip()
+
+def numeric(record, field):
+    value = record.get(field)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def broken_fields(appearances):
+    """The fields a metric line cannot be judged on, named for the report."""
+    broken = set()
+    for appearance in appearances:
+        for field in REQUIRED_NUMBERS:
+            value = appearance.get(field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                broken.add('%s missing' % field)
+            elif not math.isfinite(float(value)):
+                broken.add('%s not a finite number' % field)
+        count = appearance.get('count')
+        if isinstance(count, bool) or not isinstance(count, (int, float)) or count <= 0:
+            broken.add('count missing or 0')
+    return sorted(broken)
 
 
 def combine(appearances):
-    """One metric from its repetitions: median of medians, worst spread, hitches summed."""
-    medians = [float(a.get('median') or 0.0) for a in appearances]
-    spreads = [float(a.get('spreadPct') or 0.0) for a in appearances]
-    low1 = [float(a.get('worst1Pct') or 0.0) for a in appearances]
+    """One metric from its repetitions: per-file medians, both spreads, hitches pooled."""
+    first = appearances[0]
+    per_file = {}
+    for appearance in appearances:
+        per_file.setdefault(appearance['file'], []).append(appearance)
+
+    file_medians = {}
+    file_lows = {}
+    for name, group in per_file.items():
+        medians = [value for value in (numeric(a, 'median') for a in group)
+                   if value is not None]
+        if medians:
+            file_medians[name] = statistics.median(medians)
+        lows = [value for value in (numeric(a, 'worst1Pct') for a in group)
+                if value is not None]
+        if lows:
+            file_lows[name] = statistics.median(lows)
+
+    medians = sorted(file_medians.values())
+    median = statistics.median(medians) if medians else None
+    between = None
+    if median is not None and median > 0 and len(medians) > 1:
+        # How far the repetitions disagree with each other: the variance a
+        # repetition exists to catch, and the one a pooled spread cannot show.
+        between = max(abs(value - median) for value in medians) * 100.0 / median
+    spreads = [value for value in (numeric(a, 'spreadPct') for a in appearances)
+               if value is not None]
     hitches = sum(int(a.get('hitches') or 0) for a in appearances)
     counts = sum(int(a.get('count') or 0) for a in appearances)
-    first = appearances[0]
+    tolerance = numeric(first, 'tolPct')
+    floor = numeric(first, 'floor')
     return {
-        'id': first['id'],
-        'suite': first.get('suite', ''),
-        'unit': first.get('unit', ''),
+        'id': first['id'], 'suite': first.get('suite', ''), 'unit': first.get('unit', ''),
         'dir': first.get('dir', 'lower'),
-        'tolPct': float(first.get('tolPct') or 0.0),
-        'floor': float(first.get('floor') or 0.0),
+        'tolPct': tolerance if tolerance is not None else 0.0,
+        'floor': floor if floor is not None else 0.0,
         'frames': bool(first.get('frames')),
-        'median': statistics.median(medians),
-        'worst1Pct': statistics.median(low1),
-        # Hitches combined as a rate over every sample taken: summing counts
-        # would scale with repetitions instead of describing the run.
-        'hitchesPer1000': (1000.0 * hitches / counts) if counts else
-                          statistics.median([float(a.get('hitchesPer1000') or 0.0)
-                                             for a in appearances]),
-        'hitches': hitches,
-        'spreadPct': max(spreads),
-        'repetitions': len(appearances),
-        'files': [a['file'] for a in appearances],
-        'vendor': first.get('vendor') or 'unknown',
-        'vendorId': first.get('vendorId'),
-        'deviceId': first.get('deviceId'),
-        'driver': first.get('driver') or 'unknown',
-        'commit': first.get('commit') or 'unknown',
-        'build': first.get('build') or 'unknown',
+        'median': median,
+        'worst1Pct': statistics.median(sorted(file_lows.values())) if file_lows else None,
+        'withinSpreadPct': max(spreads) if spreads else None,
+        'betweenSpreadPct': between,
+        'hitchesPer1000': (1000.0 * hitches / counts) if counts else None,
+        'count': counts,
+        'repetitions': len(per_file),
+        'files': sorted(per_file),
+        'broken': broken_fields(appearances),
+        'hardware': sorted({(a.get('vendor') or 'unknown', a.get('vendorId'),
+                             a.get('deviceId')) for a in appearances}, key=str),
+        'drivers': sorted({(a['driverVersion'], a['d3d9Module']) for a in appearances},
+                          key=str),
+        'builds': sorted({a.get('build') or 'unknown' for a in appearances}),
+        'commits': sorted({a.get('commit') or 'unknown' for a in appearances}),
     }
 
 
-def hardware_of(metric):
-    return (metric['vendor'], metric['vendorId'], metric['deviceId'])
+def hex_id(value):
+    return '0x%04X' % value if isinstance(value, int) and not isinstance(value, bool) else 'unknown'
 
 
-def policy_differs(baseline, current):
-    return (baseline['dir'] != current['dir']
-            or baseline['tolPct'] != current['tolPct']
-            or baseline['floor'] != current['floor']
-            or baseline['frames'] != current['frames'])
+def tuple_text(key):
+    return '%s %s:%s' % (key[0], hex_id(key[1]), hex_id(key[2]))
+
+
+def driver_text(key):
+    version, module = key
+    if module is None:
+        return version
+    return '%s [d3d9 %s]' % (version, module)
+
+
+def side_problems(metrics, arguments):
+    """A side recorded on more than one GPU is not a baseline, whatever the flags.
+
+    Checked over every run line of the side, not over the first appearance of a
+    metric: a directory holding two GPUs' files was accepted before because the
+    first file decided the verdict for all of them.
+    """
+    found = {}
+    for (impl, _), appearances in metrics.items():
+        for appearance in appearances:
+            key = (appearance.get('vendor') or 'unknown', appearance.get('vendorId'),
+                   appearance.get('deviceId'))
+            found.setdefault(impl, set()).add(key)
+    reasons = {}
+    for impl, keys in found.items():
+        if len(keys) > 1:
+            listed = ', '.join(sorted(tuple_text(key) for key in keys))
+            if arguments.allow_vendor_mismatch:
+                reasons.setdefault(impl, []).append(
+                    'this side mixes %d GPUs (%s); --allow-vendor-mismatch was given, '
+                    'but a mixed side is not a baseline' % (len(keys), listed))
+            else:
+                reasons.setdefault(impl, []).append(
+                    'this side mixes %d GPUs: %s' % (len(keys), listed))
+    return reasons
+
+
+def policy_changes(baseline, current):
+    changed = []
+    for field in ('dir', 'tolPct', 'floor', 'frames'):
+        if baseline[field] != current[field]:
+            changed.append('%s %s -> %s' % (field, show_value(baseline[field]),
+                                            show_value(current[field])))
+    return changed
+
+
+def show_value(value):
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, float):
+        return '%.6g' % value
+    return str(value)
 
 
 def worse_than(value, reference, tolerance, floor, higher_is_better):
@@ -209,73 +337,130 @@ def gate_regression(baseline_value, current_value, tolerance, floor, higher_is_b
             better_than(current_value, baseline_value, tolerance, floor, higher_is_better))
 
 
-def compare_metric(impl, ident, baseline, current, arguments):
+def hitch_tolerance(samples):
+    """Per-1000 tolerance for a hitch count.
+
+    A rate moves in steps of 1000 / count, so a flat 1.0 per 1000 turns one
+    ordinary outlier in a 7-sample run (142.9 per 1000) into a regression. Two
+    samples' worth of granularity, never below the flat 1.0.
+    """
+    if not samples or samples <= 0:
+        return HITCH_TOLERANCE_PER_1000
+    return max(HITCH_TOLERANCE_PER_1000, 2.0 * 1000.0 / samples)
+
+
+def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
     """The row for one metric present on both sides, with its verdict."""
+    within = [value for value in (baseline['withinSpreadPct'], current['withinSpreadPct'])
+              if value is not None]
+    between = [value for value in (baseline['betweenSpreadPct'],
+                                   current['betweenSpreadPct']) if value is not None]
     row = {
         'impl': impl, 'id': ident, 'suite': current['suite'], 'unit': current['unit'],
         'dir': current['dir'], 'tolPct': current['tolPct'], 'floor': current['floor'],
         'frames': current['frames'],
         'baseline': baseline['median'], 'current': current['median'],
-        'delta': current['median'] - baseline['median'],
-        'deltaPct': delta_pct(baseline['median'], current['median']),
+        'delta': None, 'deltaPct': None,
         'baselineLow1Pct': baseline['worst1Pct'], 'currentLow1Pct': current['worst1Pct'],
-        'low1PctDeltaPct': delta_pct(baseline['worst1Pct'], current['worst1Pct']),
+        'low1PctDeltaPct': None,
+        'withinSpreadPct': max(within) if within else None,
+        'betweenSpreadPct': max(between) if between else None,
+        'baselineSpreadPct': baseline['withinSpreadPct'],
+        'currentSpreadPct': current['withinSpreadPct'],
+        'baselineBetweenSpreadPct': baseline['betweenSpreadPct'],
+        'currentBetweenSpreadPct': current['betweenSpreadPct'],
         'baselineHitchesPer1000': baseline['hitchesPer1000'],
         'currentHitchesPer1000': current['hitchesPer1000'],
+        'hitchTolerancePer1000': None,
+        'hitchSamples': None,
         'repetitions': min(baseline['repetitions'], current['repetitions']),
-        'reasons': [], 'gates': [], 'tradeOffs': [], 'verdict': VERDICT_OK,
+        'reasons': [], 'gates': [], 'tradeOffs': [], 'notes': [],
+        'verdict': VERDICT_OK,
     }
-    tolerance = current['tolPct'] * arguments.tol_scale / 100.0
-    higher_is_better = current['dir'] == 'higher'
+    if baseline['median'] is not None and current['median'] is not None:
+        row['delta'] = current['median'] - baseline['median']
+        row['deltaPct'] = delta_pct(baseline['median'], current['median'])
+    if baseline['worst1Pct'] is not None and current['worst1Pct'] is not None:
+        row['low1PctDeltaPct'] = delta_pct(baseline['worst1Pct'], current['worst1Pct'])
 
-    # Unusable data first: a verdict from another GPU, another driver or a
-    # noisy run would be a claim the numbers cannot support.
-    if baseline['median'] == 0.0 or current['median'] == 0.0:
-        side = 'baseline' if baseline['median'] == 0.0 else 'current'
-        row['reasons'].append('%s median is 0: the metric measured nothing' % side)
-    if current['frames'] and (baseline['worst1Pct'] == 0.0 or current['worst1Pct'] == 0.0):
-        # A frame series whose slowest samples are 0 also means the timer
-        # answered nothing; a 0 there would read as a 1% low win.
-        side = 'baseline' if baseline['worst1Pct'] == 0.0 else 'current'
-        row['reasons'].append('%s 1%% low is 0: the frame timer answered nothing' % side)
-    if baseline['spreadPct'] > arguments.fail_on_noise:
-        row['reasons'].append('baseline spread %s%% > noise budget %s%%'
-                              % (format_number(baseline['spreadPct']),
-                                 format_number(arguments.fail_on_noise)))
-    if current['spreadPct'] > arguments.fail_on_noise:
-        row['reasons'].append('current spread %s%% > noise budget %s%%'
-                              % (format_number(current['spreadPct']),
-                                 format_number(arguments.fail_on_noise)))
-    if baseline['repetitions'] < arguments.min_repetitions:
-        row['reasons'].append('baseline has %d repetition(s) < %d required'
-                              % (baseline['repetitions'], arguments.min_repetitions))
-    if current['repetitions'] < arguments.min_repetitions:
-        row['reasons'].append('current has %d repetition(s) < %d required'
-                              % (current['repetitions'], arguments.min_repetitions))
-    if hardware_of(baseline) != hardware_of(current) and not arguments.allow_vendor_mismatch:
-        row['reasons'].append('vendor mismatch: baseline %s, current %s'
-                              % (describe_hardware(baseline), describe_hardware(current)))
-    if (driver_version(baseline['driver']) != driver_version(current['driver'])
-            and not arguments.allow_driver_mismatch):
-        row['reasons'].append('driver mismatch: baseline %s, current %s'
-                              % (baseline['driver'], current['driver']))
-    if policy_differs(baseline, current):
-        # The policy lives in the code under test: the current side decides how
-        # this comparison is judged, and the change is named so it is not hidden.
-        row['notes'] = ['policy changed since the baseline (tol %s%% -> %s%%, floor %s -> %s)'
-                        % (format_number(baseline['tolPct']), format_number(current['tolPct']),
-                           format_number(baseline['floor']), format_number(current['floor']))]
+    # A side-level fault (two GPUs in one side) condemns every metric it touches.
+    row['reasons'].extend(side_reasons.get('baseline', []))
+    row['reasons'].extend(side_reasons.get('current', []))
+
+    # Unusable data first: a verdict from another GPU, another driver, another
+    # build or a noisy run would be a claim the numbers cannot support.
+    for side, metric in (('baseline', baseline), ('current', current)):
+        for field in metric['broken']:
+            row['reasons'].append('%s: %s' % (side, field))
+        if metric['median'] == 0.0:
+            row['reasons'].append('%s median is 0: the metric measured nothing' % side)
+        if metric['frames'] and metric['worst1Pct'] == 0.0:
+            # A frame series whose slowest samples are 0 also means the timer
+            # answered nothing; a 0 there would read as a 1% low win.
+            row['reasons'].append('%s 1%% low is 0: the frame timer answered nothing'
+                                  % side)
+        if metric['withinSpreadPct'] is not None and \
+                metric['withinSpreadPct'] > arguments.fail_on_noise:
+            row['reasons'].append('%s spread %s%% > noise budget %s%%'
+                                  % (side, format_number(metric['withinSpreadPct']),
+                                     format_number(arguments.fail_on_noise)))
+        if metric['betweenSpreadPct'] is not None and \
+                metric['betweenSpreadPct'] > arguments.fail_on_noise:
+            row['reasons'].append('%s repetitions disagree by %s%% > noise budget %s%%'
+                                  % (side, format_number(metric['betweenSpreadPct']),
+                                     format_number(arguments.fail_on_noise)))
+        if metric['repetitions'] < arguments.min_repetitions:
+            row['reasons'].append('%s has %d repetition(s) < %d required'
+                                  % (side, metric['repetitions'],
+                                     arguments.min_repetitions))
+        if len(metric['drivers']) > 1 and not arguments.allow_driver_mismatch:
+            row['reasons'].append('%s was recorded on %d drivers: %s'
+                                  % (side, len(metric['drivers']),
+                                     ', '.join(driver_text(key) for key in metric['drivers'])))
+
+    changed = policy_changes(baseline, current)
+    if changed:
+        # The policy is part of the measurement. A refactor that drops frames or
+        # reorders the direction must not silently delete a gate on a stored
+        # baseline, so a difference is fatal and there is no override for it.
+        row['reasons'].append('metric policy changed since the baseline: %s'
+                              % ', '.join(changed))
+
+    if len(baseline['hardware']) == 1 and len(current['hardware']) == 1:
+        if baseline['hardware'] != current['hardware'] and not arguments.allow_vendor_mismatch:
+            row['reasons'].append('vendor mismatch: baseline %s, current %s'
+                                  % (tuple_text(baseline['hardware'][0]),
+                                     tuple_text(current['hardware'][0])))
+    if len(baseline['drivers']) == 1 and len(current['drivers']) == 1:
+        if baseline['drivers'] != current['drivers'] and not arguments.allow_driver_mismatch:
+            row['reasons'].append('driver mismatch: baseline %s, current %s'
+                                  % (driver_text(baseline['drivers'][0]),
+                                     driver_text(current['drivers'][0])))
+    if baseline['builds'] != current['builds'] and not arguments.allow_build_mismatch:
+        row['reasons'].append('build mismatch: baseline %s, current %s'
+                              % (', '.join(baseline['builds']),
+                                 ', '.join(current['builds'])))
+    if baseline['commits'] != current['commits'] and not arguments.allow_commit_mismatch:
+        row['reasons'].append('commit mismatch: baseline %s, current %s '
+                              '(--allow-commit-mismatch compares across commits)'
+                              % (', '.join(baseline['commits']),
+                                 ', '.join(current['commits'])))
+
     if row['reasons']:
         row['verdict'] = VERDICT_UNUSABLE
         return row
 
+    tolerance = current['tolPct'] * arguments.tol_scale / 100.0
+    higher_is_better = current['dir'] == 'higher'
     gates = [('median', baseline['median'], current['median'])]
     if current['frames']:
-        # No change may improve one and worsen another silently.
+        # No change may improve one gate and worsen another silently.
         gates.append(('1% low', baseline['worst1Pct'], current['worst1Pct']))
     regressed = []
     improved = []
     for gate, base_value, cur_value in gates:
+        if base_value is None or cur_value is None:
+            continue
         gate_worse, gate_better = gate_regression(base_value, cur_value, tolerance,
                                                   current['floor'], higher_is_better)
         if gate_worse:
@@ -283,11 +468,16 @@ def compare_metric(impl, ident, baseline, current, arguments):
         if gate_better:
             improved.append(gate)
     if current['frames']:
-        change = current['hitchesPer1000'] - baseline['hitchesPer1000']
-        if change > HITCH_TOLERANCE_PER_1000:
-            regressed.append('hitches')
-        elif change < -HITCH_TOLERANCE_PER_1000:
-            improved.append('hitches')
+        samples = min(baseline['count'], current['count'])
+        row['hitchSamples'] = samples
+        row['hitchTolerancePer1000'] = hitch_tolerance(samples)
+        if baseline['hitchesPer1000'] is not None and \
+                current['hitchesPer1000'] is not None:
+            change = current['hitchesPer1000'] - baseline['hitchesPer1000']
+            if change > row['hitchTolerancePer1000']:
+                regressed.append('hitches')
+            elif change < -row['hitchTolerancePer1000']:
+                improved.append('hitches')
     row['gates'] = regressed
     if regressed:
         row['verdict'] = VERDICT_REGRESSION
@@ -295,14 +485,6 @@ def compare_metric(impl, ident, baseline, current, arguments):
             row['tradeOffs'].append('improved %s while worsening %s'
                                     % (', '.join(improved), ', '.join(regressed)))
     return row
-
-
-def describe_hardware(metric):
-    return '%s %s:%s' % (metric['vendor'], hex_id(metric['vendorId']), hex_id(metric['deviceId']))
-
-
-def hex_id(value):
-    return '0x%04X' % value if isinstance(value, int) else 'unknown'
 
 
 def format_number(value):
@@ -325,40 +507,38 @@ def format_percent(value):
     return '%+.2f' % value
 
 
+HEADER = ('impl', 'id', 'baseline', 'current', 'delta', 'delta %', '1% low %',
+          'spread %', 'between %', 'verdict')
+
+
+def cells_for(row):
+    verdict = row['verdict']
+    if row['verdict'] == VERDICT_REGRESSION:
+        verdict = 'REGRESSION [%s]' % ', '.join(row['gates'])
+    return [row['impl'], row['id'], format_number(row['baseline']),
+            format_number(row['current']), format_delta(row['delta']),
+            format_percent(row['deltaPct']),
+            format_percent(row['low1PctDeltaPct']) if row['frames'] else '-',
+            format_number(row['withinSpreadPct']),
+            format_number(row['betweenSpreadPct']), verdict]
+
+
 def render_table(rows):
-    header = ('impl', 'id', 'baseline', 'current', 'delta', 'delta %', '1% low %', 'verdict')
-    body = []
-    for row in rows:
-        verdict = row['verdict']
-        if row['verdict'] == VERDICT_REGRESSION:
-            verdict = 'REGRESSION [%s]' % ', '.join(row['gates'])
-        body.append((row['impl'], row['id'], format_number(row['baseline']),
-                     format_number(row['current']), format_delta(row['delta']),
-                     format_percent(row['deltaPct']),
-                     format_percent(row['low1PctDeltaPct']) if row['frames'] else '-',
-                     verdict))
-    widths = [max(len(header[i]), *(len(line[i]) for line in body)) if body else len(header[i])
-              for i in range(len(header))]
-    lines = ['  '.join(header[i].ljust(widths[i]) for i in range(len(header))).rstrip()]
-    lines.append('  '.join('-' * widths[i] for i in range(len(header))))
+    body = [cells_for(row) for row in rows]
+    widths = [max([len(HEADER[i])] + [len(line[i]) for line in body])
+              for i in range(len(HEADER))]
+    lines = ['  '.join(HEADER[i].ljust(widths[i]) for i in range(len(HEADER))).rstrip()]
+    lines.append('  '.join('-' * widths[i] for i in range(len(HEADER))))
     for line in body:
-        lines.append('  '.join(line[i].ljust(widths[i]) for i in range(len(header))).rstrip())
+        lines.append('  '.join(line[i].ljust(widths[i]) for i in range(len(HEADER))).rstrip())
     return lines
 
 
 def render_markdown(rows):
-    header = ('impl', 'id', 'baseline', 'current', 'delta', 'delta %', '1% low %', 'verdict')
-    lines = ['| ' + ' | '.join(header) + ' |',
-             '|' + '|'.join(['---'] * len(header)) + '|']
+    lines = ['| ' + ' | '.join(HEADER) + ' |',
+             '|' + '|'.join(['---'] * len(HEADER)) + '|']
     for row in rows:
-        verdict = row['verdict']
-        if row['verdict'] == VERDICT_REGRESSION:
-            verdict = 'REGRESSION [%s]' % ', '.join(row['gates'])
-        cells = [row['impl'], row['id'], format_number(row['baseline']),
-                 format_number(row['current']), format_delta(row['delta']),
-                 format_percent(row['deltaPct']),
-                 format_percent(row['low1PctDeltaPct']) if row['frames'] else '-', verdict]
-        lines.append('| ' + ' | '.join(cells) + ' |')
+        lines.append('| ' + ' | '.join(cells_for(row)) + ' |')
     return lines
 
 
@@ -386,17 +566,28 @@ def parse_arguments(argv):
                         help='current results: .jsonl files or directories')
     parser.add_argument('--manifest', metavar='PATH',
                         help='bench_manifest.json, to name ids outside the contract')
+    parser.add_argument('--only', nargs='+', metavar='ID',
+                        help='compare only these metric ids (a run narrowed by '
+                             '-Group or -Suite); the rest are not compared')
     parser.add_argument('--tol-scale', type=float, default=1.0, metavar='FACTOR',
                         help='multiply every metric tolerance (default 1.0)')
     parser.add_argument('--allow-vendor-mismatch', action='store_true',
                         help='compare runs from different GPUs anyway')
     parser.add_argument('--allow-driver-mismatch', action='store_true',
-                        help='compare runs from different drivers anyway')
+                        help='compare runs from different drivers, or with a d3d9.dll '
+                             'from another place, anyway')
+    parser.add_argument('--allow-build-mismatch', action='store_true',
+                        help='compare a debug build against a release build anyway')
+    parser.add_argument('--allow-commit-mismatch', action='store_true',
+                        help='compare runs from different commits (the normal case '
+                             'for a baseline; the scripted flow passes it)')
     parser.add_argument('--min-repetitions', type=int, default=1, metavar='N',
-                        help='appearances of a metric each side needs (default 1)')
+                        help='repetitions (distinct files) of a metric each side '
+                             'needs (default 1)')
     parser.add_argument('--fail-on-noise', type=float, default=DEFAULT_FAIL_ON_NOISE,
-                        metavar='PCT', help='spreadPct above which a run is noise '
-                                            '(default %g)' % DEFAULT_FAIL_ON_NOISE)
+                        metavar='PCT', help='spread or between-repetition spread above '
+                                            'which a run is noise (default %g)'
+                                            % DEFAULT_FAIL_ON_NOISE)
     parser.add_argument('--json', metavar='OUT', help='write the comparison as JSON')
     parser.add_argument('--markdown', metavar='OUT', help='write the table as Markdown')
     arguments = parser.parse_args(argv)
@@ -445,6 +636,32 @@ def write_json(path, payload):
         raise InputError('%s: cannot write: %s' % (path, error))
 
 
+def new_row(impl, ident, metric, verdict, note):
+    return {
+        'impl': impl, 'id': ident, 'suite': metric['suite'], 'unit': metric['unit'],
+        'dir': metric['dir'], 'tolPct': metric['tolPct'], 'floor': metric['floor'],
+        'frames': metric['frames'],
+        'baseline': metric['median'] if verdict == VERDICT_MISSING else None,
+        'current': metric['median'] if verdict == VERDICT_NEW else None,
+        'delta': None, 'deltaPct': None,
+        'baselineLow1Pct': metric['worst1Pct'] if verdict == VERDICT_MISSING else None,
+        'currentLow1Pct': metric['worst1Pct'] if verdict == VERDICT_NEW else None,
+        'low1PctDeltaPct': None,
+        'withinSpreadPct': metric['withinSpreadPct'],
+        'betweenSpreadPct': metric['betweenSpreadPct'],
+        'baselineSpreadPct': metric['withinSpreadPct'],
+        'currentSpreadPct': metric['withinSpreadPct'],
+        'baselineBetweenSpreadPct': metric['betweenSpreadPct'],
+        'currentBetweenSpreadPct': metric['betweenSpreadPct'],
+        'baselineHitchesPer1000': None, 'currentHitchesPer1000': None,
+        'hitchTolerancePer1000': None,
+        'hitchSamples': None,
+        'repetitions': metric['repetitions'],
+        'reasons': [], 'gates': [], 'tradeOffs': [], 'notes': [note],
+        'verdict': verdict,
+    }
+
+
 def main(argv):
     arguments = parse_arguments(argv)
     try:
@@ -463,49 +680,52 @@ def main(argv):
         sys.stderr.write('bench_compare: no metric lines in the given files\n')
         return 2
 
+    side_reasons = {
+        'baseline': side_problems(baseline_metrics, arguments),
+        'current': side_problems(current_metrics, arguments),
+    }
+    allowed = set(arguments.only) if arguments.only else None
+
     rows = []
     notes = []
+    excluded = set()
     for impl in impls:
         baseline_ids = {ident for (side, ident) in baseline_metrics if side == impl}
         current_ids = {ident for (side, ident) in current_metrics if side == impl}
         for ident in sorted(baseline_ids & current_ids):
-            baseline = combine(baseline_metrics[(impl, ident)])
-            current = combine(current_metrics[(impl, ident)])
-            rows.append(compare_metric(impl, ident, baseline, current, arguments))
+            if allowed is not None and ident not in allowed:
+                excluded.add(ident)
+                continue
+            rows.append(compare_metric(
+                impl, ident,
+                combine(baseline_metrics[(impl, ident)]),
+                combine(current_metrics[(impl, ident)]),
+                arguments,
+                {'baseline': side_reasons['baseline'].get(impl, []),
+                 'current': side_reasons['current'].get(impl, [])}))
         for ident in sorted(current_ids - baseline_ids):
-            current = combine(current_metrics[(impl, ident)])
-            rows.append({'impl': impl, 'id': ident, 'suite': current['suite'],
-                         'unit': current['unit'], 'dir': current['dir'],
-                         'tolPct': current['tolPct'], 'floor': current['floor'],
-                         'frames': current['frames'], 'baseline': None,
-                         'current': current['median'], 'delta': None, 'deltaPct': None,
-                         'baselineLow1Pct': None, 'currentLow1Pct': current['worst1Pct'],
-                         'low1PctDeltaPct': None,
-                         'repetitions': current['repetitions'],
-                         'reasons': [], 'gates': [], 'tradeOffs': [],
-                         'notes': ['no baseline: nothing to compare this id against'],
-                         'verdict': VERDICT_NEW})
+            if allowed is not None and ident not in allowed:
+                excluded.add(ident)
+                continue
+            rows.append(new_row(impl, ident, combine(current_metrics[(impl, ident)]),
+                                VERDICT_NEW,
+                                'no baseline: nothing to compare this id against'))
         for ident in sorted(baseline_ids - current_ids):
-            baseline = combine(baseline_metrics[(impl, ident)])
-            rows.append({'impl': impl, 'id': ident, 'suite': baseline['suite'],
-                         'unit': baseline['unit'], 'dir': baseline['dir'],
-                         'tolPct': baseline['tolPct'], 'floor': baseline['floor'],
-                         'frames': baseline['frames'], 'baseline': baseline['median'],
-                         'current': None, 'delta': None, 'deltaPct': None,
-                         'baselineLow1Pct': baseline['worst1Pct'], 'currentLow1Pct': None,
-                         'low1PctDeltaPct': None,
-                         'repetitions': baseline['repetitions'],
-                         'reasons': ['the current run did not record this metric: '
-                                     'either a coverage gap or a dead benchmark'],
-                         'gates': [], 'tradeOffs': [], 'verdict': VERDICT_MISSING})
+            if allowed is not None and ident not in allowed:
+                excluded.add(ident)
+                continue
+            rows.append(new_row(impl, ident, combine(baseline_metrics[(impl, ident)]),
+                                VERDICT_MISSING,
+                                'the current run did not record this metric: either a '
+                                'coverage gap or a dead benchmark'))
 
     if manifest_ids is not None:
         registered = set(manifest_ids)
         for row in rows:
             if row['id'] not in registered:
-                row.setdefault('notes', []).append('not in the coverage manifest')
+                row['notes'].append('not in the coverage manifest')
     for row in rows:
-        for note in row.get('notes') or []:
+        for note in row['notes']:
             notes.append('%s %s: %s' % (row['impl'], row['id'], note))
 
     rows = sort_rows(rows)
@@ -518,6 +738,14 @@ def main(argv):
 
     print('baseline: %d file(s), %s' % (len(baseline_files), ', '.join(impls)))
     print('current:  %d file(s), %s' % (len(current_files), ', '.join(impls)))
+    if allowed is not None:
+        print('only:     %d metric id(s) named; %d id(s) on these sides not compared'
+              % (len(allowed), len(excluded)))
+    if any(row['frames'] for row in rows):
+        # A hitch rate moves in steps of 1000/count, so its tolerance has to
+        # move with the sample count; the number used is in each row's JSON.
+        print('hitches:  tolerance max(1, 2000/count) per 1000 samples, count being '
+              'the coarser side')
     print('')
     for line in render_table(rows):
         print(line)
@@ -530,6 +758,16 @@ def main(argv):
             sections.append('trade-off: %s %s improved one gate while worsening %s: %s'
                             % (row['impl'], row['id'], ', '.join(row['gates']),
                                '; '.join(row['tradeOffs'])))
+        if row['verdict'] == VERDICT_REGRESSION and row['hitchTolerancePer1000']:
+            sections.append('hitch gate: %s %s compares %s against %s per 1000 over %d '
+                            'samples with a tolerance of %s per 1000: a rate moves in '
+                            'steps of 1000/count, so 2 samples\' worth is the smallest '
+                            'difference that is not one outlier'
+                            % (row['impl'], row['id'],
+                               format_number(row['currentHitchesPer1000']),
+                               format_number(row['baselineHitchesPer1000']),
+                               row['hitchSamples'] or 0,
+                               format_number(row['hitchTolerancePer1000'])))
     unusable_rows = [row for row in rows if row['verdict'] == VERDICT_UNUSABLE]
     if unusable_rows:
         # The same cause usually hits every metric of a run: one line per cause,
@@ -539,8 +777,8 @@ def main(argv):
             for reason in row['reasons']:
                 causes.setdefault(reason, []).append('%s %s' % (row['impl'], row['id']))
         sections.append('unusable data (%d metric(s)): not compared, because a verdict '
-                        'needs a repeatable measurement on the same hardware'
-                        % len(unusable_rows))
+                        'needs a repeatable measurement on the same hardware, driver, '
+                        'build and policy' % len(unusable_rows))
         for reason in sorted(causes, key=lambda text: -len(causes[text])):
             affected = causes[reason]
             sections.append('  %s  (%d metric(s), e.g. %s)'
@@ -585,6 +823,8 @@ def main(argv):
         'schema': 'dxup-bench-compare/1',
         'baseline': baseline_files,
         'current': current_files,
+        'only': sorted(allowed) if allowed is not None else None,
+        'excludedByOnly': len(excluded),
         'toleranceScale': arguments.tol_scale,
         'failOnNoise': arguments.fail_on_noise,
         'minRepetitions': arguments.min_repetitions,
