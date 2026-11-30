@@ -14,11 +14,18 @@
 // alternately, the same full-size RGBA16F read rebound as an SRV on every pass,
 // and the same number of passes. The one thing that differs is where that read
 // comes from - in the chain, the target the pass before it wrote; in the
-// alternate, a third target no pass writes. What a reader may therefore conclude
-// from their difference is the serialisation the dependency forces: the
-// transition between the write and the read, and the wait behind it. If the two
-// numbers move together, the change touched the pass itself and not the barrier,
-// and neither id may be quoted as a barrier win.
+// alternate, a third target no pass writes - so their difference is the
+// serialisation the dependency forces: the transition between the write and the
+// read, and the wait behind it.
+//
+// That difference has a resolution limit a reader must know before quoting
+// either number. On the reference RTX 5070 it is 0.64 us per pass, 0.87% of the
+// pass that carries it - smaller than the 2% both ids gate at. Neither id can
+// therefore prove a barrier win on its own: halving a sub-percent cost is inside
+// the noise of the pass around it, and a change that removes barriers is expected
+// to move these two by less than the tolerance. What the pair does catch is a
+// change that makes the dependent chain much worse, and one that moves both ids
+// together, which is a change to the pass rather than to the barrier.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
@@ -36,12 +43,10 @@ namespace bench {
     // pass that costs a fraction of a microsecond moves by whole microseconds
     // between runs, and a large percentage of 200 ns is not a regression.
     const MetricPolicy kPolicy{ true, 3.0, 0.0002 };
-    // A dependent chain's cost includes the driver's own barrier placement and
-    // its render-pass merging, which move by a few percent between runs of the
-    // same build (and by more between driver revisions), so gpu.barrier_chain
-    // and gpu.rt_alternate gate at 5%: anything tighter fails on the driver
-    // rather than on DXUP.
-    const MetricPolicy kBarrierPolicy{ true, 5.0, 0.0002 };
+    // The barrier pair gates at 2%. Their difference is under one percent of a
+    // 4K pass on the reference machine, so even this is wider than the effect it
+    // looks for: the header says what the two ids can and cannot prove.
+    const MetricPolicy kBarrierPolicy{ true, 2.0, 0.0002 };
     // A frame at 1280x720 is a millisecond or more, so its floor is a
     // correspondingly larger 2 microseconds.
     const MetricPolicy kPresentPolicy{ true, 3.0, 0.002 };
@@ -148,11 +153,14 @@ namespace bench {
       return true;
     }
 
-    // True when the device is a software renderer. WARP reports Microsoft as its
-    // vendor id, as does the Basic Render Driver. Neither has a memory system, so
-    // the bandwidth-bound ids would report an emulator that has no ceiling to
-    // report, over samples that move gigabytes of emulated memory.
+    // True when the device is a software renderer: WARP by the device's own
+    // driver type, or by the adapter's vendor id (Microsoft, 0x1414, which is what
+    // a session without a GPU gets as the Basic Render Driver). Neither has a
+    // memory system, so the bandwidth-bound ids would report an emulator that has
+    // no ceiling to report, over samples that move gigabytes of emulated memory.
     bool softwareRenderer(Context& context) {
+      if (context.isWarp())
+        return true;
       ComPtr<IDXGIDevice> dxgiDevice;
       if (FAILED(context.device()->QueryInterface(IID_PPV_ARGS(dxgiDevice.ReleaseAndGetAddressOf()))))
         return false;
@@ -217,6 +225,28 @@ namespace bench {
       }
       return true;
     }
+
+    // The median of a sample set, for the suites that compare two of their own
+    // series against each other as well as recording one.
+    double medianMs(const std::vector<double>& samples) {
+      return summarize(samples).median;
+    }
+
+    // A present is paced only for a window the desktop composes: DXGI answers a
+    // hidden one at once with DXGI_STATUS_OCCLUDED and the frame measured
+    // nothing. The window is shown for the series and hidden however the suite
+    // leaves, including the paths that fail. The hitch suites carry the same
+    // guard in their own file, because the harness header cannot host it.
+    class PresentWindow {
+    public:
+      explicit PresentWindow(Context& context) : m_context(context) { m_context.setPresentVisible(true); }
+      ~PresentWindow() { m_context.setPresentVisible(false); }
+      PresentWindow(const PresentWindow&) = delete;
+      PresentWindow& operator=(const PresentWindow&) = delete;
+
+    private:
+      Context& m_context;
+    };
 
     // Reads the argument buffer back once: a dropped dispatch or a copy the
     // runtime refused would leave the draws with no vertices, and the sample
@@ -344,10 +374,15 @@ void main(uint3 dispatchThread : SV_DispatchThreadID) {
 )";
     }
 
-    // One source, four entries: the geometry is generated in the domain stage
-    // from the patch index and the domain location, so nothing comes from a
-    // vertex buffer and the tessellation work is all the pipeline's.
-    const char* kTessellationSource() {
+    // One source, four entries, with the patch grid substituted in rather than
+    // written twice: the geometry and the suite's own constant cannot drift apart.
+    // The grid tiles the whole viewport in clip space - patch (row, column) owns
+    // that cell - so clip-space zero falls inside the middle patch by
+    // construction and a centre readback is a fair test of whether the draw
+    // covered anything. The domain shader's struct is the pixel shader's input
+    // struct, so the two link: a mismatched semantic register makes the runtime
+    // drop the draw entirely, which then measures nothing.
+    const char* kTessellationTemplate() {
       return R"(
 struct PatchVertex {
   float2 corner : TEXCOORD0;
@@ -394,20 +429,27 @@ struct DomainVertex {
 [domain("quad")]
 DomainVertex dsMain(PatchConstants constants, float2 location : SV_DomainLocation,
                     const OutputPatch<PatchVertex, 4> patch, uint patchId : SV_PrimitiveID) {
-  float2 top = lerp(patch[0].corner, patch[1].corner, location.x);
-  float2 bottom = lerp(patch[2].corner, patch[3].corner, location.x);
-  float2 cell = lerp(top, bottom, location.y);
-  float2 grid = (float2(float(patchId % 32), float(patchId / 32)) + cell) * (1.0f / 32.0f);
+  float2 grid = (float2(float(patchId % @grid@), float(patchId / @grid@)) + location) * (1.0f / @grid@.0f);
   DomainVertex output;
   output.position = float4(grid * 2.0f - 1.0f, sin(grid.x * 12.0f) * cos(grid.y * 12.0f) * 0.15f, 1.0f);
   output.uv = grid;
   return output;
 }
 
-float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
-  return float4(uv, 0.5f, 1.0f);
+float4 psMain(DomainVertex input) : SV_Target {
+  return float4(input.uv, 0.5f, 1.0f);
 }
 )";
+    }
+
+    std::string makeTessellationSource(UINT patchGrid) {
+      std::string source = kTessellationTemplate();
+      const std::string marker = "@grid@";
+      const std::string grid = formatString("%u", patchGrid);
+      for (std::size_t at = source.find(marker); at != std::string::npos;
+           at = source.find(marker, at + grid.size()))
+        source.replace(at, marker.size(), grid);
+      return source;
     }
 
     // ----- shared setup -----------------------------------------------------
@@ -480,7 +522,7 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     constexpr unsigned kChainsPerSample = 4;
     constexpr unsigned kPassesPerSample = kChainLength * kChainsPerSample;
     if (softwareRenderer(context)) {
-      error = "SKIP: a software renderer has no memory system to measure; this sample streams 8.5 GB";
+      error = "SKIP: a software renderer has no memory system to measure; this sample streams 4.25 GB";
       return false;
     }
     CopyPass setup;
@@ -693,18 +735,24 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // ---------------------------------------------------------------------------
   // gpu.clear
   //
-  // Clears at 4K: what a pass boundary costs in fill, and the number DXUP's
-  // clear-skip optimization has to beat without changing a pixel. Half of the
-  // sample clears a colour that changes every time, which no skip can fold. The
-  // other half clears one colour over and over: the record the skip keys on is
-  // the view, the exact colour bits and the epoch, and a draw into a bound
-  // target drops it - this suite draws nothing, so after the first of these the
-  // rest are candidates. A broken skip turns that half back into real clears and
-  // moves the median.
+  // Clears at 4K: what a pass boundary costs in fill, and the cost DXUP's
+  // clear-skip optimization has to beat without changing a pixel. The recorded
+  // series clears a colour that changes every time, so every clear in it works -
+  // a number that mixes in folded clears cannot be attributed to anything, and a
+  // driver that folds a repeated burst by itself would halve it (measured: it
+  // does, on native Direct3D 11).
+  //
+  // The burst the skip is for is measured separately, as an invariant rather than
+  // as part of the average: one colour, one view, nothing drawn in between, which
+  // is the record D3D12BackendContext::clearRenderTarget compares (view, exact
+  // colour bits, epoch). A folded clear costs almost nothing, so identical clears
+  // have to come in under half of a changing one to count as folded; anything
+  // higher means either DXUP stopped folding them or this driver never folds them,
+  // and the medians of both series are in the notes and in the failure message, so
+  // a reader can tell which of the two it is.
   bool gpuClear(Context& context, std::string& error) {
     constexpr unsigned kClearsPerSample = 64;
-    constexpr unsigned kChangingClears = 32;
-    constexpr unsigned kRepeatedClears = kClearsPerSample - kChangingClears;
+    constexpr unsigned kIdenticalBurst = 64;
     if (softwareRenderer(context)) {
       error = "SKIP: a software renderer has no memory system to measure; this sample streams 2.1 GB";
       return false;
@@ -714,22 +762,40 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
           D3D11_BIND_RENDER_TARGET, target, error))
       return false;
     ID3D11DeviceContext* immediate = context.context();
-    const std::vector<double> totals = context.gpuMsPerPass(context.options().samples, [&]() {
-      bindPass(context, target.rtv.Get(), kFullWidth, kFullHeight);
-      for (unsigned clear = 0; clear < kChangingClears; clear++) {
-        const float color[4] = { static_cast<float>(clear & 7) * 0.125f, 0.25f, 0.5f, 1.0f };
-        immediate->ClearRenderTargetView(target.rtv.Get(), color);
-      }
-      // One colour, one view, nothing written in between.
-      const float repeated[4] = { 0.75f, 0.5f, 0.25f, 1.0f };
-      for (unsigned clear = 0; clear < kRepeatedClears; clear++)
-        immediate->ClearRenderTargetView(target.rtv.Get(), repeated);
-    });
-    if (!recordGpuMetric(context, "gpu.clear.ms_per_clear", totals, kClearsPerSample, kPolicy, error))
+    std::vector<double> changing;
+    if (!perOperation(context.gpuMsPerPass(context.options().samples, [&]() {
+          bindPass(context, target.rtv.Get(), kFullWidth, kFullHeight);
+          for (unsigned clear = 0; clear < kClearsPerSample; clear++) {
+            const float color[4] = { static_cast<float>(clear & 7) * 0.125f, 0.25f, 0.5f, 1.0f };
+            immediate->ClearRenderTargetView(target.rtv.Get(), color);
+          }
+        }), kClearsPerSample, "gpu.clear.ms_per_clear", changing, error))
       return false;
+
+    // One colour, one view, nothing written in between.
+    std::vector<double> identical;
+    if (!perOperation(context.gpuMsPerPass(context.options().samples, [&]() {
+          bindPass(context, target.rtv.Get(), kFullWidth, kFullHeight);
+          const float repeated[4] = { 0.75f, 0.5f, 0.25f, 1.0f };
+          for (unsigned clear = 0; clear < kIdenticalBurst; clear++)
+            immediate->ClearRenderTargetView(target.rtv.Get(), repeated);
+        }), kIdenticalBurst, "gpu.clear.ms_per_clear", identical, error))
+      return false;
+
+    const double changingMedian = medianMs(changing);
+    const double identicalMedian = medianMs(identical);
+    if (identicalMedian > changingMedian * 0.5) {
+      error = formatString("identical consecutive clears cost %.6f ms against %.6f ms for clears that "
+        "change colour: either they are no longer folded, or this driver never folds them",
+        identicalMedian, changingMedian);
+      return false;
+    }
+    context.recorder().noteNumber("gpu.clear.changing_median_ms", changingMedian);
+    context.recorder().noteNumber("gpu.clear.identical_burst_median_ms", identicalMedian);
+    record(context.recorder(), "gpu", "gpu.clear.ms_per_clear", "ms", changing, kPolicy);
     context.recorder().note("gpu.clear.sample",
-      "3840x2160 R8G8B8A8_UNORM, 64 clears per sample: 32 of changing colours and 32 of one colour in a "
-      "row, the burst DXUP's clear-skip folds");
+      "3840x2160 R8G8B8A8_UNORM, 64 clears of changing colours per sample; a separate 64-clear burst of "
+      "one colour is the folding invariant and is not in this number");
     return true;
   }
 
@@ -982,14 +1048,15 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     ComPtr<ID3D11HullShader> hs;
     ComPtr<ID3D11DomainShader> ds;
     ComPtr<ID3D11RasterizerState> rasterizer;
+    const std::string source = makeTessellationSource(kPatchGrid);
     if (!context.createColorTarget(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET,
           target, error)
-     || !context.createVertexShader(kTessellationSource(), "vsMain", vs, error)
-     || !context.createPixelShader(kTessellationSource(), "psMain", ps, error))
+     || !context.createVertexShader(source.c_str(), "vsMain", vs, error)
+     || !context.createPixelShader(source.c_str(), "psMain", ps, error))
       return false;
 
     ComPtr<ID3DBlob> bytecode;
-    if (!context.compiler().compile(kTessellationSource(), "hsMain", "hs_5_0", bytecode, error)) {
+    if (!context.compiler().compile(source.c_str(), "hsMain", "hs_5_0", bytecode, error)) {
       error = "SKIP: the hull shader stage is unavailable (" + error + ")";
       return false;
     }
@@ -998,7 +1065,7 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
       error = "SKIP: the device cannot create a hull shader";
       return false;
     }
-    if (!context.compiler().compile(kTessellationSource(), "dsMain", "ds_5_0", bytecode, error)) {
+    if (!context.compiler().compile(source.c_str(), "dsMain", "ds_5_0", bytecode, error)) {
       error = "SKIP: the domain shader stage is unavailable (" + error + ")";
       return false;
     }
@@ -1031,18 +1098,28 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
       immediate->DSSetShader(ds.Get(), nullptr, 0);
       immediate->PSSetShader(ps.Get(), nullptr, 0);
     };
-    // The evidence that the patch draw reached the rasteriser at all. A hull or
-    // domain translation that is broken, or a patch list that becomes an empty
-    // draw, makes the median smaller - it would read as an improvement - so one
-    // draw is read back here, once and outside the timed loop, against a known
-    // clear of the target.
+    // Two readbacks, both outside the timed loop. The first proves the copy path:
+    // a failed or mis-boxed copy leaves zeros, which are not the clear colour and
+    // would pass any "differs from the clear" test. The second proves the draw
+    // covered the centre - without the first, a readback that returned nothing
+    // and a draw that rasterised nothing look identical, and an empty draw makes
+    // the median smaller, so it would be reported as an improvement.
     const float clearColor[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
     immediate->ClearRenderTargetView(target.rtv.Get(), clearColor);
+    immediate->OMSetRenderTargets(0, nullptr, nullptr);
+    context.waitGpu();
+    std::vector<unsigned char> covered;
+    if (!readBackRegion(context, target.texture.Get(), kWidth / 2 - 8, kHeight / 2 - 8, 16, 16,
+          covered, error))
+      return false;
+    if (!regionMatchesColor(covered, clearColor, 8)) {
+      error = "the readback does not reproduce the cleared target, so it cannot prove a draw happened";
+      return false;
+    }
     bindPipeline();
     immediate->Draw(kPatches * kControlPoints, 0);
     immediate->OMSetRenderTargets(0, nullptr, nullptr);
     context.waitGpu();
-    std::vector<unsigned char> covered;
     if (!readBackRegion(context, target.texture.Get(), kWidth / 2 - 8, kHeight / 2 - 8, 16, 16,
           covered, error))
       return false;
@@ -1145,17 +1222,17 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // ---------------------------------------------------------------------------
   // gpu.present
   //
-  // Present itself, drained every frame: the cost a translation layer adds
-  // outside the draw stream, and where a flip model and a blt model differ. The
-  // frame draws into an 8x8 corner of the back buffer, so fill is negligible and
-  // the present dominates a sample a 3% tolerance can resolve.
+  // Present itself, through the harness frame series: the cost a translation
+  // layer adds outside the draw stream, and where a flip model and a blt model
+  // differ. The frame draws into an 8x8 corner of the back buffer, so fill is
+  // negligible and the present dominates a sample a 3% tolerance can resolve.
   //
-  // The frame loop is here rather than in frameTimesMs because the present's
-  // result belongs to the measurement: a frame the window server refused
-  // (DXGI_STATUS_OCCLUDED) did no work, measured nothing, and must be counted
-  // and dropped instead of averaging into the number. Every other frame is timed
-  // exactly as frameTimesMs times one - drawn, presented with sync interval 0,
-  // the GPU drained - one Present per frame, never two.
+  // The window is shown for the series, because DXGI paces a present only for a
+  // window the desktop composes and answers a hidden one with
+  // DXGI_STATUS_OCCLUDED instead of presenting. A session whose desktop composes
+  // nothing cannot be measured from here: the series reports its failed and
+  // occluded presents, the suite skips when fewer than half of the frames were
+  // shown, and both counts go into the results file either way.
   bool gpuPresent(Context& context, std::string& error) {
     const UINT width = context.backBufferWidth();
     const UINT height = context.backBufferHeight();
@@ -1190,68 +1267,53 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     if (!context.createVertexShader(fullscreenTriangleVs(), "main", vs, error)
      || !context.createPixelShader(kPlainPs(), "main", ps, error))
       return false;
+    // Shown for the series and hidden again however this function leaves: a
+    // present is paced only for a window the desktop composes, and a hidden one
+    // answers at once with DXGI_STATUS_OCCLUDED instead of presenting.
+    PresentWindow visible(context);
     // Bound once, outside the frame loop: the swap effect is blt, so the back
     // buffer view stays valid across presents. The viewport is 8x8, not the back
     // buffer's size: the draw exists only so the present has something to carry,
     // and a full-screen one would swamp the number this id exists to report.
     bindPass(context, backBufferView.Get(), 8, 8);
     bindFullscreenPass(context, vs.Get(), ps.Get(), nullptr, nullptr);
-
-    LARGE_INTEGER frequency = {};
-    QueryPerformanceFrequency(&frequency);
-    auto elapsedMs = [&frequency](const LARGE_INTEGER& start, const LARGE_INTEGER& end) {
-      return double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
-    };
-    auto drawFrame = [&]() { context.context()->Draw(3, 0); };
-
-    constexpr unsigned kWarmupFrames = 20;
-    for (unsigned frame = 0; frame < kWarmupFrames; frame++) {
-      drawFrame();
-      const HRESULT hr = context.present(0, 0);
-      if (FAILED(hr)) {
-        error = "Present failed: " + formatHResult(hr);
-        return false;
-      }
-      context.waitGpu();
-    }
+    context.recorder().note("gpu.present.window",
+      context.presentVisible() ? "shown for the series, hidden again on exit" : "could not be shown");
 
     const unsigned frames = (std::max)(context.options().samples, 120u);
-    std::vector<double> samples;
-    samples.reserve(frames);
-    unsigned occluded = 0;
-    LARGE_INTEGER previous = {};
-    QueryPerformanceCounter(&previous);
-    for (unsigned frame = 0; frame < frames; frame++) {
-      drawFrame();
-      const HRESULT hr = context.present(0, 0);
-      context.waitGpu();
-      LARGE_INTEGER now = {};
-      QueryPerformanceCounter(&now);
-      if (hr == DXGI_STATUS_OCCLUDED) {
-        // The window server refused this frame: nothing was presented, so the
-        // interval is not a frame time. Counted, not averaged in.
-        occluded++;
-      } else if (FAILED(hr)) {
-        error = "Present failed: " + formatHResult(hr);
-        return false;
-      } else {
-        samples.push_back(elapsedMs(previous, now));
-      }
-      previous = now;
-    }
-
-    if (samples.empty()) {
-      error = "SKIP: the window server occluded every frame, so Present did no work; a missing "
-        "gpu.present.ms_per_frame is a coverage-gate failure, never a pass";
+    const Context::FrameSeries series = context.frameSeriesMs(frames, 20, 1, 0, [&](unsigned) {
+      context.context()->Draw(3, 0);
+    });
+    // A present that failed did no work, so every later frame of the series is a
+    // cheap one: that is a failed measurement, not a fast Present.
+    if (series.presentFailures) {
+      error = formatString("gpu.present: %u of %zu presents failed (first %s)", series.presentFailures,
+        series.ms.size(), formatHResult(series.firstFailure).c_str());
       return false;
     }
-    record(context.recorder(), "gpu", "gpu.present.ms_per_frame", "ms", samples, kPresentPolicy);
-    context.recorder().noteNumber("gpu.present.occluded_frames", double(occluded));
+    // A present the desktop did not compose did no work either, so its interval is
+    // the submit path and not a frame. Half of the frames have to have been shown
+    // for the series to describe Present at all; below that the numbers are
+    // reported and the id is skipped rather than recorded from a handful of
+    // frames that happened to be composed.
+    const std::size_t shown = series.ms.size() > series.occluded ? series.ms.size() - series.occluded : 0;
+    context.recorder().noteNumber("gpu.present.occluded_frames", double(series.occluded));
+    context.recorder().noteNumber("gpu.present.shown_frames", double(shown));
+    if (shown * 2 < series.ms.size()) {
+      error = formatString("SKIP: %u of %zu presents were occluded with the window shown, so the desktop "
+        "did not compose it and Present did no work (%zu frames survived); a missing "
+        "gpu.present.ms_per_frame is a coverage-gate failure, never a pass",
+        series.occluded, series.ms.size(), shown);
+      return false;
+    }
+    record(context.recorder(), "gpu", "gpu.present.ms_per_frame", "ms", series.ms, kPresentPolicy);
     context.recorder().note("gpu.present.sample",
-      "1280x720 back buffer, an 8x8 draw per frame, one Present per frame, drained every frame");
+      "1280x720 back buffer, an 8x8 draw per frame, one Present per frame with sync interval 0, drained "
+      "every frame");
     context.recorder().note("gpu.present.coverage",
-      formatString("occluded frames are counted and dropped, not averaged in (%u of %u here); a missing "
-        "gpu.present.ms_per_frame is a coverage-gate failure, never a pass", occluded, frames));
+      formatString("occluded presents did no work and are reported, not hidden (%u of %zu here); a missing "
+        "gpu.present.ms_per_frame is a coverage-gate failure, never a pass", series.occluded,
+        series.ms.size()));
     return true;
   }
 
