@@ -262,7 +262,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
     std::vector<double> blend, raster, depth;
     // Each sample measures all three kinds over the same iteration count.
     blend = context.cpuMsPerIteration(kIterations, context.options().samples, [&](unsigned i) {
-      immediate->OMSetBlendState(setup.blendStates[1 + (i & 3)].Get(), nullptr, 0xFFFFFFFF);
+      immediate->OMSetBlendState(setup.blendStates[i & 3].Get(), nullptr, 0xFFFFFFFF);
     });
     raster = context.cpuMsPerIteration(kIterations, context.options().samples, [&](unsigned i) {
       immediate->RSSetState(setup.rasterizerStates[i & 1].Get());
