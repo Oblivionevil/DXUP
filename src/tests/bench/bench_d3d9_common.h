@@ -61,10 +61,15 @@ namespace bench9 {
 
     // Wall time per iteration of `body` in milliseconds, `samples` times, after
     // a warm-up, with the GPU drained after each sample.
+    //
+    // The iteration count grows until one sample lasts at least `minSampleMs`:
+    // a shorter sample measures Windows' timer resolution rather than the call,
+    // and a Direct3D 9 texture creation can be microseconds. This mirrors
+    // bench::Context so a D3D9 number and a D3D11 number are produced by the
+    // same discipline.
     template <typename Body>
-    std::vector<double> cpuMsPerIteration(unsigned iterations, unsigned samples, Body&& body, double* appCycles = nullptr) {
-      std::vector<double> result;
-      result.reserve(samples);
+    std::vector<double> cpuMsPerIteration(unsigned iterations, unsigned samples, Body&& body,
+                                          double* appCycles = nullptr, double minSampleMs = 5.0) {
       const unsigned warmup = (std::max)(1u, iterations / 10);
       for (unsigned i = 0; i < warmup; i++)
         body(i);
@@ -72,6 +77,26 @@ namespace bench9 {
 
       LARGE_INTEGER frequency = {};
       QueryPerformanceFrequency(&frequency);
+      auto wallMs = [&frequency](LARGE_INTEGER start, LARGE_INTEGER end) {
+        return double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+      };
+
+      for (unsigned attempt = 0; attempt < 4; attempt++) {
+        LARGE_INTEGER start = {}, end = {};
+        QueryPerformanceCounter(&start);
+        for (unsigned i = 0; i < iterations; i++)
+          body(i);
+        QueryPerformanceCounter(&end);
+        waitGpu();
+        const double ms = wallMs(start, end);
+        if (ms >= minSampleMs || iterations > (1u << 24))
+          break;
+        const double factor = ms > 0.0 ? minSampleMs / ms : 8.0;
+        iterations = static_cast<unsigned>(double(iterations) * (std::min)((std::max)(factor, 2.0), 16.0));
+      }
+
+      std::vector<double> result;
+      result.reserve(samples);
       std::vector<double> cycles;
       cycles.reserve(samples);
       for (unsigned sample = 0; sample < samples; sample++) {
@@ -84,7 +109,7 @@ namespace bench9 {
         QueryPerformanceCounter(&end);
         QueryThreadCycleTime(GetCurrentThread(), &cyclesAfter);
         waitGpu();
-        result.push_back(double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart) / double(iterations));
+        result.push_back(wallMs(start, end) / double(iterations));
         cycles.push_back(double(cyclesAfter - cyclesBefore) / double(iterations));
       }
       if (appCycles) {
@@ -94,15 +119,28 @@ namespace bench9 {
       return result;
     }
 
+    // A frame series, and what happened to its presents. The timings alone are
+    // not a measurement: a present that starts failing mid-series (device lost,
+    // window occluded) turns every later frame into a cheap one, and the suite
+    // would report a faster run.
+    struct FrameSeries {
+      std::vector<double> ms;
+      unsigned presentFailures = 0;
+      HRESULT firstFailure = S_OK;
+      bool anyTimed() const { return !ms.empty(); }
+    };
+
     // Per-frame times in milliseconds, one Present per frame, the GPU drained
-    // every `drainEvery` frames (1: pure GPU cost of a frame).
+    // every `drainEvery` frames (1: pure GPU cost of a frame). Direct3D 9 fixes
+    // the swap interval when the device is created, so unlike the Direct3D 11
+    // side there is no interval to choose here.
     template <typename Frame>
-    std::vector<double> frameTimesMs(unsigned frames, unsigned warmupFrames, unsigned drainEvery, Frame&& frame) {
-      std::vector<double> result;
-      result.reserve(frames);
+    FrameSeries frameSeriesMs(unsigned frames, unsigned warmupFrames, unsigned drainEvery, Frame&& frame) {
+      FrameSeries series;
+      series.ms.reserve(frames);
       for (unsigned i = 0; i < warmupFrames; i++) {
         frame(i);
-        present();
+        notePresent(series, present());
         if (drainEvery == 1)
           waitGpu();
       }
@@ -112,19 +150,39 @@ namespace bench9 {
       QueryPerformanceCounter(&previous);
       for (unsigned i = 0; i < frames; i++) {
         frame(i);
-        present();
+        notePresent(series, present());
         if (drainEvery && (i % drainEvery) == (drainEvery - 1))
           waitGpu();
         LARGE_INTEGER now = {};
         QueryPerformanceCounter(&now);
-        result.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
+        series.ms.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
         previous = now;
       }
       waitGpu();
-      return result;
+      return series;
     }
 
+    template <typename Frame>
+    std::vector<double> frameTimesMs(unsigned frames, unsigned warmupFrames, unsigned drainEvery, Frame&& frame) {
+      return frameSeriesMs(frames, warmupFrames, drainEvery, std::forward<Frame>(frame)).ms;
+    }
+
+    // Shows the window without activating it. A Direct3D 9 present only waits
+    // for the display of a window the desktop composes.
+    void setPresentVisible(bool visible);
+    bool presentVisible() const { return m_presentVisible; }
+
   private:
+    // Counts what a present actually did: a failure means the frame never
+    // reached the display, so its time must not be reported as one.
+    void notePresent(FrameSeries& series, HRESULT hr) const {
+      if (FAILED(hr)) {
+        series.presentFailures++;
+        if (series.firstFailure == S_OK)
+          series.firstFailure = hr;
+      }
+    }
+
     bool createWindow(std::string& error);
     bench::AdapterInfo queryAdapterInfo() const;
     std::string loadedModulePath(const char* name) const;
@@ -139,6 +197,7 @@ namespace bench9 {
     UINT m_width = 1280;
     UINT m_height = 720;
     D3DFORMAT m_format = D3DFMT_A8R8G8B8;
+    bool m_presentVisible = false;
   };
 
   // Every suite in the Direct3D 9 executable; bench_d3d9_suite.cpp defines it.

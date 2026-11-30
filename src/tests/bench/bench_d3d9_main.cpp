@@ -174,6 +174,15 @@ namespace bench9 {
     return m_device ? m_device->Present(nullptr, nullptr, nullptr, nullptr) : E_FAIL;
   }
 
+  void Context::setPresentVisible(bool visible) {
+    if (!m_window)
+      return;
+    // SW_SHOWNOACTIVATE: a present is only paced to the display for a window
+    // the desktop composes, and a benchmark must not steal focus to get one.
+    ShowWindow(m_window, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    m_presentVisible = visible;
+  }
+
   void Context::waitGpu() {
     if (!m_device)
       return;
