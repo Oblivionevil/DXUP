@@ -386,6 +386,19 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
 
     using Direct3DCreate8Function = IDirect3D8*(WINAPI*)(UINT);
 
+    // A module loaded for the run-time route and released on every path out of
+    // the suite, the skips included: a translation layer's d3d8.dll must not stay
+    // resident for the suites after this one. Declared before the interfaces it
+    // hands out, so it outlives them.
+    struct LoadedModule {
+      HMODULE handle = nullptr;
+
+      ~LoadedModule() {
+        if (handle)
+          FreeLibrary(handle);
+      }
+    };
+
     constexpr const char* kD3d8WindowClass = "DxupBenchD3d8Window";
 
     // The window the Direct3D 8 device presents into. The benchmark's own
@@ -978,6 +991,16 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // window the desktop composes, and a present that failed did not put a frame
   // anywhere - its time is not a frame time, so a series with a failure fails
   // the suite rather than reporting the faster frames of a lost device.
+  //
+  // An occluded present is the same trap behind a success code: Direct3D 9
+  // answers S_PRESENT_OCCLUDED for a frame the desktop did not compose, which
+  // costs nothing, so a headless or remote session would record 280 submit
+  // times as frame times and pass. The id needs a composited window, and this
+  // suite skips rather than record it otherwise. DXUP cannot report occlusion at
+  // all - SwapChain::Present returns D3D_OK whatever the swap chain's own
+  // present returned (src/d3d9/d3d9_device.cpp) - so on the DXUP run a series
+  // with no occluded present proves the present path ran, not that a display
+  // paced it.
   bool translateD3d9Swapchain(Context& context, std::string& error) {
     IDirect3DDevice9* device = context.device();
     FixedFunctionSetup setup;
@@ -996,6 +1019,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
 
     constexpr unsigned kFrames = 240;
     constexpr unsigned kWarmupFrames = 40;
+    constexpr unsigned kSeriesFrames = kFrames + kWarmupFrames;
     ApiFailure failure;
     context.setPresentVisible(true);
     const Context::FrameSeries series = context.frameSeriesMs(kFrames, kWarmupFrames, 1u, [&](unsigned) {
@@ -1008,13 +1032,31 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
         failure.observe(call, "DrawIndexedPrimitive");
     });
     context.setPresentVisible(false);
+
+    // What each present did, written before any decision: a PASS and a SKIP both
+    // have to be readable afterwards, and a count is the only evidence of which
+    // of the two ran.
+    context.recorder().noteNumber("translate.d3d9_swapchain.presents", double(kSeriesFrames));
+    context.recorder().noteNumber("translate.d3d9_swapchain.occluded_presents", double(series.occluded));
+    context.recorder().noteNumber("translate.d3d9_swapchain.present_failures", double(series.presentFailures));
+    context.recorder().note("translate.d3d9_swapchain.needs",
+      "a composited window: an occluded present is a success code that did no work");
+
     if (failure.failed) {
       failure.describe(error);
       return false;
     }
     if (series.presentFailures != 0) {
       error = bench::formatString("%u of %u presents failed, the first with %s", series.presentFailures,
-        kFrames + kWarmupFrames, bench::formatHResult(series.firstFailure).c_str());
+        kSeriesFrames, bench::formatHResult(series.firstFailure).c_str());
+      return false;
+    }
+    // Four frames in five composed is the least a frame time can be read from:
+    // a present the desktop ignored returns success without doing the work, so a
+    // series with a fifth of them is not a distribution of one thing.
+    if (series.allOccluded() || series.occluded * 5 > kSeriesFrames) {
+      error = bench::formatString("SKIP: %u of %u presents were occluded (S_PRESENT_OCCLUDED), so no frame "
+        "reached a composited window", series.occluded, kSeriesFrames);
       return false;
     }
     bench::record(context.recorder(), "translate", "translate.d3d9_swapchain.ms_per_frame", "ms", series.ms,
@@ -1037,12 +1079,13 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // present every kPresentEvery draws is what drains this queue. The iteration
   // count is five whole intervals, so a sample's last draw is one of them.
   bool translateD3d8Fvf(Context& context, std::string& error) {
-    HMODULE module = LoadLibraryA("d3d8.dll");
-    if (!module) {
+    LoadedModule module;
+    module.handle = LoadLibraryA("d3d8.dll");
+    if (!module.handle) {
       error = "SKIP: d3d8.dll is unavailable";
       return false;
     }
-    auto create = reinterpret_cast<Direct3DCreate8Function>(GetProcAddress(module, "Direct3DCreate8"));
+    auto create = reinterpret_cast<Direct3DCreate8Function>(GetProcAddress(module.handle, "Direct3DCreate8"));
     if (!create) {
       error = "SKIP: d3d8.dll has no Direct3DCreate8";
       return false;
@@ -1080,7 +1123,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
       error = "SKIP: Direct3D 8 device creation failed: " + bench::formatHResult(hr);
       return false;
     }
-    context.recorder().note("translate.d3d8_fvf.module", modulePath(module));
+    context.recorder().note("translate.d3d8_fvf.module", modulePath(module.handle));
 
     // The same quad and texture suite 1 draws, in a Direct3D 8 vertex buffer.
     const TlVertex quad[4] = {
