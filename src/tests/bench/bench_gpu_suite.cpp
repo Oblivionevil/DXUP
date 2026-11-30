@@ -460,7 +460,11 @@ DomainVertex dsMain(PatchConstants constants, float2 location : SV_DomainLocatio
                     const OutputPatch<PatchVertex, 4> patch, uint patchId : SV_PrimitiveID) {
   float2 grid = (float2(float(patchId % @grid@), float(patchId / @grid@)) + location) * (1.0f / @grid@.0f);
   DomainVertex output;
-  output.position = float4(grid * 2.0f - 1.0f, sin(grid.x * 12.0f) * cos(grid.y * 12.0f) * 0.15f, 1.0f);
+  // Depth stays inside the clip range: sin*cos alone goes negative over half the
+  // surface, and a negative z is behind the near plane, so those triangles
+  // vanish before the rasteriser and the draw covers half the frame. The wave
+  // is there to give the rasteriser varying triangle sizes, not to clip.
+  output.position = float4(grid * 2.0f - 1.0f, 0.5f + sin(grid.x * 12.0f) * cos(grid.y * 12.0f) * 0.05f, 1.0f);
   output.uv = grid;
   return output;
 }

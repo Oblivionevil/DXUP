@@ -3,6 +3,7 @@
   python bench_compare.py --baseline PATH [PATH ...] --current PATH [PATH ...]
                           [--manifest PATH] [--only ID [ID ...]] [--tol-scale 1.0]
                           [--allow-vendor-mismatch] [--allow-driver-mismatch]
+                          [--allow-cpu-mismatch]
                           [--allow-build-mismatch] [--allow-commit-mismatch]
                           [--min-repetitions 1] [--fail-on-noise 10]
                           [--json OUT] [--markdown OUT]
@@ -251,6 +252,7 @@ def combine(appearances):
         'drivers': sorted({(a['driverVersion'], a['d3d9Module']) for a in appearances},
                           key=str),
         'builds': sorted({a.get('build') or 'unknown' for a in appearances}),
+        'cpus': sorted({a.get('cpu') or 'unknown' for a in appearances}),
         'commits': sorted({a.get('commit') or 'unknown' for a in appearances}),
     }
 
@@ -436,6 +438,11 @@ def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
             row['reasons'].append('driver mismatch: baseline %s, current %s'
                                   % (driver_text(baseline['drivers'][0]),
                                      driver_text(current['drivers'][0])))
+    if baseline['cpus'] != current['cpus'] and not arguments.allow_cpu_mismatch:
+        row['reasons'].append('cpu mismatch: baseline %s, current %s (a CPU-bound metric is '
+                              'only comparable on the same processor; --allow-cpu-mismatch '
+                              'compares anyway)'
+                              % (', '.join(baseline['cpus']), ', '.join(current['cpus'])))
     if baseline['builds'] != current['builds'] and not arguments.allow_build_mismatch:
         row['reasons'].append('build mismatch: baseline %s, current %s'
                               % (', '.join(baseline['builds']),
@@ -576,6 +583,9 @@ def parse_arguments(argv):
     parser.add_argument('--allow-driver-mismatch', action='store_true',
                         help='compare runs from different drivers, or with a d3d9.dll '
                              'from another place, anyway')
+    parser.add_argument('--allow-cpu-mismatch', action='store_true',
+                        help='compare runs from different processors; CPU-bound metrics '
+                             'are then not a verdict')
     parser.add_argument('--allow-build-mismatch', action='store_true',
                         help='compare a debug build against a release build anyway')
     parser.add_argument('--allow-commit-mismatch', action='store_true',
