@@ -451,9 +451,21 @@ namespace bench {
     }
     m_context->End(m_event.Get());
     BOOL done = FALSE;
-    // GetData spins until the GPU pass the fence; a game's CPU never does this,
-    // a benchmark must, or it measures its own queue depth.
-    while (m_context->GetData(m_event.Get(), &done, sizeof(done), 0) != S_OK) {
+    // GetData spins until the GPU passes the fence; a game's CPU never does
+    // this, a benchmark must, or it measures its own queue depth.
+    //
+    // A removed device never passes it, so the spin has to be able to give up:
+    // every 256 polls the device is asked whether it still exists. Without
+    // that, a device removal turns any suite into a hang and the run never
+    // reports the numbers it already measured.
+    for (unsigned spin = 0;; spin++) {
+      const HRESULT hr = m_context->GetData(m_event.Get(), &done, sizeof(done), 0);
+      if (hr == S_OK)
+        return;
+      if (FAILED(hr))
+        return;
+      if ((spin & 0xFFu) == 0xFFu && m_device && FAILED(m_device->GetDeviceRemovedReason()))
+        return;
     }
   }
 
