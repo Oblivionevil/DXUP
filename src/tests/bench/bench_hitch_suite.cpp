@@ -8,13 +8,21 @@
 // flag makes the comparison gate the 1% low as well, so no change may trade a
 // better average for worse stutter.
 //
-// The frame loops run through context.frameTimesMs(): untimed warm-up of the
-// same work, one Present per frame, and the GPU drained after every frame for
-// the suites whose number is the GPU's cost rather than the queue's depth.
+// That gate only means something on a series long enough for summarize() to
+// average the slowest samples instead of naming one of them, so no suite here
+// measures fewer than 300 frames.
 //
-// Two things every suite here does on purpose: a resource creation or a present
-// that fails ends the suite with an error instead of becoming a fast sample, and
-// a suite that measured nothing reports why instead of recording zeros.
+// The frame loops run through context.frameSeriesMs(): untimed warm-up of the
+// same work, one Present per frame with its sync interval spelled out, and the
+// GPU drained after every frame for the suites whose number is the GPU's cost
+// rather than the queue's depth. A series reports what its presents did, and a
+// present that failed ends the suite: otherwise a device removed mid-run turns
+// every later frame into a cheap one and the suite passes on work that stopped.
+//
+// A present that waits for the display only waits when the desktop composes the
+// window, so the present-mode suite shows it (setPresentVisible) and skips when
+// the desktop ignored it anyway. A software adapter gets a shortened series and
+// a note rather than a run nobody waits for.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
@@ -289,6 +297,11 @@ float4 main(float4 position : SV_Position) : SV_Target {
       ComPtr<ID3D11DepthStencilState> depthWrite;
       ComPtr<ID3D11DepthStencilState> depthDisabled;
       ComPtr<ID3D11RasterizerState> cullNone;
+      // The swap chain's back buffer, and the constants a pass into it needs: the
+      // frame is only the frame it claims to be when Present hands the compositor
+      // the pixels it drew, and that surface is not the scene's size.
+      ComPtr<ID3D11RenderTargetView> backBufferRtv;
+      ComPtr<ID3D11Buffer> compositeConstants;
       UINT meshVertexCount = 0;
     };
 
@@ -412,15 +425,39 @@ float4 main(float4 position : SV_Position) : SV_Target {
         error = "CreateRasterizerState failed";
         return false;
       }
+
+      // The frame's last pass draws into the swap chain's own back buffer, so the
+      // surface Present is handed is the surface the frame drew. The harness's
+      // view of it is private, so it is taken from the swap chain; a blt-model
+      // swap chain's buffer 0 stays the back buffer across presents.
+      ComPtr<ID3D11Texture2D> backBuffer;
+      if (FAILED(context.swapChain()->GetBuffer(0, IID_PPV_ARGS(backBuffer.ReleaseAndGetAddressOf())))
+       || FAILED(context.device()->CreateRenderTargetView(backBuffer.Get(), nullptr,
+            frame.backBufferRtv.ReleaseAndGetAddressOf()))) {
+        error = "swap chain back buffer render target failed";
+        return false;
+      }
+      const float compositeParams[16] = {
+        0.95f, 0.95f, 0.5f, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f,
+        0.9f, 0.7f, 0.5f, 1.0f,
+        1.0f / float(context.backBufferWidth()), 1.0f / float(context.backBufferHeight()), 2.0f, 2.0f,
+      };
+      if (!context.createBuffer(static_cast<UINT>(sizeof(compositeParams)), D3D11_BIND_CONSTANT_BUFFER, 0, 0,
+            compositeParams, frame.compositeConstants, error))
+        return false;
       return true;
     }
 
     // One frame of the realistic game work: a shadow pass, a three-target
-    // G-buffer, 24 deferred light passes with blending, 200 particle quads and
-    // eight post passes that read the target the previous one wrote. It cannot
-    // fail: everything it binds was created before the first warm-up frame, so a
-    // creation failure is the suite's failure and never a fast frame.
-    void drawGameFrame(Context& context, const GameFrame& frame) {
+    // G-buffer, 24 deferred light passes with blending, 200 particle quads, eight
+    // post passes that read the target the previous one wrote, and a composite
+    // into the swap chain's back buffer - 1513 draws. `streamed`, when given, is
+    // sampled by the particle pass instead of the albedo target: a resource the
+    // GPU is still reading cannot have its memory handed to the next allocation.
+    // It cannot fail: everything it binds was created before the first warm-up
+    // frame, so a creation failure is the suite's failure and never a fast frame.
+    void drawGameFrame(Context& context, const GameFrame& frame, ID3D11ShaderResourceView* streamed = nullptr) {
       ID3D11DeviceContext* immediate = context.context();
       const float clearColor[4] = { 0.05f, 0.06f, 0.08f, 1.0f };
       ID3D11Buffer* sceneConstants = frame.sceneConstants.Get();
@@ -480,12 +517,17 @@ float4 main(float4 position : SV_Position) : SV_Target {
       for (unsigned light = 0; light < kLightPasses; light++)
         immediate->Draw(3, 0);
 
-      // Two hundred alpha-blended particle quads over the lit frame.
+      // Two hundred alpha-blended particle quads over the lit frame. They sample
+      // the albedo target, or the texture the streaming suite created in this same
+      // frame: reading a resource is what keeps its memory from being reused
+      // before the GPU retires the draw that read it.
+      ID3D11ShaderResourceView* particleSource = streamed ? streamed : gbufferViews[0];
       immediate->OMSetBlendState(frame.alphaBlend.Get(), nullptr, 0xFFFFFFFF);
       immediate->IASetInputLayout(frame.spriteLayout.Get());
       immediate->IASetVertexBuffers(0, 1, &particles, &meshStride, &zeroOffset);
       immediate->VSSetShader(frame.spriteVs.Get(), nullptr, 0);
       immediate->PSSetShader(frame.particlePs.Get(), nullptr, 0);
+      immediate->PSSetShaderResources(0, 1, &particleSource);
       for (unsigned particle = 0; particle < kParticleDraws; particle++)
         immediate->Draw(6, particle * 6);
 
@@ -505,122 +547,230 @@ float4 main(float4 position : SV_Position) : SV_Target {
         source = frame.post[destination].srv.Get();
         destination ^= 1;
       }
+
+      // Composite into the swap chain's back buffer, which is the surface this
+      // frame presents: `source` holds the last post target, so the presented
+      // pixels are the pixels the frame drew, and the draw-into-a-copy path a
+      // translation layer may take at Present runs here. The target is the swap
+      // chain's size, so the pass carries the composite constants.
+      ID3D11RenderTargetView* backBufferTarget = frame.backBufferRtv.Get();
+      immediate->OMSetRenderTargets(1, &backBufferTarget, nullptr);
+      ID3D11Buffer* compositeConstants = frame.compositeConstants.Get();
+      immediate->PSSetConstantBuffers(0, 1, &compositeConstants);
+      immediate->PSSetShaderResources(0, 1, &source);
+      context.setViewport(context.backBufferWidth(), context.backBufferHeight());
+      immediate->Draw(3, 0);
     }
 
-    // A present that fails is a suite that measured nothing, and frameTimesMs()
-    // does not report it, so every series asks the swap chain once first.
-    bool checkPresent(Context& context, unsigned syncInterval, std::string& error) {
-      const HRESULT hr = context.present(syncInterval, 0);
-      if (FAILED(hr)) {
-        error = formatString("Present(sync interval %u) failed: %s", syncInterval, formatHResult(hr).c_str());
+    // How many frames a suite measures.
+    //
+    // The frames flag makes a comparison gate worst1Pct, and summarize() takes
+    // that as the mean of the slowest max(1, count / 100) samples: at 120 frames
+    // the "1% low" was a single frame, which moves by more than any useful
+    // tolerance between two runs of the same build. Every series here therefore
+    // measures at least 300 frames, where the statistic is a mean of three, and
+    // the flag stays on. The only exception is a software adapter, which draws
+    // this group tens of minutes long: it gets a tenth of the frames, said so in
+    // the notes, rather than a run nobody waits for.
+    unsigned frameCount(Context& context, const char* suite, unsigned frames) {
+      const unsigned samples = context.options().samples;
+      if (context.isWarp()) {
+        const unsigned shortened = (std::max)(samples, frames / 10);
+        context.recorder().note(std::string(suite) + ".frames", formatString(
+          "%u instead of %u: the %s adapter cannot run the full series in a reasonable time",
+          shortened, frames, context.driverType().c_str()));
+        return shortened;
+      }
+      return (std::max)(frames, samples);
+    }
+
+    // A series that did not measure frames must not be recorded. A present that
+    // failed mid-series (a removed device) does no work, so every later frame is
+    // a cheap one and the suite would report a faster run for work that stopped.
+    bool checkSeries(const Context::FrameSeries& series, const char* suite, std::string& error) {
+      if (!series.anyTimed()) {
+        error = formatString("%s recorded no frames", suite);
+        return false;
+      }
+      if (series.presentFailures) {
+        error = formatString("%s: %u of %zu presents failed (first %s), so the series is not a frame time",
+          suite, series.presentFailures, series.ms.size(), formatHResult(series.firstFailure).c_str());
         return false;
       }
       return true;
     }
 
-    // At least the frames a suite needs and never fewer samples than the run
-    // asked for: a series of frames already is a distribution.
-    unsigned frameCount(unsigned frames, const Context& context) {
-      return (std::max)(frames, context.options().samples);
+    // A hidden window is why a VSync present answers at once with
+    // DXGI_STATUS_OCCLUDED: DXGI paces a present only for a window the desktop
+    // composes. The window is shown for the series and hidden however the suite
+    // leaves, including the paths that fail.
+    class VisibleWindow {
+    public:
+      explicit VisibleWindow(Context& context) : m_context(context) { m_context.setPresentVisible(true); }
+      ~VisibleWindow() { m_context.setPresentVisible(false); }
+      VisibleWindow(const VisibleWindow&) = delete;
+      VisibleWindow& operator=(const VisibleWindow&) = delete;
+
+    private:
+      Context& m_context;
+    };
+
+    // DXUP's own limiter is dxgi.maxFrameRate, off by default and owned by the
+    // runner's DXUP_config.ini, which a benchmark cannot set: the note says
+    // whether it can have been engaged at all, so nobody reads this metric as
+    // DXUP's limiter when it is the application's own pacing.
+    std::string limiterConfigNote() {
+      char path[512] = {};
+      const DWORD length = GetEnvironmentVariableA("DXUP_CONFIG_FILE", path, sizeof(path));
+      if (length > 0 && length < sizeof(path)) {
+        return formatString("DXUP_CONFIG_FILE=%s: dxgi.maxFrameRate there decides whether DXUP's limiter is in this "
+          "number", path);
+      }
+      return "DXUP_CONFIG_FILE unset: dxgi.maxFrameRate defaults to 0, so DXUP's own limiter is not engaged and this "
+        "metric measures application-side pacing only";
     }
 
-    // The shared frame loop presents with sync interval 0. The VSync path needs a
-    // present of its own, so this mirrors context.frameTimesMs() - same untimed
-    // warm-up, same drain rule, same clock - with the interval and flags as
-    // parameters, and reports a present that failed instead of turning it into a
-    // sample.
-    template <typename Frame>
-    std::vector<double> presentTimesMs(Context& context, unsigned frames, unsigned warmupFrames,
-                                       unsigned drainEvery, unsigned syncInterval, unsigned flags, Frame&& frame,
-                                       bool& presentFailed, unsigned& occludedPresents) {
-      std::vector<double> result;
-      result.reserve(frames);
-      auto presentOnce = [&]() {
-        const HRESULT hr = context.present(syncInterval, flags);
-        if (FAILED(hr)) {
-          presentFailed = true;
-          return false;
-        }
-        // An occluded swap chain answers at once instead of waiting for the
-        // display, which the caller records: it is not a failure, but it is not
-        // the VSync path either.
-        if (hr == DXGI_STATUS_OCCLUDED)
-          occludedPresents++;
-        return true;
-      };
-      for (unsigned i = 0; i < warmupFrames; i++) {
-        frame(i);
-        if (!presentOnce())
-          return result;
-        if (drainEvery == 1)
-          context.waitGpu();
-      }
-      LARGE_INTEGER frequency = {};
-      QueryPerformanceFrequency(&frequency);
-      LARGE_INTEGER previous = {};
-      QueryPerformanceCounter(&previous);
-      for (unsigned i = 0; i < frames; i++) {
-        frame(i);
-        if (!presentOnce())
-          break;
-        if (drainEvery && (i % drainEvery) == (drainEvery - 1))
-          context.waitGpu();
-        LARGE_INTEGER now = {};
-        QueryPerformanceCounter(&now);
-        result.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
-        previous = now;
-      }
-      context.waitGpu();
-      return result;
+    // A winmm entry point the benchmark links no import library for, loaded the
+    // way the shader compiler loads D3DCompile.
+    FARPROC winmmFunction(const char* name) {
+      static HMODULE module = LoadLibraryA("winmm.dll");
+      return module ? GetProcAddress(module, name) : nullptr;
     }
 
-    // A 60 Hz deadline grid for the frame-limiter suite: present immediately and
-    // then sit out the rest of the 16.667 ms slot. A frame that overran skips the
-    // slots it missed instead of bursting to catch up, as a limiter that targets
-    // the display's grid does.
+    // timeBeginPeriod/timeEndPeriod: a raise of the system timer resolution, the
+    // fallback when no high-resolution waitable timer exists.
+    bool setTimerPeriod(unsigned milliseconds) {
+      using TimePeriodFn = UINT(WINAPI*)(UINT);
+      static const TimePeriodFn begin = reinterpret_cast<TimePeriodFn>(winmmFunction("timeBeginPeriod"));
+      static const TimePeriodFn end = reinterpret_cast<TimePeriodFn>(winmmFunction("timeEndPeriod"));
+      const TimePeriodFn function = milliseconds ? begin : end;
+      return function && function(milliseconds) == 0;
+    }
+
+    // The timer resolution the process actually runs at, in milliseconds: ntdll
+    // reports it in 100 ns units. Zero when it cannot be read.
+    double queryTimerResolutionMs() {
+      using QueryTimerResolutionFn = LONG(WINAPI*)(ULONG*, ULONG*, ULONG*);
+      static const QueryTimerResolutionFn query = [] {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (!ntdll)
+          return static_cast<QueryTimerResolutionFn>(nullptr);
+        return reinterpret_cast<QueryTimerResolutionFn>(GetProcAddress(ntdll, "NtQueryTimerResolution"));
+      }();
+      ULONG minimum = 0, maximum = 0, current = 0;
+      if (query && query(&minimum, &maximum, &current) == 0 && current)
+        return double(current) / 10000.0;
+      return 0.0;
+    }
+
+    // A 60 Hz deadline grid, paced the way DXUP's own limiter paces it
+    // (d3d12_frame_pacer.h paceSleep): a high-resolution waitable timer up to the
+    // last half millisecond, which is a real spin. Sleep alone cannot hold a
+    // 16.667 ms grid - its granularity is the system timer, 1 to 15.625 ms - and
+    // that granularity is the subject of this metric, not noise around it. A
+    // frame that overran skips the slots it missed instead of bursting to catch
+    // up, as a limiter that targets the display's grid does.
     class FramePacer {
     public:
       FramePacer() {
         QueryPerformanceFrequency(&m_frequency);
         m_period = static_cast<long long>(double(m_frequency.QuadPart) * kPeriodMs / 1000.0 + 0.5);
+        m_spin = m_frequency.QuadPart / 2000;
         LARGE_INTEGER anchor = {};
         QueryPerformanceCounter(&anchor);
         m_deadline = anchor.QuadPart + m_period;
+
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION is 0x2 (Windows 10 1803), spelled
+        // out here as DXUP's pacer spells it rather than relied on from a header.
+        m_timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
+        if (m_timer) {
+          m_timerKind = "high-resolution waitable timer";
+        } else {
+          m_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+          // A timer at the default resolution rounds a wait up to the system
+          // tick, so the process asks for a 1 ms period, as a game's pacer does.
+          m_periodRaised = setTimerPeriod(1);
+          m_timerKind = m_timer ? "waitable timer at the system resolution" : "spin only";
+        }
+        m_resolution = queryTimerResolutionMs();
       }
 
-      // Waits for the slot this frame belongs to. Sleep asks for a millisecond
-      // and re-measures after every call, so a coarse system timer costs an
-      // overshoot rather than a drift, and the last stretch spins because no
-      // Sleep granularity can hit a 16.667 ms grid.
-      void wait() const {
+      ~FramePacer() {
+        if (m_periodRaised)
+          setTimerPeriod(0);
+        if (m_timer)
+          CloseHandle(m_timer);
+      }
+
+      FramePacer(const FramePacer&) = delete;
+      FramePacer& operator=(const FramePacer&) = delete;
+
+      // Waits for the slot this frame belongs to.
+      void wait() {
         for (;;) {
           LARGE_INTEGER now = {};
           QueryPerformanceCounter(&now);
-          const long long ticksLeft = m_deadline - now.QuadPart;
-          if (ticksLeft <= 0)
-            return;
-          const double msLeft = double(ticksLeft) * 1000.0 / double(m_frequency.QuadPart);
-          if (msLeft > kSpinMs)
-            Sleep(1);
-          else
-            YieldProcessor();
+          const long long left = m_deadline - m_spin - now.QuadPart;
+          if (left <= 0 || !m_timer)
+            break;
+          LARGE_INTEGER due = {};
+          due.QuadPart = -static_cast<long long>(double(left) * 1e7 / double(m_frequency.QuadPart));
+          if (!SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE))
+            break;
+          WaitForSingleObject(m_timer, static_cast<DWORD>(left * 1000 / m_frequency.QuadPart) + 1);
         }
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= m_deadline) {
+          // The frame before this one overran its slot, so the wait found nothing
+          // left to wait for: the deadline this metric counts as missed.
+          if (now.QuadPart > m_deadline)
+            m_lateFrames++;
+          return;
+        }
+        do {
+          YieldProcessor();
+          QueryPerformanceCounter(&now);
+        } while (now.QuadPart < m_deadline);
       }
 
+      // Schedules the next slot on the 16.667 ms grid.
       void advance() {
         LARGE_INTEGER now = {};
         QueryPerformanceCounter(&now);
-        do {
+        unsigned steps = 1;
+        m_deadline += m_period;
+        while (m_deadline <= now.QuadPart) {
           m_deadline += m_period;
-        } while (m_deadline <= now.QuadPart);
+          steps++;
+        }
+        if (steps > 1)
+          m_skippedSlots += steps - 1;
+      }
+
+      unsigned lateFrames() const { return m_lateFrames; }
+      unsigned skippedSlots() const { return m_skippedSlots; }
+
+      // What paced the series and the resolution it achieved, so a coarse
+      // process is visible in the results instead of folded into the median.
+      std::string pacingDescription() const {
+        return m_resolution > 0.0
+          ? formatString("%s, timer resolution %.3f ms", m_timerKind, m_resolution)
+          : formatString("%s, timer resolution unreadable", m_timerKind);
       }
 
     private:
       static constexpr double kPeriodMs = 1000.0 / 60.0;
-      static constexpr double kSpinMs = 2.0;
       LARGE_INTEGER m_frequency = {};
       long long m_period = 0;
+      long long m_spin = 0;
       long long m_deadline = 0;
+      HANDLE m_timer = nullptr;
+      const char* m_timerKind = "unknown";
+      unsigned m_lateFrames = 0;
+      unsigned m_skippedSlots = 0;
+      double m_resolution = 0.0;
+      bool m_periodRaised = false;
     };
 
   } // namespace
@@ -628,7 +778,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
   // ---------------------------------------------------------------------------
   // hitch.game_frame
   //
-  // A realistic 1080p game frame with the GPU pipelined behind it: 1512 draws,
+  // A realistic 1080p game frame with the GPU pipelined behind it: 1513 draws,
   // 24 deferred lights and eight dependent post passes, presented once a frame
   // with no drain. This is where the effort's acceptance rule is measured - a
   // change that shortens the average frame by submitting differently can also
@@ -637,14 +787,14 @@ float4 main(float4 position : SV_Position) : SV_Target {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
-    if (!checkPresent(context, 0, error))
-      return false;
-    const std::vector<double> samples = context.frameTimesMs(frameCount(300, context), 40, 0,
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.game_frame", 300), 40, 0, 0,
       [&](unsigned) { drawGameFrame(context, frame); });
+    if (!checkSeries(series, "hitch.game_frame", error))
+      return false;
     context.recorder().note("hitch.game_frame.work", formatString(
-      "%u shadow + %u G-buffer + %u light + %u particle + %u post draws at %ux%u, GPU pipelined",
+      "%u shadow + %u G-buffer + %u light + %u particle + %u post draws and 1 composite at %ux%u, GPU pipelined",
       kShadowDraws, kGeometryDraws, kLightPasses, kParticleDraws, kPostPasses, kSceneWidth, kSceneHeight));
-    record(context.recorder(), "hitch", "hitch.game_frame.frame_ms", "ms", samples,
+    record(context.recorder(), "hitch", "hitch.game_frame.frame_ms", "ms", series.ms,
       MetricPolicy{ true, 4.0, 0.001, /*frames*/ true });
     return true;
   }
@@ -660,11 +810,11 @@ float4 main(float4 position : SV_Position) : SV_Target {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
-    if (!checkPresent(context, 0, error))
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.game_frame_gpu", 300), 30, 1,
+      0, [&](unsigned) { drawGameFrame(context, frame); });
+    if (!checkSeries(series, "hitch.game_frame_gpu", error))
       return false;
-    const std::vector<double> samples = context.frameTimesMs(frameCount(120, context), 30, 1,
-      [&](unsigned) { drawGameFrame(context, frame); });
-    record(context.recorder(), "hitch", "hitch.game_frame_gpu.frame_ms", "ms", samples,
+    record(context.recorder(), "hitch", "hitch.game_frame_gpu.frame_ms", "ms", series.ms,
       MetricPolicy{ true, 4.0, 0.001, /*frames*/ true });
     return true;
   }
@@ -696,8 +846,6 @@ float4 main(float4 position : SV_Position) : SV_Target {
     if (!context.createBuffer(static_cast<UINT>(sizeof(params)), D3D11_BIND_CONSTANT_BUFFER, 0, 0, params,
           constants, error))
       return false;
-    if (!checkPresent(context, 0, error))
-      return false;
 
     ID3D11DeviceContext* immediate = context.context();
     ID3D11RenderTargetView* rtv = target.rtv.Get();
@@ -714,7 +862,8 @@ float4 main(float4 position : SV_Position) : SV_Target {
     std::vector<ComPtr<ID3D11PixelShader>> variants;
     unsigned long long variant = 0;
     bool compileFailed = false;
-    const std::vector<double> samples = context.frameTimesMs(frameCount(120, context), 8, 0, [&](unsigned) {
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.shader_compile", 300), 8, 0,
+      0, [&](unsigned) {
       if (compileFailed)
         return;
       char source[512] = {};
@@ -737,9 +886,11 @@ float4 main(float4 position : SV_Position) : SV_Target {
     });
     if (compileFailed)
       return false;
+    if (!checkSeries(series, "hitch.shader_compile", error))
+      return false;
     context.recorder().note("hitch.shader_compile.variants", formatString(
       "%zu distinct ps_5_0 bytecodes, D3DCompile and CreatePixelShader inside the frame", variants.size()));
-    record(context.recorder(), "hitch", "hitch.shader_compile.frame_ms", "ms", samples,
+    record(context.recorder(), "hitch", "hitch.shader_compile.frame_ms", "ms", series.ms,
       MetricPolicy{ true, 5.0, 0.001, /*frames*/ true });
     return true;
   }
@@ -749,14 +900,15 @@ float4 main(float4 position : SV_Position) : SV_Target {
   //
   // Resource management inside the frame loop: eight 256x256 textures and four
   // vertex buffers created per frame while the game frame draws, with the ones
-  // created eight frames ago destroyed in the same frame. That is a streaming
-  // game's steady state, and where an allocation strategy that batches work per
-  // frame turns into a visible hitch.
+  // created eight frames ago destroyed in the same frame. One of the new textures
+  // is sampled by that frame's particle pass, so its memory cannot be handed to
+  // the next allocation until the GPU retires the draw that read it - that wait
+  // is what a streaming game hitches on. That is a streaming game's steady state,
+  // and where an allocation strategy that batches work per frame turns into a
+  // visible hitch.
   bool hitchStreaming(Context& context, std::string& error) {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
-      return false;
-    if (!checkPresent(context, 0, error))
       return false;
 
     constexpr unsigned kTexturesPerFrame = 8;
@@ -768,7 +920,8 @@ float4 main(float4 position : SV_Position) : SV_Target {
     std::vector<ComPtr<ID3D11Buffer>> buffers(kBuffersPerFrame * kRingFrames);
     unsigned long long frameIndex = 0;
     bool churnFailed = false;
-    const std::vector<double> samples = context.frameTimesMs(frameCount(200, context), 40, 0, [&](unsigned) {
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.streaming", 300), 40, 0, 0,
+      [&](unsigned) {
       if (churnFailed)
         return;
       const unsigned slot = static_cast<unsigned>(frameIndex % kRingFrames);
@@ -789,16 +942,18 @@ float4 main(float4 position : SV_Position) : SV_Target {
           return;
         }
       }
-      drawGameFrame(context, frame);
+      drawGameFrame(context, frame, textures[slot * kTexturesPerFrame].srv.Get());
     });
     if (churnFailed)
       return false;
+    if (!checkSeries(series, "hitch.streaming", error))
+      return false;
     context.recorder().note("hitch.streaming.ring", formatString(
-      "%u textures of 256x256 and %u vertex buffers of 64 KB per frame, released %u frames later",
-      kTexturesPerFrame, kBuffersPerFrame, kRingFrames));
+      "%u textures of 256x256 and %u vertex buffers of 64 KB per frame, released %u frames later, one texture "
+      "sampled by the frame that created it", kTexturesPerFrame, kBuffersPerFrame, kRingFrames));
     // A wider tolerance than a CPU metric's: the allocator hands out different
     // addresses every run, and the driver's heuristics move with them.
-    record(context.recorder(), "hitch", "hitch.streaming.frame_ms", "ms", samples,
+    record(context.recorder(), "hitch", "hitch.streaming.frame_ms", "ms", series.ms,
       MetricPolicy{ true, 6.0, 0.001, /*frames*/ true });
     return true;
   }
@@ -813,14 +968,31 @@ float4 main(float4 position : SV_Position) : SV_Target {
   // that cannot hold the budget skips rather than reporting a frame with no
   // pressure behind it.
   bool hitchResidencyTrim(Context& context, std::string& error) {
+    // What has to be resident for the pressure to be real: the ring, the frame's
+    // own targets, and the slot the loop adds before it releases the oldest.
+    // D3D11 satisfies an allocation over budget by evicting or paging, so a card
+    // that cannot hold this would run the suite with the ring paged over PCIe and
+    // the frame times would describe paging, not residency.
+    constexpr unsigned kRingSize = 32;
+    constexpr UINT kTextureSize = 4096;   // 64 MB of RGBA8
+    const unsigned long long ringBytes = static_cast<unsigned long long>(kRingSize) * 64ull * 1024ull * 1024ull;
+    const unsigned long long frameBytes =
+      6ull * kSceneWidth * kSceneHeight * 4ull       // three G-buffer targets, accumulation, two post targets
+      + 1ull * kSceneWidth * kSceneHeight * 4ull     // the scene's depth target
+      + 1ull * kShadowSize * kShadowSize * 4ull;     // the shadow map
+    const unsigned long long slotBytes = 64ull * 1024ull * 1024ull;
+    const unsigned long long budget = ringBytes + frameBytes + slotBytes;
+    const AdapterInfo& adapter = context.recorder().info();
+    if (adapter.memoryBytes < budget) {
+      error = formatString("SKIP: needs %llu MB of dedicated video memory (a %llu MB ring, a %llu MB frame and one "
+        "slot more), this adapter has %llu MB", budget >> 20, ringBytes >> 20, frameBytes >> 20,
+        static_cast<unsigned long long>(adapter.memoryBytes) >> 20);
+      return false;
+    }
+
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
-    if (!checkPresent(context, 0, error))
-      return false;
-
-    constexpr unsigned kRingSize = 32;
-    constexpr UINT kTextureSize = 4096;   // 64 MB of RGBA8
     std::vector<Target> ring(kRingSize);
     for (unsigned i = 0; i < kRingSize; i++) {
       if (!context.createColorTarget(kTextureSize, kTextureSize, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -834,7 +1006,8 @@ float4 main(float4 position : SV_Position) : SV_Target {
 
     unsigned long long frameIndex = 0;
     bool trimFailed = false;
-    const std::vector<double> samples = context.frameTimesMs(frameCount(120, context), 30, 0, [&](unsigned) {
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.residency_trim", 300), 30, 0,
+      0, [&](unsigned) {
       if (trimFailed)
         return;
       const unsigned slot = static_cast<unsigned>(frameIndex % kRingSize);
@@ -852,11 +1025,22 @@ float4 main(float4 position : SV_Position) : SV_Target {
     });
     if (trimFailed)
       return false;
+    if (!checkSeries(series, "hitch.residency_trim", error))
+      return false;
+    // A trim is only measured if one lands inside the series, so the interval the
+    // group registered is read back here and named: unset, DXUP's ten second
+    // default puts no trim in a series this short.
+    char trimInterval[64] = {};
+    const DWORD trimLength = GetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", trimInterval, sizeof(trimInterval));
+    context.recorder().note("hitch.residency_trim.trim_interval",
+      trimLength > 0 && trimLength < sizeof(trimInterval)
+        ? formatString("DXUP_TRIM_INTERVAL_MS=%s, so DXUP's idle trim lands inside the series", trimInterval)
+        : "DXUP_TRIM_INTERVAL_MS unset: DXUP's ten second interval puts no trim inside the series");
     context.recorder().note("hitch.residency_trim.budget", formatString(
       "%u resident 64 MB RGBA8 textures, one allocation and one release per frame", kRingSize));
     // Eviction is the driver's heuristic, and it moves by more than a percentage
     // between driver versions: the tolerance is wide, the metric is not ignored.
-    record(context.recorder(), "hitch", "hitch.residency_trim.frame_ms", "ms", samples,
+    record(context.recorder(), "hitch", "hitch.residency_trim.frame_ms", "ms", series.ms,
       MetricPolicy{ true, 10.0, 0.001, /*frames*/ true });
     return true;
   }
@@ -865,27 +1049,38 @@ float4 main(float4 position : SV_Position) : SV_Target {
   // hitch.frame_limiter
   //
   // A 60 Hz CPU-capped loop: present immediately, then sit out the rest of the
-  // 16.667 ms slot. The metric is the interval between presents, so this
-  // measures pacing - the frames that arrive late and the frames that arrive
-  // unevenly - and not throughput. The floor is one display interval, because a
-  // difference smaller than that has not changed what a player sees.
+  // 16.667 ms slot on a high-resolution timer and a spin, as DXUP's own limiter
+  // paces. The metric is the interval between presents, so this measures pacing -
+  // the frames that arrive late and the frames that arrive unevenly - and not
+  // throughput. The policy floor is jitter-sized, a quarter of a millisecond, and
+  // deliberately not one display interval: a 16.7 ms floor would also swallow a
+  // frame rate halved from 60 to 30 fps, which is a 16.6 ms difference and has to
+  // be able to fail. The percentage and the frames gate decide.
   bool hitchFrameLimiter(Context& context, std::string& error) {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
-    if (!checkPresent(context, 0, error))
-      return false;
 
     FramePacer pacer;
-    const std::vector<double> samples = context.frameTimesMs(frameCount(300, context), 30, 0, [&](unsigned) {
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.frame_limiter", 300), 30, 0,
+      0, [&](unsigned) {
       // Wait first: the sample then spans the whole slot from the previous
       // present, with the wait inside it where the jitter is.
       pacer.wait();
       drawGameFrame(context, frame);
       pacer.advance();
     });
-    record(context.recorder(), "hitch", "hitch.frame_limiter.frame_ms", "ms", samples,
-      MetricPolicy{ true, 8.0, 16.7, /*frames*/ true });
+    if (!checkSeries(series, "hitch.frame_limiter", error))
+      return false;
+    // What paced the series, the resolution it achieved, and how many deadlines
+    // it missed: a coarse process has to be visible here rather than folded into
+    // the median, and so does a limiter that could not be engaged at all.
+    context.recorder().note("hitch.frame_limiter.timer", pacer.pacingDescription());
+    context.recorder().noteNumber("hitch.frame_limiter.late_frames", double(pacer.lateFrames()));
+    context.recorder().noteNumber("hitch.frame_limiter.skipped_slots", double(pacer.skippedSlots()));
+    context.recorder().note("hitch.frame_limiter.limiter", limiterConfigNote());
+    record(context.recorder(), "hitch", "hitch.frame_limiter.frame_ms", "ms", series.ms,
+      MetricPolicy{ true, 8.0, 0.25, /*frames*/ true });
     return true;
   }
 
@@ -893,32 +1088,44 @@ float4 main(float4 position : SV_Position) : SV_Target {
   // hitch.present_mode
   //
   // The realistic frame presented with sync interval 1: the VSync path, where a
-  // driver may block in Present instead of returning, and where an improvement
-  // to the immediate path can quietly break the presented one. An occluded swap
-  // chain answers at once, which is recorded: it is not the VSync path, and a
-  // number taken that way must not be read as if it were.
+  // driver may block in Present instead of returning, and where an improvement to
+  // the immediate path can quietly break the presented one. The window is shown
+  // for the series because DXGI only paces a present the desktop composes; if it
+  // was ignored anyway the suite skips instead of recording submit times as a
+  // frame.
   bool hitchPresentMode(Context& context, std::string& error) {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
-    if (!checkPresent(context, 1, error))
+    VisibleWindow visible(context);
+    const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.present_mode", 300), 30, 1,
+      1, [&](unsigned) { drawGameFrame(context, frame); });
+    if (!checkSeries(series, "hitch.present_mode", error))
       return false;
-    bool presentFailed = false;
-    unsigned occluded = 0;
-    const std::vector<double> samples = presentTimesMs(context, frameCount(120, context), 30, 1, 1, 0,
-      [&](unsigned) { drawGameFrame(context, frame); }, presentFailed, occluded);
-    if (presentFailed) {
-      error = "Present(sync interval 1) failed during the measured series";
+    context.recorder().noteNumber("hitch.present_mode.occluded_presents", double(series.occluded));
+    context.recorder().note("hitch.present_mode.window", context.presentVisible()
+      ? "visible: the desktop composes it, so a VSync present waits for the display"
+      : "hidden: a VSync present would answer at once");
+    // An occluded present did no display work. A fifth of the series is enough to
+    // say the desktop did not compose the window, so real VSync pacing was not
+    // measured: that is a skip, not a frame time.
+    if (series.allOccluded() || series.occluded * 5 > series.ms.size()) {
+      error = formatString("SKIP: %u of %zu presents were occluded with the window shown, so the desktop did not "
+        "compose it and VSync pacing was not measured", series.occluded, series.ms.size());
       return false;
     }
-    context.recorder().note("hitch.present_mode.sync", formatString(
-      "sync interval 1, frame drained every frame, %u occluded presents", occluded));
-    record(context.recorder(), "hitch", "hitch.present_mode.frame_ms", "ms", samples,
+    record(context.recorder(), "hitch", "hitch.present_mode.frame_ms", "ms", series.ms,
       MetricPolicy{ true, 4.0, 0.001, /*frames*/ true });
     return true;
   }
 
   void registerHitchSuites(std::vector<Suite>& suites) {
+    // DXUP trims idle memory every trimIntervalMs() and reads the override on its
+    // first allocation, so this is the latest point in this file early enough to
+    // put a trim inside the residency series - registration runs before the
+    // device exists. Half a second puts several trims in a series of a few
+    // seconds, even on a fast adapter; the suite notes the value it ran with.
+    SetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", "500");
     suites.push_back(Suite{ "hitch", "hitch.game_frame", "a realistic 1080p game frame, GPU pipelined",
       &hitchGameFrame });
     suites.push_back(Suite{ "hitch", "hitch.game_frame_gpu", "the same frame, GPU drained every frame",
