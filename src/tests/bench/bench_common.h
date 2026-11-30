@@ -409,9 +409,13 @@ VSOutput main(uint vertexId : SV_VertexID) {
                               Frame&& frame) {
       FrameSeries series;
       series.ms.reserve(frames);
+      // Warm-up presents are not counted: the counters describe the timed
+      // series, and a suite compares them against its own sample count ("more
+      // than a fifth occluded"). A warm-up failure still surfaces, because the
+      // same failure repeats in the measured frames.
       for (unsigned i = 0; i < warmupFrames; i++) {
         frame(i);
-        notePresent(series, present(syncInterval, 0));
+        present(syncInterval, 0);
         if (drainEvery == 1)
           waitGpu();
       }
