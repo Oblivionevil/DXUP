@@ -7,10 +7,18 @@
 // bandwidth ceiling, the barrier a dependent pass needs, a multisample resolve,
 // GenerateMips, clears, a depth copy, blended overdraw, anisotropic filtering,
 // tessellation and an indirect draw's argument buffer. A change that buys front
-// end time by moving work onto the GPU raises one of them; barrier folding
-// lowers gpu.barrier_chain while gpu.rt_alternate - the same passes with no read
-// dependency - must not move at all, and that pair is what proves the barrier
-// was the thing removed.
+// end time by moving work onto the GPU raises one of them.
+//
+// gpu.barrier_chain and gpu.rt_alternate are one workload with one difference:
+// the same shader, the same 4K resolution, the same two targets written
+// alternately, the same full-size RGBA16F read rebound as an SRV on every pass,
+// and the same number of passes. The one thing that differs is where that read
+// comes from - in the chain, the target the pass before it wrote; in the
+// alternate, a third target no pass writes. What a reader may therefore conclude
+// from their difference is the serialisation the dependency forces: the
+// transition between the write and the read, and the wait behind it. If the two
+// numbers move together, the change touched the pass itself and not the barrier,
+// and neither id may be quoted as a barrier win.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
@@ -140,6 +148,76 @@ namespace bench {
       return true;
     }
 
+    // True when the device is a software renderer. WARP reports Microsoft as its
+    // vendor id, as does the Basic Render Driver. Neither has a memory system, so
+    // the bandwidth-bound ids would report an emulator that has no ceiling to
+    // report, over samples that move gigabytes of emulated memory.
+    bool softwareRenderer(Context& context) {
+      ComPtr<IDXGIDevice> dxgiDevice;
+      if (FAILED(context.device()->QueryInterface(IID_PPV_ARGS(dxgiDevice.ReleaseAndGetAddressOf()))))
+        return false;
+      ComPtr<IDXGIAdapter> adapter;
+      if (FAILED(dxgiDevice->GetAdapter(adapter.ReleaseAndGetAddressOf())))
+        return false;
+      DXGI_ADAPTER_DESC desc = {};
+      if (FAILED(adapter->GetDesc(&desc)))
+        return false;
+      return desc.VendorId == 0x1414u;
+    }
+
+    // Reads a small rectangle of a render target back, once: the evidence that a
+    // pass produced the pixels it claims to have produced. Taken outside every
+    // timed loop, so it can neither flatter nor inflate the measurement.
+    bool readBackRegion(Context& context, ID3D11Texture2D* texture, UINT x, UINT y, UINT width, UINT height,
+                        std::vector<unsigned char>& pixels, std::string& error) {
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = width;
+      desc.Height = height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Texture2D> staging;
+      if (FAILED(context.device()->CreateTexture2D(&desc, nullptr, staging.ReleaseAndGetAddressOf()))) {
+        error = "CreateTexture2D(staging) for a readback failed";
+        return false;
+      }
+      const D3D11_BOX box = { x, y, 0, x + width, y + height, 1 };
+      context.context()->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture, 0, &box);
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (FAILED(context.context()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        error = "Map(READ) of a readback region failed";
+        return false;
+      }
+      const UINT rowBytes = width * 4;
+      pixels.assign(std::size_t(rowBytes) * height, 0);
+      for (UINT row = 0; row < height; row++) {
+        std::memcpy(&pixels[std::size_t(row) * rowBytes],
+          static_cast<const unsigned char*>(mapped.pData) + std::size_t(row) * mapped.RowPitch, rowBytes);
+      }
+      context.context()->Unmap(staging.Get(), 0);
+      return true;
+    }
+
+    // Every pixel of a read-back region within `tolerance` of an 8-bit UNORM
+    // colour: how a pass that wrote the pixels it claims is told apart from one
+    // that silently wrote nothing.
+    bool regionMatchesColor(const std::vector<unsigned char>& pixels, const float color[4], int tolerance) {
+      if (pixels.empty())
+        return false;
+      for (std::size_t i = 0; i + 3 < pixels.size(); i += 4) {
+        for (unsigned channel = 0; channel < 4; channel++) {
+          const int expected = static_cast<int>(color[channel] * 255.0f + 0.5f);
+          const int actual = static_cast<int>(pixels[i + channel]);
+          if (actual > expected + tolerance || actual < expected - tolerance)
+            return false;
+        }
+      }
+      return true;
+    }
+
     // Reads the argument buffer back once: a dropped dispatch or a copy the
     // runtime refused would leave the draws with no vertices, and the sample
     // would be the cost of drawing nothing.
@@ -216,17 +294,21 @@ namespace bench {
       return std::string(source);
     }
 
-    // The depth the readback suite samples: one channel of a typeless view.
-    const char* kDepthPs() {
-      return R"(
-Texture2D<float> depthTexture : register(t0);
-SamplerState pointSampler : register(s0);
-float4 main(float4 position : SV_Position) : SV_Target {
-  float2 uv = position.xy * float2(1.0f / 1920.0f, 1.0f / 1080.0f);
-  float value = depthTexture.SampleLevel(pointSampler, uv, 0.0f);
-  return float4(value, value, value, 1.0f);
-}
-)";
+    // The depth the readback suite samples: one channel of a typeless view. The
+    // reciprocals come from the suite's own size, so changing the target cannot
+    // leave the pass sampling a fraction of it and still passing.
+    std::string makeDepthPs(UINT width, UINT height) {
+      char source[1024] = {};
+      std::snprintf(source, sizeof(source),
+        "Texture2D<float> depthTexture : register(t0);\n"
+        "SamplerState pointSampler : register(s0);\n"
+        "float4 main(float4 position : SV_Position) : SV_Target {\n"
+        "  float2 uv = position.xy * float2(%.10g, %.10g);\n"
+        "  float value = depthTexture.SampleLevel(pointSampler, uv, 0.0f);\n"
+        "  return float4(value, value, value, 1.0f);\n"
+        "}\n",
+        1.0 / double(width), 1.0 / double(height));
+      return std::string(source);
     }
 
     // A quarter-transparent colour: blended over itself, every layer has to read
@@ -364,6 +446,10 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // no barrier to insert and the pass is pure stream cost.
   bool gpuBandwidth(Context& context, std::string& error) {
     constexpr unsigned kPassesPerSample = 32;
+    if (softwareRenderer(context)) {
+      error = "SKIP: a software renderer has no memory system to measure; this sample streams 4.25 GB";
+      return false;
+    }
     CopyPass setup;
     if (!createCopyPass(context, kFullWidth, kFullHeight, setup, error))
       return false;
@@ -393,6 +479,10 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     constexpr unsigned kChainLength = 8;
     constexpr unsigned kChainsPerSample = 4;
     constexpr unsigned kPassesPerSample = kChainLength * kChainsPerSample;
+    if (softwareRenderer(context)) {
+      error = "SKIP: a software renderer has no memory system to measure; this sample streams 8.5 GB";
+      return false;
+    }
     CopyPass setup;
     if (!createCopyPass(context, kFullWidth, kFullHeight, setup, error))
       return false;
@@ -419,29 +509,43 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // ---------------------------------------------------------------------------
   // gpu.rt_alternate
   //
-  // The same eight passes, the same shaders and the same two targets, but the
-  // read comes from a 4x4 texture that never changes: no pass depends on the one
-  // before it, so no barrier is needed and the driver is free to merge the
-  // passes. This is the number barrier folding and hoisting is supposed to make
-  // free, and the difference to gpu.barrier_chain is what a dependent transition
-  // costs on this driver.
+  // gpu.barrier_chain with the dependency taken out and nothing else changed: the
+  // same eight passes, the same shader, the same 4K resolution, the same two
+  // targets written alternately, the same full-size RGBA16F read rebound as an
+  // SRV on every pass, the same number of passes. Only the resource the read
+  // comes from differs - the target the pass before wrote there, a third target
+  // no pass writes here. The difference between the two ids is therefore the
+  // serialisation the dependency forces: the transition from the pass that wrote
+  // the source to the pass that reads it, and the wait behind it.
   bool gpuRtAlternate(Context& context, std::string& error) {
     constexpr unsigned kChainLength = 8;
     constexpr unsigned kChainsPerSample = 4;
     constexpr unsigned kPassesPerSample = kChainLength * kChainsPerSample;
+    if (softwareRenderer(context)) {
+      error = "SKIP: a software renderer has no memory system to measure; this sample streams 4.25 GB";
+      return false;
+    }
     CopyPass setup;
-    Target constant;
+    // The full-size target the read comes from. Nothing in this suite writes it,
+    // so no pass depends on the one before it, and its description matches the
+    // targets gpu.barrier_chain reads and writes exactly.
+    Target source;
     if (!createCopyPass(context, kFullWidth, kFullHeight, setup, error)
-     || !context.createColorTarget(4, 4, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE,
-          constant, error))
+     || !context.createColorTarget(kFullWidth, kFullHeight, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, source, error))
       return false;
     ID3D11DeviceContext* immediate = context.context();
+    // Cleared once, here: the read needs defined contents, and this is the only
+    // write the source ever sees - no measured pass touches it.
+    const float clearColor[4] = { 0.5f, 0.25f, 0.75f, 1.0f };
+    immediate->ClearRenderTargetView(source.rtv.Get(), clearColor);
     const std::vector<double> totals = context.gpuMsPerPass(context.options().samples, [&]() {
-      // The read never changes, so it is bound once: only the render target
-      // alternates, and its unbind-and-rebind cost is the whole measurement.
-      bindFullscreenPass(context, setup.vs.Get(), setup.ps.Get(), constant.srv.Get(), setup.sampler.Get());
       for (unsigned pass = 0; pass < kPassesPerSample; pass++) {
+        // The same two binds per pass as gpu.barrier_chain, in the same order:
+        // only the resource the SRV points at differs, and only in that this one
+        // was not written by the pass before.
         bindPass(context, setup.targets[pass & 1].rtv.Get(), kFullWidth, kFullHeight);
+        bindFullscreenPass(context, setup.vs.Get(), setup.ps.Get(), source.srv.Get(), setup.sampler.Get());
         immediate->Draw(3, 0);
       }
     });
@@ -449,7 +553,7 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
           kBarrierPolicy, error))
       return false;
     context.recorder().note("gpu.rt_alternate.sample",
-      "3840x2160 RGBA16F, 8 passes over 2 targets with no read dependency x 4 chains per sample");
+      "3840x2160 RGBA16F, 8 passes over 2 targets reading a third that no pass writes x 4 chains per sample");
     return true;
   }
 
@@ -496,6 +600,30 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
       return false;
 
     ID3D11DeviceContext* immediate = context.context();
+    // The resolve has to have carried the drawn pixels across: a resolve that
+    // silently does nothing shortens every sample and would read as an
+    // improvement. One draw and one resolve are read back here, once and outside
+    // the timed loop, against a known clear of both targets.
+    const float clearColor[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+    const float drawnColor[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+    immediate->ClearRenderTargetView(multisampledRtv.Get(), clearColor);
+    immediate->ClearRenderTargetView(resolveTarget.rtv.Get(), clearColor);
+    bindPass(context, multisampledRtv.Get(), kWidth, kHeight);
+    bindFullscreenPass(context, vs.Get(), ps.Get(), nullptr, nullptr);
+    immediate->Draw(3, 0);
+    immediate->OMSetRenderTargets(0, nullptr, nullptr);
+    immediate->ResolveSubresource(resolveTarget.texture.Get(), 0, multisampled.Get(), 0,
+      DXGI_FORMAT_R8G8B8A8_UNORM);
+    context.waitGpu();
+    std::vector<unsigned char> resolved;
+    if (!readBackRegion(context, resolveTarget.texture.Get(), kWidth / 2 - 8, kHeight / 2 - 8, 16, 16,
+          resolved, error))
+      return false;
+    if (!regionMatchesColor(resolved, drawnColor, 4)) {
+      error = "the resolve left the resolved target holding something other than the drawn colour";
+      return false;
+    }
+
     const std::vector<double> totals = context.gpuMsPerPass(context.options().samples, [&]() {
       for (unsigned pass = 0; pass < kPassesPerSample; pass++) {
         bindPass(context, multisampledRtv.Get(), kWidth, kHeight);
@@ -566,10 +694,21 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // gpu.clear
   //
   // Clears at 4K: what a pass boundary costs in fill, and the number DXUP's
-  // clear-skip optimization has to beat without changing a pixel. The colour
-  // changes every clear, as a game's does.
+  // clear-skip optimization has to beat without changing a pixel. Half of the
+  // sample clears a colour that changes every time, which no skip can fold. The
+  // other half clears one colour over and over: the record the skip keys on is
+  // the view, the exact colour bits and the epoch, and a draw into a bound
+  // target drops it - this suite draws nothing, so after the first of these the
+  // rest are candidates. A broken skip turns that half back into real clears and
+  // moves the median.
   bool gpuClear(Context& context, std::string& error) {
     constexpr unsigned kClearsPerSample = 64;
+    constexpr unsigned kChangingClears = 32;
+    constexpr unsigned kRepeatedClears = kClearsPerSample - kChangingClears;
+    if (softwareRenderer(context)) {
+      error = "SKIP: a software renderer has no memory system to measure; this sample streams 2.1 GB";
+      return false;
+    }
     Target target;
     if (!context.createColorTarget(kFullWidth, kFullHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
           D3D11_BIND_RENDER_TARGET, target, error))
@@ -577,14 +716,20 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     ID3D11DeviceContext* immediate = context.context();
     const std::vector<double> totals = context.gpuMsPerPass(context.options().samples, [&]() {
       bindPass(context, target.rtv.Get(), kFullWidth, kFullHeight);
-      for (unsigned clear = 0; clear < kClearsPerSample; clear++) {
+      for (unsigned clear = 0; clear < kChangingClears; clear++) {
         const float color[4] = { static_cast<float>(clear & 7) * 0.125f, 0.25f, 0.5f, 1.0f };
         immediate->ClearRenderTargetView(target.rtv.Get(), color);
       }
+      // One colour, one view, nothing written in between.
+      const float repeated[4] = { 0.75f, 0.5f, 0.25f, 1.0f };
+      for (unsigned clear = 0; clear < kRepeatedClears; clear++)
+        immediate->ClearRenderTargetView(target.rtv.Get(), repeated);
     });
     if (!recordGpuMetric(context, "gpu.clear.ms_per_clear", totals, kClearsPerSample, kPolicy, error))
       return false;
-    context.recorder().note("gpu.clear.sample", "3840x2160 R8G8B8A8_UNORM, 64 clears per sample");
+    context.recorder().note("gpu.clear.sample",
+      "3840x2160 R8G8B8A8_UNORM, 64 clears per sample: 32 of changing colours and 32 of one colour in a "
+      "row, the burst DXUP's clear-skip folds");
     return true;
   }
 
@@ -596,7 +741,9 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // CopyResource. A missing barrier here costs a full flush of the command
   // stream, which is a visible stall rather than a few microseconds. Both
   // textures are R32_TYPELESS, so the copy is between identical descriptions and
-  // the depth can be viewed as depth on one side and as float on the other.
+  // the depth can be viewed as depth on one side and as float on the other. The
+  // unit is the whole readback, so it contains the depth draw and the sampling
+  // draw that bracket the copy; the note says so as well.
   bool gpuDepthReadback(Context& context, std::string& error) {
     constexpr UINT kWidth = 1920;
     constexpr UINT kHeight = 1080;
@@ -635,10 +782,11 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11DepthStencilState> depthState;
+    const std::string depthSource = makeDepthPs(kWidth, kHeight);
     if (!context.createColorTarget(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
           D3D11_BIND_RENDER_TARGET, colorTarget, error)
      || !context.createVertexShader(fullscreenTriangleVs(), "main", vs, error)
-     || !context.createPixelShader(kDepthPs(), "main", ps, error)
+     || !context.createPixelShader(depthSource.c_str(), "main", ps, error)
      || !createSampler(context.device(), D3D11_FILTER_MIN_MAG_MIP_POINT, 1, sampler, error))
       return false;
     D3D11_DEPTH_STENCIL_DESC depthDesc = {};
@@ -680,7 +828,8 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
           kPolicy, error))
       return false;
     context.recorder().note("gpu.depth_readback.sample",
-      "1920x1080 D32_FLOAT written, copied to R32_TYPELESS and sampled, 32 readbacks per sample");
+      "1920x1080 D32_FLOAT written, copied to R32_TYPELESS and sampled, 32 readbacks per sample; one "
+      "readback is the whole chain, so its number contains both of the full-screen draws it brackets");
     return true;
   }
 
@@ -753,6 +902,11 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     constexpr UINT kAnisotropy = 16;
     constexpr UINT kStretch = 64;
     constexpr unsigned kPassesPerSample = 2;
+    if (softwareRenderer(context)) {
+      error = "SKIP: a software renderer has no filter hardware to measure; this sample is sixteen 4K "
+        "anisotropic taps per pixel";
+      return false;
+    }
     Target target;
     if (!context.createColorTarget(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET,
           target, error))
@@ -812,7 +966,9 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // patch. D3D11's hull and domain stages on D3D12 are a pipeline DXUP builds by
   // hand, with the patch constants the runtime does not translate for it, and
   // this is the only metric that sees the tessellator at all. Eight draws per
-  // sample keeps a sample long enough to time.
+  // sample keeps a sample long enough to time. One draw is read back outside the
+  // loop to prove it covered pixels: a patch list that rasterises nothing would
+  // make this number smaller, not larger, and would pass as a win.
   bool gpuTessellation(Context& context, std::string& error) {
     constexpr UINT kWidth = 1920;
     constexpr UINT kHeight = 1080;
@@ -865,7 +1021,7 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
     }
 
     ID3D11DeviceContext* immediate = context.context();
-    const std::vector<double> totals = context.gpuMsPerPass(context.options().samples, [&]() {
+    auto bindPipeline = [&]() {
       bindPass(context, target.rtv.Get(), kWidth, kHeight);
       immediate->IASetInputLayout(nullptr);
       immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
@@ -874,6 +1030,29 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
       immediate->HSSetShader(hs.Get(), nullptr, 0);
       immediate->DSSetShader(ds.Get(), nullptr, 0);
       immediate->PSSetShader(ps.Get(), nullptr, 0);
+    };
+    // The evidence that the patch draw reached the rasteriser at all. A hull or
+    // domain translation that is broken, or a patch list that becomes an empty
+    // draw, makes the median smaller - it would read as an improvement - so one
+    // draw is read back here, once and outside the timed loop, against a known
+    // clear of the target.
+    const float clearColor[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+    immediate->ClearRenderTargetView(target.rtv.Get(), clearColor);
+    bindPipeline();
+    immediate->Draw(kPatches * kControlPoints, 0);
+    immediate->OMSetRenderTargets(0, nullptr, nullptr);
+    context.waitGpu();
+    std::vector<unsigned char> covered;
+    if (!readBackRegion(context, target.texture.Get(), kWidth / 2 - 8, kHeight / 2 - 8, 16, 16,
+          covered, error))
+      return false;
+    if (regionMatchesColor(covered, clearColor, 8)) {
+      error = "the tessellated draw rasterised nothing (the readback still holds the clear colour)";
+      return false;
+    }
+
+    const std::vector<double> totals = context.gpuMsPerPass(context.options().samples, [&]() {
+      bindPipeline();
       for (unsigned pass = 0; pass < kPassesPerSample; pass++)
         immediate->Draw(kPatches * kControlPoints, 0);
     });
@@ -966,11 +1145,17 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
   // ---------------------------------------------------------------------------
   // gpu.present
   //
-  // Present itself at 1280x720, drained every frame: the cost a translation
-  // layer adds outside the draw stream, and where a flip model and a blt model
-  // differ. frameTimesMs presents once per frame with sync interval 0, so a
-  // sample is a whole frame - the draw the present has to carry plus the present
-  // - with the GPU finished before the next one starts.
+  // Present itself, drained every frame: the cost a translation layer adds
+  // outside the draw stream, and where a flip model and a blt model differ. The
+  // frame draws into an 8x8 corner of the back buffer, so fill is negligible and
+  // the present dominates a sample a 3% tolerance can resolve.
+  //
+  // The frame loop is here rather than in frameTimesMs because the present's
+  // result belongs to the measurement: a frame the window server refused
+  // (DXGI_STATUS_OCCLUDED) did no work, measured nothing, and must be counted
+  // and dropped instead of averaging into the number. Every other frame is timed
+  // exactly as frameTimesMs times one - drawn, presented with sync interval 0,
+  // the GPU drained - one Present per frame, never two.
   bool gpuPresent(Context& context, std::string& error) {
     const UINT width = context.backBufferWidth();
     const UINT height = context.backBufferHeight();
@@ -1006,37 +1191,67 @@ float4 psMain(float2 uv : TEXCOORD0) : SV_Target {
      || !context.createPixelShader(kPlainPs(), "main", ps, error))
       return false;
     // Bound once, outside the frame loop: the swap effect is blt, so the back
-    // buffer view stays valid across presents and a frame is only the draw the
-    // present has to carry.
-    bindPass(context, backBufferView.Get(), width, height);
+    // buffer view stays valid across presents. The viewport is 8x8, not the back
+    // buffer's size: the draw exists only so the present has something to carry,
+    // and a full-screen one would swamp the number this id exists to report.
+    bindPass(context, backBufferView.Get(), 8, 8);
     bindFullscreenPass(context, vs.Get(), ps.Get(), nullptr, nullptr);
 
-    // One present before the frames: a swap chain the window server refuses to
-    // take would make every measured frame a no-op.
-    const HRESULT probe = context.present(0, 0);
-    if (FAILED(probe)) {
-      error = "Present failed: " + formatHResult(probe);
-      return false;
-    }
-    if (probe == DXGI_STATUS_OCCLUDED) {
-      error = "SKIP: the swap chain window is occluded, so Present does no work";
-      return false;
-    }
-    context.recorder().note("gpu.present.present_hresult", formatHResult(probe));
+    LARGE_INTEGER frequency = {};
+    QueryPerformanceFrequency(&frequency);
+    auto elapsedMs = [&frequency](const LARGE_INTEGER& start, const LARGE_INTEGER& end) {
+      return double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+    };
+    auto drawFrame = [&]() { context.context()->Draw(3, 0); };
 
-    const unsigned frames = (std::max)(context.options().samples, 120u);
-    const std::vector<double> samples = context.frameTimesMs(frames, 20, 1, [&](unsigned) {
-      context.context()->Draw(3, 0);
-    });
-    for (double sample : samples) {
-      if (!(sample > 0.0)) {
-        error = "gpu.present: a frame measured no time";
+    constexpr unsigned kWarmupFrames = 20;
+    for (unsigned frame = 0; frame < kWarmupFrames; frame++) {
+      drawFrame();
+      const HRESULT hr = context.present(0, 0);
+      if (FAILED(hr)) {
+        error = "Present failed: " + formatHResult(hr);
         return false;
       }
+      context.waitGpu();
+    }
+
+    const unsigned frames = (std::max)(context.options().samples, 120u);
+    std::vector<double> samples;
+    samples.reserve(frames);
+    unsigned occluded = 0;
+    LARGE_INTEGER previous = {};
+    QueryPerformanceCounter(&previous);
+    for (unsigned frame = 0; frame < frames; frame++) {
+      drawFrame();
+      const HRESULT hr = context.present(0, 0);
+      context.waitGpu();
+      LARGE_INTEGER now = {};
+      QueryPerformanceCounter(&now);
+      if (hr == DXGI_STATUS_OCCLUDED) {
+        // The window server refused this frame: nothing was presented, so the
+        // interval is not a frame time. Counted, not averaged in.
+        occluded++;
+      } else if (FAILED(hr)) {
+        error = "Present failed: " + formatHResult(hr);
+        return false;
+      } else {
+        samples.push_back(elapsedMs(previous, now));
+      }
+      previous = now;
+    }
+
+    if (samples.empty()) {
+      error = "SKIP: the window server occluded every frame, so Present did no work; a missing "
+        "gpu.present.ms_per_frame is a coverage-gate failure, never a pass";
+      return false;
     }
     record(context.recorder(), "gpu", "gpu.present.ms_per_frame", "ms", samples, kPresentPolicy);
+    context.recorder().noteNumber("gpu.present.occluded_frames", double(occluded));
     context.recorder().note("gpu.present.sample",
-      "1280x720 back buffer, one Present per frame, drained every frame");
+      "1280x720 back buffer, an 8x8 draw per frame, one Present per frame, drained every frame");
+    context.recorder().note("gpu.present.coverage",
+      formatString("occluded frames are counted and dropped, not averaged in (%u of %u here); a missing "
+        "gpu.present.ms_per_frame is a coverage-gate failure, never a pass", occluded, frames));
     return true;
   }
 
