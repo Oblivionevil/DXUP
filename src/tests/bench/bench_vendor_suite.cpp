@@ -337,9 +337,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       batches.push_back(with - without);
     });
 
-    if (!requirePositiveSeries(withTimes, "the block with the transitions", error)
-     || !requirePositiveSeries(withoutTimes, "the block without the transitions", error))
+    // Only the block WITH the transitions has to be measurable. The block
+    // without them is eight draws of a 64x64 target with nothing else, which on
+    // a fast front end lands under the timer's resolution: a zero there is not a
+    // broken measurement, it is the draw cost being too small to see, and the
+    // difference then equals the whole block - an upper bound that is recorded
+    // with a note rather than treated as an error.
+    if (!requirePositiveSeries(withTimes, "the block with the transitions", error))
       return false;
+    const bool withoutMeasurable = summarize(withoutTimes).median > 0.0;
 
     // The grouped workload, interleaved the same way against the same draws.
     std::array<ID3D11ShaderResourceView*, kGroupedSurfaces> poolViews = {};
@@ -408,6 +414,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
       MetricPolicy{ true, 8.0, 0.0001 });
     recorder.noteNumber("vendor.barrier_cost.ms_median_with_transitions", medianWith);
     recorder.noteNumber("vendor.barrier_cost.ms_median_without_transitions", medianWithout);
+    if (!withoutMeasurable)
+      recorder.note("vendor.barrier_cost.baseline_below_resolution",
+        "the block without the transitions measured below the timer's resolution, so the recorded "
+        "difference equals the whole block and is an upper bound that includes draw submission");
     recorder.noteNumber("vendor.barrier_cost.ms_per_batch_32", groupedBatch);
     recorder.noteNumber("vendor.barrier_cost.clamped_samples", double(clamped));
     recorder.noteNumber("vendor.barrier_cost.clamped_grouped_samples", double(groupedClamped));

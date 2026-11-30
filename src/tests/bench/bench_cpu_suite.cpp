@@ -241,7 +241,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
     double cycles = 0.0;
     const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
       [&](unsigned) { immediate->Draw(3, 0); }, &cycles);
-    record(context.recorder(), "cpu", "cpu.draw_batch.ms_per_draw", "ms", samples, MetricPolicy{ true, 3.0, 0.0002 });
+    record(context.recorder(), "cpu", "cpu.draw_batch.ms_per_draw", "ms", samples, MetricPolicy{ true, 5.0, 0.000001 });
     context.recorder().noteNumber("cpu.draw_batch.app_cycles_per_draw", cycles);
     return true;
   }
@@ -276,7 +276,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
     combined.reserve(blend.size());
     for (size_t i = 0; i < blend.size(); i++)
       combined.push_back((std::max)(blend[i], (std::max)(raster[i], depth[i])));
-    record(context.recorder(), "cpu", "cpu.state_bind.ms_per_draw", "ms", combined, MetricPolicy{ true, 3.0, 0.0002 });
+    record(context.recorder(), "cpu", "cpu.state_bind.ms_per_draw", "ms", combined, MetricPolicy{ true, 12.0, 0.000001 });
     return true;
   }
 
@@ -306,7 +306,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       error = "Map(WRITE_DISCARD) of the constant buffer failed";
       return false;
     }
-    record(context.recorder(), "cpu", "cpu.constant_update.ms_per_draw", "ms", samples, MetricPolicy{ true, 3.0, 0.0005 });
+    record(context.recorder(), "cpu", "cpu.constant_update.ms_per_draw", "ms", samples, MetricPolicy{ true, 6.0, 0.0000015 });
     return true;
   }
 
@@ -338,7 +338,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       error = "Map(WRITE_DISCARD) of the vertex buffer failed";
       return false;
     }
-    record(context.recorder(), "cpu", "cpu.dynamic_vb.ms_per_draw", "ms", samples, MetricPolicy{ true, 8.0, 0.002 });
+    record(context.recorder(), "cpu", "cpu.dynamic_vb.ms_per_draw", "ms", samples, MetricPolicy{ true, 6.0, 0.0001 });
     return true;
   }
 
@@ -361,7 +361,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       immediate->PSSetShaderResources(0, 8, views.data());
       immediate->Draw(3, 0);
     });
-    record(context.recorder(), "cpu", "cpu.descriptor_churn.ms_per_draw", "ms", samples, MetricPolicy{ true, 3.0, 0.001 });
+    record(context.recorder(), "cpu", "cpu.descriptor_churn.ms_per_draw", "ms", samples, MetricPolicy{ true, 5.0, 0.00001 });
     return true;
   }
 
@@ -384,7 +384,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       immediate->OMSetRenderTargets(1, &rtv, nullptr);
       immediate->Draw(3, 0);
     });
-    record(context.recorder(), "cpu", "cpu.rt_switch.ms_per_switch", "ms", samples, MetricPolicy{ true, 3.0, 0.0002 });
+    record(context.recorder(), "cpu", "cpu.rt_switch.ms_per_switch", "ms", samples, MetricPolicy{ true, 10.0, 0.00001 });
     return true;
   }
 
@@ -404,7 +404,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       immediate->VSSetShader(setup.pipelineShaders[i & 15].Get(), nullptr, 0);
       immediate->Draw(3, 0);
     });
-    record(context.recorder(), "cpu", "cpu.pso_switch.ms_per_switch", "ms", samples, MetricPolicy{ true, 3.0, 0.0005 });
+    record(context.recorder(), "cpu", "cpu.pso_switch.ms_per_switch", "ms", samples, MetricPolicy{ true, 5.0, 0.000001 });
     return true;
   }
 
@@ -455,7 +455,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       error = "GetData(OCCLUSION) did not answer";
       return false;
     }
-    record(context.recorder(), "cpu", "cpu.query_readback.ms_per_query", "ms", samples, MetricPolicy{ true, 5.0, 0.002 });
+    record(context.recorder(), "cpu", "cpu.query_readback.ms_per_query", "ms", samples, MetricPolicy{ true, 5.0, 0.0002 });
     return true;
   }
 
@@ -491,7 +491,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       error = "CreateTexture2D(256x256) failed";
       return false;
     }
-    record(context.recorder(), "cpu", "cpu.resource_churn.ms_per_pair", "ms", samples, MetricPolicy{ true, 3.0, 0.002 });
+    record(context.recorder(), "cpu", "cpu.resource_churn.ms_per_pair", "ms", samples, MetricPolicy{ true, 4.0, 0.001 });
     return true;
   }
 
@@ -539,7 +539,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
     for (double& sample : samples)
       sample /= double(kDrawsPerList);
     record(context.recorder(), "cpu", "cpu.deferred_context.ms_per_draw", "ms", samples,
-      MetricPolicy{ true, 4.0, 0.0005 });
+      MetricPolicy{ true, 12.0, 0.000002 });
     return true;
   }
 
@@ -562,7 +562,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       immediate->VSSetShader(setup.vs.Get(), nullptr, 0);
       immediate->PSSetShader(setup.ps.Get(), nullptr, 0);
     });
-    record(context.recorder(), "cpu", "cpu.clear_state.ms_per_call", "ms", samples, MetricPolicy{ true, 3.0, 0.0001 });
+    record(context.recorder(), "cpu", "cpu.clear_state.ms_per_call", "ms", samples, MetricPolicy{ true, 4.0, 0.00001 });
     return true;
   }
 
@@ -592,7 +592,7 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
       error = "Map(WRITE_DISCARD) failed";
       return false;
     }
-    record(context.recorder(), "cpu", "cpu.map_discard.ms_per_map", "ms", samples, MetricPolicy{ true, 4.0, 0.002 });
+    record(context.recorder(), "cpu", "cpu.map_discard.ms_per_map", "ms", samples, MetricPolicy{ true, 4.0, 0.00001 });
     return true;
   }
 
