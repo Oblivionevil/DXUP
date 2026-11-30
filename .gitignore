@@ -35,3 +35,7 @@ nul
 manager/**/bin/
 manager/**/obj/
 artifacts/package/
+
+# Python bytecode (bench_compare.py imports the noise budget from bench_coverage.py)
+__pycache__/
+*.pyc
