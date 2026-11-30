@@ -1,0 +1,147 @@
+// Shared machinery of the Direct3D 9 benchmark: a D3D9 device, D3D9 timing, and
+// the suite registry. Direct3D 9 has no timestamp queries, so a GPU time is
+// taken as the wall time of a frame that ends with IDirect3DQuery9(EVENT), which
+// is what a D3D9 game itself can see; per-call CPU cost is measured the same way
+// as in the Direct3D 11 benchmarks.
+//
+// The executable is staged next to DXUP's d3d9.dll, d3d11.dll and dxgi.dll for
+// the DXUP run and run without them (Windows' own Direct3D 9) for the reference
+// run. Which API DLLs it loaded is recorded in the results file, so a baseline
+// can never be compared against the wrong implementation.
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d9.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "bench_common.h"
+
+namespace bench9 {
+
+  // One Direct3D 9 benchmark. The body records through bench::record() with the
+  // ids bench_manifest.json names for the `translate` group.
+  struct Suite {
+    const char* name;
+    const char* what;
+    bool (*body)(class Context& context, std::string& error);
+  };
+
+  class Context {
+  public:
+    bool initialize(const bench::Options& options, std::string& error);
+    void shutdown();
+
+    IDirect3D9* d3d9() const { return m_d3d9.Get(); }
+    IDirect3DDevice9* device() const { return m_device.Get(); }
+    HWND window() const { return m_window; }
+    const bench::Options& options() const { return m_options; }
+    bench::Recorder& recorder() { return m_recorder; }
+
+    // Back buffer size and format: what a Present-path benchmark draws into.
+    UINT width() const { return m_width; }
+    UINT height() const { return m_height; }
+    D3DFORMAT backBufferFormat() const { return m_format; }
+
+    HRESULT present();
+
+    // Waits until the GPU finished every command issued so far.
+    void waitGpu();
+    // Puts the device back to a known state between suites.
+    void resetState();
+
+    // Wall time per iteration of `body` in milliseconds, `samples` times, after
+    // a warm-up, with the GPU drained after each sample.
+    template <typename Body>
+    std::vector<double> cpuMsPerIteration(unsigned iterations, unsigned samples, Body&& body, double* appCycles = nullptr) {
+      std::vector<double> result;
+      result.reserve(samples);
+      const unsigned warmup = (std::max)(1u, iterations / 10);
+      for (unsigned i = 0; i < warmup; i++)
+        body(i);
+      waitGpu();
+
+      LARGE_INTEGER frequency = {};
+      QueryPerformanceFrequency(&frequency);
+      std::vector<double> cycles;
+      cycles.reserve(samples);
+      for (unsigned sample = 0; sample < samples; sample++) {
+        ULONG64 cyclesBefore = 0, cyclesAfter = 0;
+        QueryThreadCycleTime(GetCurrentThread(), &cyclesBefore);
+        LARGE_INTEGER start = {}, end = {};
+        QueryPerformanceCounter(&start);
+        for (unsigned i = 0; i < iterations; i++)
+          body(i);
+        QueryPerformanceCounter(&end);
+        QueryThreadCycleTime(GetCurrentThread(), &cyclesAfter);
+        waitGpu();
+        result.push_back(double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart) / double(iterations));
+        cycles.push_back(double(cyclesAfter - cyclesBefore) / double(iterations));
+      }
+      if (appCycles) {
+        std::sort(cycles.begin(), cycles.end());
+        *appCycles = cycles.empty() ? 0.0 : cycles.front();
+      }
+      return result;
+    }
+
+    // Per-frame times in milliseconds, one Present per frame, the GPU drained
+    // every `drainEvery` frames (1: pure GPU cost of a frame).
+    template <typename Frame>
+    std::vector<double> frameTimesMs(unsigned frames, unsigned warmupFrames, unsigned drainEvery, Frame&& frame) {
+      std::vector<double> result;
+      result.reserve(frames);
+      for (unsigned i = 0; i < warmupFrames; i++) {
+        frame(i);
+        present();
+        if (drainEvery == 1)
+          waitGpu();
+      }
+      LARGE_INTEGER frequency = {};
+      QueryPerformanceFrequency(&frequency);
+      LARGE_INTEGER previous = {};
+      QueryPerformanceCounter(&previous);
+      for (unsigned i = 0; i < frames; i++) {
+        frame(i);
+        present();
+        if (drainEvery && (i % drainEvery) == (drainEvery - 1))
+          waitGpu();
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        result.push_back(double(now.QuadPart - previous.QuadPart) * 1000.0 / double(frequency.QuadPart));
+        previous = now;
+      }
+      waitGpu();
+      return result;
+    }
+
+  private:
+    bool createWindow(std::string& error);
+    bench::AdapterInfo queryAdapterInfo() const;
+    std::string loadedModulePath(const char* name) const;
+
+    bench::Options m_options;
+    bench::Recorder m_recorder;
+    HWND m_window = nullptr;
+    bool m_windowClassRegistered = false;
+    bench::ComPtr<IDirect3D9> m_d3d9;
+    bench::ComPtr<IDirect3DDevice9> m_device;
+    bench::ComPtr<IDirect3DQuery9> m_event;
+    UINT m_width = 1280;
+    UINT m_height = 720;
+    D3DFORMAT m_format = D3DFMT_A8R8G8B8;
+  };
+
+  // Every suite in the Direct3D 9 executable; bench_d3d9_suite.cpp defines it.
+  void registerD3d9Suites(std::vector<Suite>& suites);
+
+} // namespace bench9

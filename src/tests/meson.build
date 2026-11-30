@@ -18,6 +18,32 @@ executable('hots_frame_sim',
   dependencies : [test_d3d11_dep, test_dxgi_dep],
   install : false,
 )
+
+# Performance benchmarks: dxup_bench measures through Direct3D 11 (run it next
+# to Windows' d3d11.dll/dxgi.dll and next to DXUP's, run_benchmarks.ps1 stages
+# both), dxup_bench_d3d9 through Direct3D 9. Results go to a JSONL file that
+# bench_compare.py gates against a baseline, and bench_coverage.py checks
+# against bench_manifest.json.
+executable('dxup_bench',
+  [
+    'bench/bench_main.cpp',
+    'bench/bench_common.cpp',
+    'bench/bench_cpu_suite.cpp',
+    'bench/bench_gpu_suite.cpp',
+    'bench/bench_hitch_suite.cpp',
+    'bench/bench_vendor_suite.cpp',
+  ],
+  dependencies : [test_d3d11_dep, test_dxgi_dep, test_user32_dep],
+  install : false,
+)
+executable('dxup_bench_d3d9',
+  [
+    'bench/bench_d3d9_main.cpp',
+    'bench/bench_d3d9_suite.cpp',
+  ],
+  dependencies : [test_d3d11_dep, test_dxgi_dep, test_user32_dep, cpp.find_library('d3d9')],
+  install : false,
+)
 if enable_ddraw
   executable('dx7_test_app',
     ['dx7_test_app.cpp'],
