@@ -11,7 +11,8 @@
     "invalidates every stored baseline for it. Add ids, do not rename them.",
     "An entry with \"requires\" names what a session must provide for the id to be measurable. \"composited-window\" means the desktop must compose a presented window: on a headless or remote session a present does no work, so those ids are reported as skipped with a reason and the coverage gate relaxes exactly them, by name.",
     "\"hardware-adapter\" means the id needs a real GPU: a software adapter streams the same bytes through WARP, which is minutes rather than milliseconds, so those ids skip there instead of taking the run hostage.",
-    "\"d3d9-hardware-device\" means the id needs a Direct3D 9 device that can allocate vertex memory: under a remote or headless desktop the HAL device is created and then refuses every vertex buffer with D3DERR_INVALIDCALL, with Windows own d3d9.dll as readily as with DXUP, so the whole group reports a declared gap there."
+    "\"d3d9-hardware-device\" means the id needs a Direct3D 9 device that can allocate vertex memory: under a remote or headless desktop the HAL device is created and then refuses every vertex buffer with D3DERR_INVALIDCALL, with Windows own d3d9.dll as readily as with DXUP, so the whole group reports a declared gap there.",
+    "An entry may also state \"noisePct\": the budget, in percent, within which the statistic a comparison gates must repeat between repetitions. Entries that do not state one are held to 10%. The gate reads the median of a per-call metric and the 1% low and hitch rate of a frame series, never the width of the distribution, so a budget here is a measurement of how variable the metric legitimately is - set it from a re-measurement on the reference machine, never to make a run pass, and leave it out until the numbers say otherwise."
   ],
   "platforms": [
     "native",

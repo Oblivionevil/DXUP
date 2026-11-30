@@ -10,8 +10,11 @@
   src\tests\bench\bench_coverage.py and, when a baseline is given,
   src\tests\bench\bench_compare.py.
 
-  Nothing is compared across hardware or across a noisy run: the tools refuse
-  that, and this script reports their refusal rather than a verdict.
+  Nothing is compared across hardware: the tools refuse that, and this script
+  reports their refusal rather than a verdict. A metric whose gated statistic does
+  not repeat is named by both tools and does not fail the run on its own; the
+  comparison fails on noise only when more than 25% of the compared metrics
+  cannot be gated, which is a systemic problem rather than one flaky metric.
 
 .EXAMPLE
   .\run_benchmarks.ps1 -Build -Group cpu -Repeat 3 -Samples 7
@@ -61,10 +64,6 @@ $manifestPath = Join-Path $benchSourceDir 'bench_manifest.json'
 $coverageTool = Join-Path $benchSourceDir 'bench_coverage.py'
 $compareTool = Join-Path $benchSourceDir 'bench_compare.py'
 
-# The noise budget bench_compare.py defaults to: a run above it cannot support a
-# verdict, so the run itself has to say so even when nothing is compared.
-$noiseBudgetPct = 10.0
-
 # Known GPU workloads, DXUP's own benchmark excluded: a second GPU client on the
 # machine moves every number here.
 $gpuWorkloadPatterns = @(
@@ -95,6 +94,17 @@ function Show-Usage {
   Write-Host ''
   Write-Host 'Exit codes: 0 every run and every verdict passed, 1 a verdict failed,'
   Write-Host '2 a run aborted or the tools could not be run.'
+  Write-Host ''
+  Write-Host 'This script keeps 0/1/2; the comparison tool also returns 3 for a run that is'
+  Write-Host 'too noisy to gate as a set, and the summary names which outcome it gave:'
+  Write-Host '  FAIL        a regression was found (exit 1).'
+  Write-Host '  UNUSABLE    the data support no verdict: another GPU, driver, processor,'
+  Write-Host '              build or commit, or a changed metric policy (exit 2).'
+  Write-Host '  UNGATEABLE  no regression, but more than 25% of the compared metrics could'
+  Write-Host '              not be gated; one flaky metric does not fail the run.'
+  Write-Host ''
+  Write-Host 'A manifest entry may state its own noisePct; entries that do not are held to'
+  Write-Host '10%, and the tools name every id they could not gate.'
 }
 
 function Assert-CleanLabel {
@@ -399,27 +409,6 @@ function Get-MetricRecords {
   return $records
 }
 
-function Get-NoisyMetricText {
-  param($Records, [double]$Budget)
-
-  # Every gate in bench_compare.py is per metric, so one metric above the budget
-  # is what makes a run unusable - not the median over all of them.
-  $texts = @()
-  $invariant = [System.Globalization.CultureInfo]::InvariantCulture
-  foreach ($record in $Records) {
-    $spread = Get-Field $record 'spreadPct'
-    if ($null -eq $spread) {
-      continue
-    }
-    if ([double]$spread -gt $Budget) {
-      $texts += ('{0} {1} ({2}%)' -f [string](Get-Field $record 'suite'),
-        [string](Get-Field $record 'id'),
-        [string]::Format($invariant, '{0:0.0}', [double]$spread))
-    }
-  }
-  return $texts
-}
-
 function Get-SpreadValues {
   param($Records)
 
@@ -671,7 +660,6 @@ for ($rep = 1; $rep -le $Repeat; $rep++) {
 $metricRecords = @(Get-MetricRecords -Paths $resultFiles)
 $spreads = Get-SpreadValues -Records $metricRecords
 $medianSpread = Get-MedianValue -Values $spreads
-$noisyMetrics = @(Get-NoisyMetricText -Records $metricRecords -Budget $noiseBudgetPct)
 $worstSpread = $null
 foreach ($spread in $spreads) {
   if ($null -eq $worstSpread -or $spread -gt $worstSpread) {
@@ -769,13 +757,16 @@ elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
   & python @compareArguments
   $compareExit = $LASTEXITCODE
   $comparisonFailed = $compareExit -ne 0
+  # 0 a verdict, 1 a regression, 2 data that support none, 3 too many metrics
+  # ungateable to gate as a set. Only 1, 2 and 3 are verdicts; anything else is
+  # the tool failing, not measuring.
   if ($compareExit -eq 0) {
     $comparisonVerdict = 'PASS'
   }
-  elseif ($compareExit -eq 1 -or $compareExit -eq 2) {
-    # A run can hold both a regression and unusable data; exit 2 must not hide
-    # the regression, so the verdict is spelled out from the counts.
-    $comparisonVerdict = "FAIL (see the table above, exit $compareExit)"
+  elseif ($compareExit -eq 1 -or $compareExit -eq 2 -or $compareExit -eq 3) {
+    # A run can hold a regression and unusable data and a noisy share at once;
+    # the verdict is spelled out from the counts below, never from the code.
+    $comparisonVerdict = "see the comparison above (exit $compareExit)"
   }
   else {
     throw "bench_compare.py failed with exit code $compareExit. Command: python $($compareArguments -join ' ')"
@@ -785,6 +776,7 @@ elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
     $topWorst = @(@(Get-Field $payload 'topWorst') | Where-Object { $null -ne $_ })
     if ($comparisonFailed) {
       $counts = Get-Field $payload 'counts'
+      $invariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
       $parts = @()
       $regressions = [int](Get-Field $counts 'REGRESSION')
       $unusableCount = [int](Get-Field $counts 'unusable')
@@ -792,8 +784,21 @@ elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
       if ($regressions -gt 0) { $parts += "$regressions regression(s)" }
       if ($unusableCount -gt 0) { $parts += "$unusableCount unusable" }
       if ($missingCount -gt 0) { $parts += "$missingCount missing from the current run" }
+      # The share is reported beside whatever else failed, and is the failure on
+      # its own only when there is no regression: a run can be too noisy to gate
+      # and still hold one.
+      $share = [double](Get-Field $payload 'ungateablePct')
+      $threshold = [double](Get-Field $payload 'maxUngateablePct')
+      if ($share -gt $threshold) {
+        $parts += [string]::Format($invariantCulture,
+          '{0:0.0}% of the compared metrics ungateable, over the {1:0.0}% threshold',
+          $share, $threshold)
+      }
       if ($parts.Count -gt 0) {
-        $comparisonVerdict = "FAIL ($($parts -join ', '))"
+        $verdictName = if ($regressions -gt 0 -or $missingCount -gt 0) { 'FAIL' }
+          elseif ($unusableCount -gt 0) { 'UNUSABLE' }
+          else { 'UNGATEABLE' }
+        $comparisonVerdict = "$verdictName ($($parts -join ', '))"
       }
     }
   }
@@ -837,15 +842,11 @@ else {
 if ($null -ne $medianSpread) {
   $medianText = [string]::Format($invariant, '{0:0.0}', $medianSpread)
   $worstText = [string]::Format($invariant, '{0:0.0}', $worstSpread)
-  Write-Host ("noise:       median spread {0}%, worst {1}% (budget {2}%)" -f $medianText, $worstText, $noiseBudgetPct)
-  if ($noisyMetrics.Count -gt 0) {
-    # A per-metric gate cannot be summarised by a median: one 19% metric is
-    # enough to make the comparison unusable, whatever the other metrics show.
-    $preview = ($noisyMetrics | Select-Object -First 5) -join ', '
-    Write-Warning ("{0} metric line(s) recorded a spread above the {1}% budget ({2}){3}: this run cannot support a verdict. Re-run on a quiet machine." -f
-      $noisyMetrics.Count, $noiseBudgetPct, $preview,
-      $(if ($noisyMetrics.Count -gt 5) { ', ...' } else { '' }))
-  }
+  # Descriptive only, and deliberately not a verdict: how wide a metric's
+  # distribution is says nothing about whether its gate can be read. A frame
+  # series is wide by construction and repeats; coverage and the comparison name
+  # the ids whose gated statistic did not repeat, and only their share decides.
+  Write-Host ("noise:       median spread {0}%, worst {1}% across metric lines (distribution width; the gates read the repeatability of the statistic they compare)" -f $medianText, $worstText)
 }
 
 if ($coverageFailed -or $comparisonFailed) {
