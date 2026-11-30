@@ -9,8 +9,9 @@
 // better average for worse stutter.
 //
 // That gate only means something on a series long enough for summarize() to
-// average the slowest samples instead of naming one of them, so no suite here
-// measures fewer than 300 frames.
+// average the slowest samples instead of naming one of them, so every suite
+// measures 300 frames. A software adapter measures a tenth of that and drops the
+// gate rather than gating a single frame; its note says so.
 //
 // The frame loops run through context.frameSeriesMs(): untimed warm-up of the
 // same work, one Present per frame with its sync interval spelled out, and the
@@ -21,8 +22,20 @@
 //
 // A present that waits for the display only waits when the desktop composes the
 // window, so the present-mode suite shows it (setPresentVisible) and skips when
-// the desktop ignored it anyway. A software adapter gets a shortened series and
-// a note rather than a run nobody waits for.
+// the desktop ignored it anyway.
+//
+// DXUP's present path walks the allocator on every present and gates its
+// sub-trims on DXUP_TRIM_INTERVAL_MS. This file supplies a value only when the
+// runner has not, and every suite records the value in force, because at a short
+// interval that walk does work inside all of these frames and not only the
+// residency suite's.
+//
+// What these ids measure changed when the series, the frame and the present mode
+// were fixed: every series grew to 300 frames (120 for four of them, 200 for
+// streaming), every frame gained a composite draw into the swap chain's back
+// buffer, and the present-mode series measures frames the desktop paced instead
+// of occluded submits that returned at once. A baseline recorded before that is
+// not comparable with one taken after it.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
@@ -568,20 +581,30 @@ float4 main(float4 position : SV_Position) : SV_Target {
     // that as the mean of the slowest max(1, count / 100) samples: at 120 frames
     // the "1% low" was a single frame, which moves by more than any useful
     // tolerance between two runs of the same build. Every series here therefore
-    // measures at least 300 frames, where the statistic is a mean of three, and
-    // the flag stays on. The only exception is a software adapter, which draws
-    // this group tens of minutes long: it gets a tenth of the frames, said so in
-    // the notes, rather than a run nobody waits for.
+    // measures at least 300 frames, where the statistic is a mean of three. The
+    // only exception is a software adapter, which draws this group tens of
+    // minutes long: it measures a tenth of the frames, and because three samples
+    // are not a 1% low either, that run drops the frames gate instead of gating
+    // one frame - framePolicy() and the note say both.
     unsigned frameCount(Context& context, const char* suite, unsigned frames) {
       const unsigned samples = context.options().samples;
       if (context.isWarp()) {
         const unsigned shortened = (std::max)(samples, frames / 10);
         context.recorder().note(std::string(suite) + ".frames", formatString(
-          "%u instead of %u: the %s adapter cannot run the full series in a reasonable time",
-          shortened, frames, context.driverType().c_str()));
+          "%u measured frames instead of %u, and no frames gate: the %s adapter cannot run the full series in a "
+          "reasonable time, and %u samples are too few for a 1%% low", shortened, frames,
+          context.driverType().c_str(), shortened));
         return shortened;
       }
       return (std::max)(frames, samples);
+    }
+
+    // The policy a frame-time series is recorded with: the same tolerances
+    // everywhere, and the frames gate wherever the series is long enough for the
+    // 1% low to be a mean rather than a single frame. A shortened series - a
+    // software adapter - keeps its tolerance and loses the gate, as its note says.
+    MetricPolicy framePolicy(const Context& context, double tolerancePct, double floor) {
+      return MetricPolicy{ true, tolerancePct, floor, !context.isWarp() };
     }
 
     // A series that did not measure frames must not be recorded. A present that
@@ -630,6 +653,39 @@ float4 main(float4 position : SV_Position) : SV_Target {
         "metric measures application-side pacing only";
     }
 
+    // Whether this file supplied DXUP_TRIM_INTERVAL_MS, decided once at
+    // registration: false when the runner provided a value or the set did not
+    // take, and the disclosure below says which.
+    bool g_trimIntervalFromBenchmark = false;
+
+    // The interval DXUP_TRIM_INTERVAL_MS holds, empty when none is set.
+    std::string trimIntervalSetting() {
+      char text[64] = {};
+      const DWORD length = GetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", text, sizeof(text));
+      return length > 0 && length < sizeof(text) ? std::string(text) : std::string();
+    }
+
+    // DXUP's present path calls trimIdleMemory() on every present
+    // (d3d12_backend_context.cpp presentImage), and that walk's sub-trims are
+    // gated by DXUP_TRIM_INTERVAL_MS. At the interval in force here it does
+    // allocator, recycle-order and staging-spare work inside the frames of every
+    // suite in this group - game_frame, game_frame_gpu, shader_compile, streaming,
+    // residency_trim, frame_limiter and present_mode, not only the residency one
+    // whose subject it is, and on DXUP, whose allocator it is - so each suite
+    // records the interval its own numbers were taken under. One note for the
+    // group would leave a reader of any single metric line guessing.
+    void noteTrimInterval(Context& context, const char* suite) {
+      const std::string setting = trimIntervalSetting();
+      if (setting.empty())
+        return;
+      const double interval = std::strtod(setting.c_str(), nullptr);
+      context.recorder().noteNumber(std::string(suite) + ".trim_interval_ms", interval);
+      context.recorder().note(std::string(suite) + ".trim_interval_source",
+        g_trimIntervalFromBenchmark
+          ? "set by this benchmark, so an allocator walk is inside these frames"
+          : "set by the runner, so an allocator walk is inside these frames at its interval");
+    }
+
     // A winmm entry point the benchmark links no import library for, loaded the
     // way the shader compiler loads D3DCompile.
     FARPROC winmmFunction(const char* name) {
@@ -637,18 +693,26 @@ float4 main(float4 position : SV_Position) : SV_Target {
       return module ? GetProcAddress(module, name) : nullptr;
     }
 
-    // timeBeginPeriod/timeEndPeriod: a raise of the system timer resolution, the
-    // fallback when no high-resolution waitable timer exists.
-    bool setTimerPeriod(unsigned milliseconds) {
+    // timeBeginPeriod/timeEndPeriod through winmm.dll, the fallback when no
+    // high-resolution waitable timer exists. Both sides name the same period: a
+    // raise of 1 ms is undone by timeEndPeriod(1), while timeEndPeriod(0) answers
+    // TIMERR_NOCANDO and leaves the 1 ms request standing for the rest of the
+    // process, which is the process-wide state this benchmark must give back.
+    bool beginTimerPeriod(unsigned milliseconds) {
       using TimePeriodFn = UINT(WINAPI*)(UINT);
       static const TimePeriodFn begin = reinterpret_cast<TimePeriodFn>(winmmFunction("timeBeginPeriod"));
-      static const TimePeriodFn end = reinterpret_cast<TimePeriodFn>(winmmFunction("timeEndPeriod"));
-      const TimePeriodFn function = milliseconds ? begin : end;
-      return function && function(milliseconds) == 0;
+      return begin && begin(milliseconds) == 0;
     }
 
-    // The timer resolution the process actually runs at, in milliseconds: ntdll
-    // reports it in 100 ns units. Zero when it cannot be read.
+    bool endTimerPeriod(unsigned milliseconds) {
+      using TimePeriodFn = UINT(WINAPI*)(UINT);
+      static const TimePeriodFn end = reinterpret_cast<TimePeriodFn>(winmmFunction("timeEndPeriod"));
+      return end && end(milliseconds) == 0;
+    }
+
+    // The machine's timer resolution, in milliseconds: ntdll reports it in 100 ns
+    // units, and Windows keeps one value for the whole system - another process
+    // holding 1 ms shows here as readily as this one. Zero when it cannot be read.
     double queryTimerResolutionMs() {
       using QueryTimerResolutionFn = LONG(WINAPI*)(ULONG*, ULONG*, ULONG*);
       static const QueryTimerResolutionFn query = [] {
@@ -688,16 +752,21 @@ float4 main(float4 position : SV_Position) : SV_Target {
         } else {
           m_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
           // A timer at the default resolution rounds a wait up to the system
-          // tick, so the process asks for a 1 ms period, as a game's pacer does.
-          m_periodRaised = setTimerPeriod(1);
+          // tick, so the process asks for a 1 ms period, as a game's pacer does,
+          // and gives that same period back when it is done.
+          m_requestedPeriod = kTimerPeriodMs;
+          m_periodRaised = beginTimerPeriod(m_requestedPeriod);
           m_timerKind = m_timer ? "waitable timer at the system resolution" : "spin only";
         }
         m_resolution = queryTimerResolutionMs();
       }
 
       ~FramePacer() {
+        // Only a raise that was granted is undone, and it is undone with the
+        // period it asked for: timeEndPeriod(0) answers TIMERR_NOCANDO and leaves
+        // the request standing.
         if (m_periodRaised)
-          setTimerPeriod(0);
+          endTimerPeriod(m_requestedPeriod);
         if (m_timer)
           CloseHandle(m_timer);
       }
@@ -751,16 +820,25 @@ float4 main(float4 position : SV_Position) : SV_Target {
       unsigned lateFrames() const { return m_lateFrames; }
       unsigned skippedSlots() const { return m_skippedSlots; }
 
-      // What paced the series and the resolution it achieved, so a coarse
-      // process is visible in the results instead of folded into the median.
+      // What paced the series, the period this run asked for and the resolution
+      // the machine runs at. ntdll's timer resolution is system-wide: another
+      // process holding 1 ms shows up here as easily as this run's own request,
+      // so the requested period is what says whether this run asked for anything.
       std::string pacingDescription() const {
-        return m_resolution > 0.0
-          ? formatString("%s, timer resolution %.3f ms", m_timerKind, m_resolution)
-          : formatString("%s, timer resolution unreadable", m_timerKind);
+        const std::string period = m_requestedPeriod
+          ? formatString("this run requested a %u ms period (%s)", m_requestedPeriod,
+              m_periodRaised ? "granted" : "refused")
+          : std::string("this run requested no system timer period");
+        const std::string resolution = m_resolution > 0.0
+          ? formatString("%.3f ms", m_resolution)
+          : std::string("unreadable");
+        return formatString("%s, %s, machine timer resolution %s (system-wide: another process's request shows "
+          "here too)", m_timerKind, period.c_str(), resolution.c_str());
       }
 
     private:
       static constexpr double kPeriodMs = 1000.0 / 60.0;
+      static constexpr unsigned kTimerPeriodMs = 1;
       LARGE_INTEGER m_frequency = {};
       long long m_period = 0;
       long long m_spin = 0;
@@ -769,6 +847,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
       const char* m_timerKind = "unknown";
       unsigned m_lateFrames = 0;
       unsigned m_skippedSlots = 0;
+      unsigned m_requestedPeriod = 0;
       double m_resolution = 0.0;
       bool m_periodRaised = false;
     };
@@ -794,8 +873,9 @@ float4 main(float4 position : SV_Position) : SV_Target {
     context.recorder().note("hitch.game_frame.work", formatString(
       "%u shadow + %u G-buffer + %u light + %u particle + %u post draws and 1 composite at %ux%u, GPU pipelined",
       kShadowDraws, kGeometryDraws, kLightPasses, kParticleDraws, kPostPasses, kSceneWidth, kSceneHeight));
+    noteTrimInterval(context, "hitch.game_frame");
     record(context.recorder(), "hitch", "hitch.game_frame.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 4.0, 0.001, /*frames*/ true });
+      framePolicy(context, 4.0, 0.001));
     return true;
   }
 
@@ -814,8 +894,9 @@ float4 main(float4 position : SV_Position) : SV_Target {
       0, [&](unsigned) { drawGameFrame(context, frame); });
     if (!checkSeries(series, "hitch.game_frame_gpu", error))
       return false;
+    noteTrimInterval(context, "hitch.game_frame_gpu");
     record(context.recorder(), "hitch", "hitch.game_frame_gpu.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 4.0, 0.001, /*frames*/ true });
+      framePolicy(context, 4.0, 0.001));
     return true;
   }
 
@@ -890,8 +971,9 @@ float4 main(float4 position : SV_Position) : SV_Target {
       return false;
     context.recorder().note("hitch.shader_compile.variants", formatString(
       "%zu distinct ps_5_0 bytecodes, D3DCompile and CreatePixelShader inside the frame", variants.size()));
+    noteTrimInterval(context, "hitch.shader_compile");
     record(context.recorder(), "hitch", "hitch.shader_compile.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 5.0, 0.001, /*frames*/ true });
+      framePolicy(context, 5.0, 0.001));
     return true;
   }
 
@@ -953,8 +1035,9 @@ float4 main(float4 position : SV_Position) : SV_Target {
       "sampled by the frame that created it", kTexturesPerFrame, kBuffersPerFrame, kRingFrames));
     // A wider tolerance than a CPU metric's: the allocator hands out different
     // addresses every run, and the driver's heuristics move with them.
+    noteTrimInterval(context, "hitch.streaming");
     record(context.recorder(), "hitch", "hitch.streaming.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 6.0, 0.001, /*frames*/ true });
+      framePolicy(context, 6.0, 0.001));
     return true;
   }
 
@@ -1040,8 +1123,9 @@ float4 main(float4 position : SV_Position) : SV_Target {
       "%u resident 64 MB RGBA8 textures, one allocation and one release per frame", kRingSize));
     // Eviction is the driver's heuristic, and it moves by more than a percentage
     // between driver versions: the tolerance is wide, the metric is not ignored.
+    noteTrimInterval(context, "hitch.residency_trim");
     record(context.recorder(), "hitch", "hitch.residency_trim.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 10.0, 0.001, /*frames*/ true });
+      framePolicy(context, 10.0, 0.001));
     return true;
   }
 
@@ -1079,8 +1163,9 @@ float4 main(float4 position : SV_Position) : SV_Target {
     context.recorder().noteNumber("hitch.frame_limiter.late_frames", double(pacer.lateFrames()));
     context.recorder().noteNumber("hitch.frame_limiter.skipped_slots", double(pacer.skippedSlots()));
     context.recorder().note("hitch.frame_limiter.limiter", limiterConfigNote());
+    noteTrimInterval(context, "hitch.frame_limiter");
     record(context.recorder(), "hitch", "hitch.frame_limiter.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 8.0, 0.25, /*frames*/ true });
+      framePolicy(context, 8.0, 0.25));
     return true;
   }
 
@@ -1114,18 +1199,23 @@ float4 main(float4 position : SV_Position) : SV_Target {
         "compose it and VSync pacing was not measured", series.occluded, series.ms.size());
       return false;
     }
+    noteTrimInterval(context, "hitch.present_mode");
     record(context.recorder(), "hitch", "hitch.present_mode.frame_ms", "ms", series.ms,
-      MetricPolicy{ true, 4.0, 0.001, /*frames*/ true });
+      framePolicy(context, 4.0, 0.001));
     return true;
   }
 
   void registerHitchSuites(std::vector<Suite>& suites) {
-    // DXUP trims idle memory every trimIntervalMs() and reads the override on its
-    // first allocation, so this is the latest point in this file early enough to
-    // put a trim inside the residency series - registration runs before the
-    // device exists. Half a second puts several trims in a series of a few
-    // seconds, even on a fast adapter; the suite notes the value it ran with.
-    SetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", "500");
+    // DXUP gates its idle-memory sub-trims on trimIntervalMs(), which it reads
+    // once on first use, so registration - before the device exists and before
+    // any allocation - is the latest point in this file early enough to matter.
+    // The runner owns configuration, so a value it provides is kept and only a
+    // run without one gets the benchmark's interval; every suite records which
+    // was in force and what it was.
+    if (trimIntervalSetting().empty()) {
+      SetEnvironmentVariableA("DXUP_TRIM_INTERVAL_MS", "500");
+      g_trimIntervalFromBenchmark = !trimIntervalSetting().empty();
+    }
     suites.push_back(Suite{ "hitch", "hitch.game_frame", "a realistic 1080p game frame, GPU pipelined",
       &hitchGameFrame });
     suites.push_back(Suite{ "hitch", "hitch.game_frame_gpu", "the same frame, GPU drained every frame",
