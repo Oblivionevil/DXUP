@@ -10,7 +10,8 @@
     "Ids are stable: bench_compare.py keys baselines on them, so renaming one",
     "invalidates every stored baseline for it. Add ids, do not rename them.",
     "An entry with \"requires\" names what a session must provide for the id to be measurable. \"composited-window\" means the desktop must compose a presented window: on a headless or remote session a present does no work, so those ids are reported as skipped with a reason and the coverage gate relaxes exactly them, by name.",
-    "\"hardware-adapter\" means the id needs a real GPU: a software adapter streams the same bytes through WARP, which is minutes rather than milliseconds, so those ids skip there instead of taking the run hostage."
+    "\"hardware-adapter\" means the id needs a real GPU: a software adapter streams the same bytes through WARP, which is minutes rather than milliseconds, so those ids skip there instead of taking the run hostage.",
+    "\"d3d9-hardware-device\" means the id needs a Direct3D 9 device that can allocate vertex memory: under a remote or headless desktop the HAL device is created and then refuses every vertex buffer with D3DERR_INVALIDCALL, with Windows own d3d9.dll as readily as with DXUP, so the whole group reports a declared gap there."
   ],
   "platforms": [
     "native",
@@ -285,6 +286,9 @@
           "why": "Direct3D 9 fixed-function vertex processing (FVF, no vertex shader): a path D3D12 has no equivalent for, so DXUP generates shaders and a pipeline per FVF. The most expensive thing a D3D9 game does per state change.",
           "metrics": [
             "translate.d3d9_fvf.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -292,6 +296,9 @@
           "why": "State blocks applied, the Direct3D 9 idiom for switching draw state: DXUP must replay every captured state without re-validating the world. Only Apply() is timed - a game captures once at load and applies per object, so a D3DSBT_ALL Capture in the timed region would measure work no frame does.",
           "metrics": [
             "translate.d3d9_stateblock.ms_per_apply"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -299,6 +306,9 @@
           "why": "Texture stage state churn: D3D9's fixed-function sampler model, translated into D3D12 samplers and blend state.",
           "metrics": [
             "translate.d3d9_texture_stage.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -306,6 +316,9 @@
           "why": "Vertex and pixel shader constants set per draw, D3D9 style: hundreds of registers per draw is normal in D3D9, and DXUP must pack them into D3D12 constant buffers.",
           "metrics": [
             "translate.d3d9_constants.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -313,6 +326,9 @@
           "why": "Lock/Unlock of a managed or dynamic resource: D3D9's buffer update model, with no D3D12 equivalent and a rename path that can allocate.",
           "metrics": [
             "translate.d3d9_lock_unlock.ms_per_lock"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -322,6 +338,7 @@
             "translate.d3d9_swapchain.ms_per_frame"
           ],
           "requires": [
+            "d3d9-hardware-device",
             "composited-window"
           ]
         },
@@ -330,6 +347,9 @@
           "why": "A D3D9 shader (shader model 2/3) compiled and its D3D12 pipeline created: DXUP's own compiler or Microsoft's, per shader, at load and at first use.",
           "metrics": [
             "translate.d3d9_shader_compile.ms_per_shader"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -337,6 +357,9 @@
           "why": "A texture created with a full mip chain and its levels translated: D3D9's managed pool does this implicitly, D3D12 needs it explicitly.",
           "metrics": [
             "translate.d3d9_mipchain.ms_per_texture"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -344,6 +367,9 @@
           "why": "Occlusion queries and their readback: what D3D9 games use to cull, and a place where a translation layer can silently stall.",
           "metrics": [
             "translate.d3d9_queries.ms_per_query"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         },
         {
@@ -351,6 +377,9 @@
           "why": "Direct3D 8's fixed-function path through d3d8.dll onto D3D11, which then reaches D3D12: two translations deep, and it has its own costs and its own regressions.",
           "metrics": [
             "translate.d3d8_fvf.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
           ]
         }
       ],

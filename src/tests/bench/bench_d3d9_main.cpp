@@ -90,6 +90,26 @@ namespace bench9 {
     // after its GetData answered.
     if (FAILED(m_device->CreateQuery(D3DQUERYTYPE_EVENT, m_event.ReleaseAndGetAddressOf())))
       m_recorder.note("query", "D3DQUERYTYPE_EVENT unavailable: GPU waits fall back to Present");
+
+    // Can this session allocate vertex memory at all? A HAL device under a
+    // remote or headless desktop is created and then answers every
+    // CreateVertexBuffer with D3DERR_INVALIDCALL - Windows' own d3d9.dll does
+    // exactly the same - so the suites report a declared gap rather than ten
+    // failures that look like defects in the code under test.
+    {
+      IDirect3DVertexBuffer9* probe = nullptr;
+      const HRESULT hr = m_device->CreateVertexBuffer(64, 0, D3DFVF_XYZRHW, D3DPOOL_MANAGED, &probe, nullptr);
+      if (SUCCEEDED(hr)) {
+        m_vertexMemoryUsable = true;
+        if (probe)
+          probe->Release();
+      } else {
+        m_vertexMemoryUsable = false;
+        m_recorder.note("vertexMemory",
+          "this session's Direct3D 9 device refuses vertex buffers ("
+          + bench::formatHResult(hr) + "), so the translate suites cannot run here");
+      }
+    }
     return true;
   }
 
@@ -299,6 +319,18 @@ int main(int argc, char** argv) {
   for (const bench9::Suite& suite : suites) {
     if (!options.filter.empty() && std::strstr(suite.name, options.filter.c_str()) == nullptr)
       continue;
+    // A session whose device cannot allocate vertex memory measures nothing in
+    // any of these suites, so each one reports the same declared gap instead of
+    // failing ten times and looking like ten defects.
+    if (!context.vertexMemoryUsable() && suite.needsVertexMemory) {
+      skipped++;
+      const std::string reason =
+        "this session's Direct3D 9 device refuses vertex buffers, so the translate suites cannot run here";
+      context.recorder().skip(suite.name, reason);
+      std::printf("[SKIP] %s - %s\n", suite.name, reason.c_str());
+      std::fflush(stdout);
+      continue;
+    }
     context.resetState();
     error.clear();
     if (suite.body(context, error)) {

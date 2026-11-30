@@ -1244,7 +1244,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     suites.push_back(Suite{ "translate.d3d9_mipchain", "managed texture with a full mip chain created and drawn",
       &translateD3d9Mipchain });
     suites.push_back(Suite{ "translate.d3d9_shader_compile", "vs_2_0 and ps_2_0 objects created",
-      &translateD3d9ShaderCompile });
+      &translateD3d9ShaderCompile , false });
     suites.push_back(Suite{ "translate.d3d9_queries", "occlusion query issued around a draw and waited for",
       &translateD3d9Queries });
     suites.push_back(Suite{ "translate.d3d9_swapchain", "frames drawn, presented and drained every frame",

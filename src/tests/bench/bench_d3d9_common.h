@@ -34,6 +34,9 @@ namespace bench9 {
     const char* name;
     const char* what;
     bool (*body)(class Context& context, std::string& error);
+    // False for a suite that never allocates vertex memory, so a session whose
+    // Direct3D 9 device refuses it can still measure that suite.
+    bool needsVertexMemory = true;
   };
 
   class Context {
@@ -53,6 +56,14 @@ namespace bench9 {
     D3DFORMAT backBufferFormat() const { return m_format; }
 
     HRESULT present();
+
+    // Whether this session has a Direct3D 9 device that can allocate vertex
+    // memory at all. Under a remote or headless desktop a HAL device is created
+    // and then refuses every vertex buffer with D3DERR_INVALIDCALL, with
+    // Windows own d3d9.dll as readily as with DXUP - so every suite in this
+    // executable reports a declared gap instead of failing on a crippled
+    // session.
+    bool vertexMemoryUsable() const { return m_vertexMemoryUsable; }
 
     // Waits until the GPU finished every command issued so far.
     void waitGpu();
@@ -212,6 +223,7 @@ namespace bench9 {
     UINT m_height = 720;
     D3DFORMAT m_format = D3DFMT_A8R8G8B8;
     bool m_presentVisible = false;
+    bool m_vertexMemoryUsable = false;
   };
 
   // Every suite in the Direct3D 9 executable; bench_d3d9_suite.cpp defines it.
