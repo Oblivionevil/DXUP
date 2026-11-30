@@ -28,21 +28,24 @@
           "why": "The per-Draw floor of the front end. Any change that adds work to every draw (state re-derivation, hazard rescans, a command list per draw) shows here first, and it is the largest CPU cost in a D3D11 game running on D3D12.",
           "metrics": [
             "cpu.draw_batch.ms_per_draw"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.state_bind",
           "why": "Render state, rasterizer and depth-stencil binds. A change that elides redundant binds must not make distinct binds more expensive, and vice versa.",
           "metrics": [
             "cpu.state_bind.ms_per_draw"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.constant_update",
           "why": "A constant buffer written and bound per draw: the most common per-draw CPU cost, and where D3D12's upload path and DXUP's renaming meet.",
           "metrics": [
             "cpu.constant_update.ms_per_draw"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.dynamic_vb",
@@ -56,56 +59,64 @@
           "why": "Eight views rebound per draw. D3D12 descriptor heaps are the usual translation bottleneck, and per-vendor drivers differ in what a table update costs.",
           "metrics": [
             "cpu.descriptor_churn.ms_per_draw"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.rt_switch",
           "why": "Render target switches with hazard scans. D3D9 and D3D11 games switch targets far more often than D3D12 wants to; barrier batching and folding heuristics are judged here.",
           "metrics": [
             "cpu.rt_switch.ms_per_switch"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.pso_switch",
           "why": "Sixteen pipelines alternated: the lookup, hash and creation path of D3D12 pipeline state that D3D11's state model leaves to the runtime.",
           "metrics": [
             "cpu.pso_switch.ms_per_switch"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.query_readback",
           "why": "An occlusion query waited for. Part of the cost is the driver's, so this is also the metric that tells whether a driver change (not a DXUP change) moved the result.",
           "metrics": [
             "cpu.query_readback.ms_per_query"
-          ]
+          ],
+          "tolPct": 13
         },
         {
           "id": "cpu.resource_churn",
           "why": "A texture created and destroyed. DXUP's deferred release and allocation bookkeeping, the source of hitches in games that stream resources.",
           "metrics": [
             "cpu.resource_churn.ms_per_pair"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.deferred_context",
           "why": "Sixty-four draws recorded on a deferred context and executed: the multithreaded path, where D3D11 command lists become D3D12 command lists.",
           "metrics": [
             "cpu.deferred_context.ms_per_draw"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.clear_state",
           "why": "ClearState with live bindings: the per-pass teardown, and the trap where an optimization caches state that ClearState must invalidate.",
           "metrics": [
             "cpu.clear_state.ms_per_call"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "cpu.map_discard",
           "why": "A 4 MB buffer mapped with DISCARD: the renaming path. An implementation that allocates or waits per map is a hitch.",
           "metrics": [
             "cpu.map_discard.ms_per_map"
-          ]
+          ],
+          "tolPct": 15
         }
       ],
       "executable": "dxup_bench"
@@ -166,7 +177,8 @@
           ],
           "requires": [
             "hardware-adapter"
-          ]
+          ],
+          "tolPct": 13
         },
         {
           "id": "gpu.depth_readback",
@@ -190,7 +202,8 @@
           ],
           "requires": [
             "hardware-adapter"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "gpu.tessellation",
@@ -204,7 +217,8 @@
           "why": "DrawInstancedIndirect and its argument buffer: the path where DXUP must keep the GPU's own copy of arguments in sync.",
           "metrics": [
             "gpu.indirect_draw.ms_per_draw"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "gpu.present",
@@ -242,7 +256,8 @@
           "why": "First-use pipeline compilation inside the frame loop: the classic source of a multi-hundred-millisecond hitch, and what d3d11.asyncShaders is for.",
           "metrics": [
             "hitch.shader_compile.frame_ms"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "hitch.streaming",
@@ -310,7 +325,8 @@
           ],
           "requires": [
             "d3d9-hardware-device"
-          ]
+          ],
+          "tolPct": 9
         },
         {
           "id": "translate.d3d9_constants",
@@ -320,7 +336,8 @@
           ],
           "requires": [
             "d3d9-hardware-device"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "translate.d3d9_lock_unlock",
@@ -330,7 +347,8 @@
           ],
           "requires": [
             "d3d9-hardware-device"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "translate.d3d9_swapchain",
@@ -351,7 +369,8 @@
           ],
           "requires": [
             "d3d9-hardware-device"
-          ]
+          ],
+          "tolPct": 15
         },
         {
           "id": "translate.d3d9_mipchain",
@@ -381,7 +400,8 @@
           ],
           "requires": [
             "d3d9-hardware-device"
-          ]
+          ],
+          "tolPct": 15
         }
       ],
       "executable": "dxup_bench_d3d9"
@@ -426,7 +446,8 @@
           "why": "Eviction and re-upload of a texture set: memory pressure behaviour differs per vendor (heap sizing, residency priorities), and it is a stutter source on 8 GB cards in particular.",
           "metrics": [
             "vendor.residency.ms_per_evict"
-          ]
+          ],
+          "tolPct": 15
         }
       ],
       "executable": "dxup_bench"

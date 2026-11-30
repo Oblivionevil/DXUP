@@ -147,6 +147,16 @@ def read_manifest(path):
                     raise InputError('%s: area %s: noisePct %r is not a positive number'
                                      % (path, area_id, noise_pct))
                 noise_pct = float(noise_pct)
+            # Optional calibrated tolerance: the share a metric may move between
+            # two runs of one build before a difference is called a change. It is
+            # measured, recorded beside the metric, and re-derived when the
+            # machine or the workload changes.
+            tol_pct = area.get('tolPct')
+            if tol_pct is not None:
+                if isinstance(tol_pct, bool) or not isinstance(tol_pct, (int, float)) or not math.isfinite(float(tol_pct)) or float(tol_pct) <= 0:
+                    raise InputError('%s: area %s: tolPct %r is not a positive number'
+                                     % (path, area_id, tol_pct))
+                tol_pct = float(tol_pct)
             ids = []
             for ident in area.get('metrics') or []:
                 if ident in expected:
@@ -156,7 +166,8 @@ def read_manifest(path):
                                    'why': area.get('why', ''),
                                    'requires': area.get('requires') or [],
                                    'executable': group.get('executable', ''),
-                                   'noisePct': noise_pct}
+                                   'noisePct': noise_pct,
+                                   'tolPct': tol_pct}
                 ids.append(ident)
             areas.append({'id': area_id, 'why': area.get('why', ''), 'metrics': ids})
         groups.append({'group': group_id, 'areas': areas,

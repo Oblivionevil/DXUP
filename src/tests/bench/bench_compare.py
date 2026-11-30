@@ -199,6 +199,15 @@ def read_side(paths):
     return metrics
 
 
+# Calibrated tolerances, filled from the manifest before any metric is compared.
+MANIFEST_TOLERANCE = {}
+
+
+def tolerance_pct(ident, recorded):
+    """The tolerance this entry was calibrated to, else the one the suite recorded."""
+    return MANIFEST_TOLERANCE.get(ident, recorded)
+
+
 REQUIRED_NUMBERS = ('median', 'spreadPct', 'worst1Pct', 'hitchesPer1000', 'tolPct', 'floor')
 
 
@@ -484,7 +493,7 @@ def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
         row['verdict'] = VERDICT_UNGATEABLE
         return row
 
-    tolerance = current['tolPct'] * arguments.tol_scale / 100.0
+    tolerance = tolerance_pct(ident, current['tolPct']) * arguments.tol_scale / 100.0
     higher_is_better = current['dir'] == 'higher'
     gates = [('median', baseline['median'], current['median'])]
     if current['frames']:
@@ -761,15 +770,22 @@ def main(argv):
         current_metrics = read_side(current_files)
         manifest_ids = None
         manifest_noise = {}
+        manifest_tolerance = {}
+        global MANIFEST_TOLERANCE
         if arguments.manifest:
             contract = read_manifest_contract(arguments.manifest)
             manifest_ids = contract['ordered']
             manifest_noise = {ident: where['noisePct']
                               for ident, where in contract['expected'].items()
                               if where['noisePct'] is not None}
+            manifest_tolerance = {ident: where['tolPct']
+                                  for ident, where in contract['expected'].items()
+                                  if where.get('tolPct') is not None}
     except (InputError, CoverageInputError) as error:
         sys.stderr.write('bench_compare: %s\n' % error)
         return 2
+
+    MANIFEST_TOLERANCE = manifest_tolerance
 
     def noise_budget(ident):
         """The entry's own budget from the manifest, else the tool's default."""
