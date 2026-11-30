@@ -18,9 +18,16 @@
 // capture moved out of the timed region; translate.d3d9_mipchain draws a
 // 16x16-pixel quad with a linear mip filter, so the levels past the first are
 // sampled, where it drew a 64x64 quad with no mip filtering; and
-// translate.d3d9_swapchain presents to a shown, composed window, while
-// translate.d3d8_fvf presents inside the timed body every 4096 draws rather
+// translate.d3d9_swapchain presented to a shown, composed window, while
+// translate.d3d8_fvf presented inside the timed body every 4096 draws rather
 // than once after all of them.
+//
+// Two of those ids changed shape again in the pass that made their series
+// usable, so a result recorded before it is not a baseline for either:
+// translate.d3d8_fvf's present is outside the timed interval now (one per
+// sample, never inside the draws) where it was one draw in 4096, and
+// translate.d3d9_swapchain skips a drained series it cannot repeat where it used
+// to record one. No id, unit or manifest entry changed.
 //
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_d3d9_common.h"
@@ -984,11 +991,26 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // translate.d3d9_swapchain
   //
   // The Direct3D 9 present path: one present per frame with the GPU drained
-  // every frame, so a sample is a frame's own cost - the back buffer copy or
-  // flip between Direct3D 9's back buffer and Direct3D 12's swap chain - and
-  // not the queue depth of the frames before it. The series is a frame-time
-  // distribution, so a comparison gates the 1% low too: no change may trade a
-  // better median for worse stutter.
+  // every frame, so a sample is one frame start to the next with nothing queued
+  // ahead of it - the back buffer copy or flip between Direct3D 9's back buffer
+  // and Direct3D 12's swap chain, and not the queue depth of the frames before
+  // it. The drain is what makes the number a per-frame cost instead of a measure
+  // of how full the queue happened to be, and it is not enough on its own: a
+  // session that drains every frame still spreads past 100%, because what the
+  // drain ends up waiting for is a present that the desktop retires on its own
+  // schedule. The series is a frame-time distribution, so a comparison gates the
+  // 1% low too: no change may trade a better median for worse stutter.
+  //
+  // What this id can and cannot see. Direct3D 9 has no way to ask whether a
+  // present was paced by the display, and DXUP cannot report it either -
+  // SwapChain::Present returns D3D_OK whatever the swap chain's own present
+  // answered (src/d3d9/d3d9_device.cpp) - so display pacing is not observable
+  // through Direct3D 9 under DXUP at all. This metric therefore cannot detect a
+  // VSync or pacing regression; that is what gpu.present and
+  // vendor.present_model are for, on the Direct3D 11 side where DXGI answers
+  // DXGI_STATUS_OCCLUDED and the swap chain's own result reaches the caller. What
+  // it measures is the cost DXUP adds outside the draw stream, per frame, on a
+  // device whose queue is empty when the frame starts.
   //
   // The window is shown for the series (without taking the focus) and hidden
   // again after it: a Direct3D 9 present is only paced to the display of a
@@ -999,12 +1021,8 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   // An occluded present is the same trap behind a success code: Direct3D 9
   // answers S_PRESENT_OCCLUDED for a frame the desktop did not compose, which
   // costs nothing, so a headless or remote session would record 280 submit
-  // times as frame times and pass. The id needs a composited window, and this
-  // suite skips rather than record it otherwise. DXUP cannot report occlusion at
-  // all - SwapChain::Present returns D3D_OK whatever the swap chain's own
-  // present returned (src/d3d9/d3d9_device.cpp) - so on the DXUP run a series
-  // with no occluded present proves the present path ran, not that a display
-  // paced it.
+  // times as frame times and pass. That accounting stays for the implementations
+  // that do report it; under DXUP it never fires, which is the last hook left.
   bool translateD3d9Swapchain(Context& context, std::string& error) {
     IDirect3DDevice9* device = context.device();
     FixedFunctionSetup setup;
@@ -1024,9 +1042,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     constexpr unsigned kFrames = 240;
     constexpr unsigned kWarmupFrames = 40;
     constexpr unsigned kSeriesFrames = kFrames + kWarmupFrames;
+    // The drain that makes the sample one frame start to the next: every frame,
+    // after its present, before the clock that closes it.
+    constexpr unsigned kDrainEveryFrame = 1;
     ApiFailure failure;
     context.setPresentVisible(true);
-    const Context::FrameSeries series = context.frameSeriesMs(kFrames, kWarmupFrames, 1u, [&](unsigned) {
+    const Context::FrameSeries series = context.frameSeriesMs(kFrames, kWarmupFrames, kDrainEveryFrame, [&](unsigned) {
       HRESULT call = device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff102030u, 1.0f, 0);
       if (FAILED(call)) {
         failure.observe(call, "IDirect3DDevice9::Clear");
@@ -1037,12 +1058,15 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     });
     context.setPresentVisible(false);
 
-    // What each present did, written before any decision: a PASS and a SKIP both
-    // have to be readable afterwards, and a count is the only evidence of which
-    // of the two ran.
+    // What each present did and what the series came out as, written before any
+    // decision: a PASS and a SKIP both have to be readable afterwards, and a
+    // count and a spread are the only evidence of which of the two ran.
+    const bench::Summary summary = bench::summarize(series.ms);
     context.recorder().noteNumber("translate.d3d9_swapchain.presents", double(kSeriesFrames));
     context.recorder().noteNumber("translate.d3d9_swapchain.occluded_presents", double(series.occluded));
     context.recorder().noteNumber("translate.d3d9_swapchain.present_failures", double(series.presentFailures));
+    context.recorder().noteNumber("translate.d3d9_swapchain.drained_median_ms", summary.median);
+    context.recorder().noteNumber("translate.d3d9_swapchain.drained_spread_pct", summary.spreadPct);
     context.recorder().note("translate.d3d9_swapchain.needs",
       "a composited window: an occluded present is a success code that did no work");
 
@@ -1063,6 +1087,29 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
         "reached a composited window", series.occluded, kSeriesFrames);
       return false;
     }
+
+    // A drained frame is a per-frame cost only if one frame can be compared
+    // with the next, and a series the gate has to refuse is not one: the noise
+    // budget is 10% (bench_coverage.py's DEFAULT_NOISE_PCT, which
+    // bench_compare.py imports), and a run above it is reported as noise rather
+    // than as a verdict. So the suite refuses the series first and says why,
+    // instead of recording a number the next tool throws away. On this session
+    // the drain is waiting for a present that the desktop retires on its own
+    // schedule, so what a gate would compare is the schedule. The price is that
+    // a change which only adds noise skips here rather than failing - the
+    // Direct3D 11 present ids are where a present regression has to show, for
+    // the reason above.
+    constexpr double kRecordableSpreadPct = 10.0;
+    if (summary.spreadPct > kRecordableSpreadPct) {
+      error = bench::formatString("SKIP: the drained per-frame series varies by %.1f%% (median %.4f ms) over %u "
+        "presents, %u of them occluded, above the %g%% noise budget a comparison applies, so this session cannot "
+        "measure a per-frame present cost: each frame is drained before the next one starts, so the interval is "
+        "the present retiring, and a Direct3D 9 present under DXUP answers D3D_OK whether or not the desktop "
+        "composed the frame (src/d3d9/d3d9_device.cpp), leaving no way to tell a session that composes nothing "
+        "from one that paces the frames. The id needs a composited window",
+        summary.spreadPct, summary.median, kSeriesFrames, series.occluded, kRecordableSpreadPct);
+      return false;
+    }
     bench::record(context.recorder(), "translate", "translate.d3d9_swapchain.ms_per_frame", "ms", series.ms,
       bench::MetricPolicy{ true, 4.0, 0.0, true });
     return true;
@@ -1080,8 +1127,9 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
   //
   // The drain is the suite's own: Direct3D 8 has no query to wait on, and the
   // benchmark's waitGpu() issues its event query on the Direct3D 9 device, so a
-  // present every kPresentEvery draws is what drains this queue. The iteration
-  // count is five whole intervals, so a sample's last draw is one of them.
+  // present is the only thing that drains this device's queue - and it goes
+  // between samples, never inside a measured interval. The per-draw figure is
+  // then the draws' own interval divided by the draws in it.
   bool translateD3d8Fvf(Context& context, std::string& error) {
     LoadedModule module;
     module.handle = LoadLibraryA("d3d8.dll");
@@ -1178,48 +1226,106 @@ float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(tex0, uv); }
     device->SetTextureStageState(0, D3DTEXTURESTAGESTATETYPE(D3DTSS8_MAGFILTER), D3DTEXF_POINT);
     device->SetTextureStageState(0, D3DTEXTURESTAGESTATETYPE(D3DTSS8_MIPFILTER), D3DTEXF_NONE);
 
-    constexpr unsigned kPresentEvery = 4096;
-    // Five whole drain intervals, so a sample ends on a present of its own.
-    constexpr unsigned kIterations = 5 * kPresentEvery;
+    // A local sampling loop, and the only suite of the group that needs one:
+    // Context::cpuMsPerIteration drains through the benchmark's Direct3D 9
+    // device, whose event query says nothing about work this Direct3D 8 device
+    // submitted, so its drain would leave this suite's draws queued between
+    // samples. Direct3D 8 has no query of its own, which leaves a present as the
+    // only drain a Direct3D 8 device offers - so the sample is: read the clock,
+    // issue the draws, read the clock, present to drain. The present is outside
+    // the measured interval, where a composition wait cannot be attributed to
+    // whichever draw happened to be the last one, and the next sample starts
+    // from an idle queue.
+    //
+    // What the shared helper's discipline still gives: a sample long enough to
+    // time. A Direct3D 8 draw is a fraction of a microsecond, so the draw count
+    // grows until one sample lasts kMinSampleMs, exactly as the helper grows its
+    // iteration count, and for the same reason - a shorter sample measures
+    // Windows' timer resolution and the scheduler, not the call.
+    constexpr double kMinSampleMs = 5.0;
     ApiFailure failure;
-    const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples,
-      [&](unsigned i) {
-        // The four calls a Direct3D 8 fixed-function draw costs: the FVF as the
-        // vertex-shader handle, the stream, the texture, the draw.
-        HRESULT call = device->SetVertexShader(kColorTexFvf);
-        if (FAILED(call)) {
-          failure.observe(call, "IDirect3DDevice8::SetVertexShader");
-          return;
-        }
-        if (FAILED(call = device->SetStreamSource(0, vertices.Get(), UINT(sizeof(TlVertex))))) {
-          failure.observe(call, "IDirect3DDevice8::SetStreamSource");
-          return;
-        }
-        if (FAILED(call = device->SetTexture(0, texture.Get()))) {
-          failure.observe(call, "IDirect3DDevice8::SetTexture");
-          return;
-        }
-        if (FAILED(call = device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2))) {
-          failure.observe(call, "IDirect3DDevice8::DrawPrimitive");
-          return;
-        }
-        // One present every 4096 draws, and one on a sample's first draw: the
-        // queue is drained by nothing else, since cpuMsPerIteration drains the
-        // Direct3D 9 device and Direct3D 8 has no query. The count is five whole
-        // intervals, so a sample ends on its own drain; the first draw's present
-        // covers the tail a sample leaves when the harness grows the count past
-        // a whole interval, so no sample starts on more than one interval of
-        // queued work. A present per 4096 draws is also what keeps the present
-        // itself out of a per-draw number measured in microseconds.
-        if (i == 0 || (i & (kPresentEvery - 1)) == (kPresentEvery - 1)) {
-          if (FAILED(call = device->Present(nullptr, nullptr, nullptr, nullptr)))
-            failure.observe(call, "IDirect3DDevice8::Present");
-        }
-      });
-    // Whatever the last present did not cover, so nothing this suite submitted
-    // is left for the next one.
-    if (FAILED(hr = device->Present(nullptr, nullptr, nullptr, nullptr)))
-      failure.observe(hr, "IDirect3DDevice8::Present");
+    LARGE_INTEGER frequency = {};
+    QueryPerformanceFrequency(&frequency);
+    auto wallMs = [&frequency](LARGE_INTEGER start, LARGE_INTEGER end) {
+      return double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+    };
+
+    // The four calls a Direct3D 8 fixed-function draw costs: the FVF as the
+    // vertex-shader handle, the stream, the texture, the draw. The first failure
+    // is kept, so a call that could not issue its work fails the suite instead
+    // of being reported as a fast draw.
+    auto drawOnce = [&]() {
+      HRESULT call = device->SetVertexShader(kColorTexFvf);
+      if (FAILED(call)) {
+        failure.observe(call, "IDirect3DDevice8::SetVertexShader");
+        return;
+      }
+      if (FAILED(call = device->SetStreamSource(0, vertices.Get(), UINT(sizeof(TlVertex))))) {
+        failure.observe(call, "IDirect3DDevice8::SetStreamSource");
+        return;
+      }
+      if (FAILED(call = device->SetTexture(0, texture.Get()))) {
+        failure.observe(call, "IDirect3DDevice8::SetTexture");
+        return;
+      }
+      if (FAILED(call = device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2)))
+        failure.observe(call, "IDirect3DDevice8::DrawPrimitive");
+    };
+
+    // The drain a sample ends on. A failed present still fails the suite: the
+    // frame never reached the swap chain, so the sample it closed is not a
+    // measurement of anything.
+    auto drain = [&]() {
+      const HRESULT presented = device->Present(nullptr, nullptr, nullptr, nullptr);
+      if (FAILED(presented))
+        failure.observe(presented, "IDirect3DDevice8::Present");
+    };
+
+    unsigned drawsPerSample = 20480;
+    for (unsigned i = 0; i < drawsPerSample; i++)
+      drawOnce();
+    drain();
+
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+      LARGE_INTEGER start = {}, end = {};
+      QueryPerformanceCounter(&start);
+      for (unsigned i = 0; i < drawsPerSample; i++)
+        drawOnce();
+      QueryPerformanceCounter(&end);
+      drain();
+      const double ms = wallMs(start, end);
+      if (ms >= kMinSampleMs || drawsPerSample > (1u << 24) || failure.failed)
+        break;
+      const double factor = ms > 0.0 ? kMinSampleMs / ms : 8.0;
+      drawsPerSample = static_cast<unsigned>(double(drawsPerSample) * (std::min)((std::max)(factor, 2.0), 16.0));
+    }
+
+    std::vector<double> samples;
+    std::vector<double> cycles;
+    samples.reserve(context.options().samples);
+    cycles.reserve(context.options().samples);
+    for (unsigned sample = 0; sample < context.options().samples && !failure.failed; sample++) {
+      ULONG64 cyclesBefore = 0, cyclesAfter = 0;
+      QueryThreadCycleTime(GetCurrentThread(), &cyclesBefore);
+      LARGE_INTEGER start = {}, end = {};
+      QueryPerformanceCounter(&start);
+      for (unsigned i = 0; i < drawsPerSample; i++)
+        drawOnce();
+      QueryPerformanceCounter(&end);
+      QueryThreadCycleTime(GetCurrentThread(), &cyclesAfter);
+      drain();
+      samples.push_back(wallMs(start, end) / double(drawsPerSample));
+      cycles.push_back(double(cyclesAfter - cyclesBefore) / double(drawsPerSample));
+    }
+    context.recorder().noteNumber("translate.d3d8_fvf.draws_per_sample", double(drawsPerSample));
+    // The application thread's own cycles per draw, as the Direct3D 9 suites
+    // report them: a per-draw cost this small moves with the processor's clock
+    // state, and a wall time that doubles while this stays flat is the clock and
+    // not the code under test.
+    if (!cycles.empty()) {
+      std::sort(cycles.begin(), cycles.end());
+      context.recorder().noteNumber("translate.d3d8_fvf.app_cycles_per_draw", cycles.front());
+    }
     device.reset();
     if (failure.failed) {
       failure.describe(error);
