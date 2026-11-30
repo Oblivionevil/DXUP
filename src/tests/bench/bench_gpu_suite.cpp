@@ -27,6 +27,17 @@
 // change that makes the dependent chain much worse, and one that moves both ids
 // together, which is a change to the pass rather than to the barrier.
 //
+// Every suite skips on a software adapter - WARP, or the Basic Render Driver a
+// session without a GPU gets - and its reason says what it would have emulated.
+// For gpu.bandwidth, gpu.barrier_chain, gpu.rt_alternate, gpu.clear and
+// gpu.sampling the traffic is the problem; the other seven are skipped because
+// there is no driver path behind them at all - a multisample resolve, a
+// GenerateMips pass, a depth copy, blended overdraw, the hull and domain stages,
+// an indirect-draw round trip and Present itself are CPU emulation on one, not
+// the thing their id exists to compare. A run on a software adapter therefore
+// reports twelve skips rather than twelve numbers, which a coverage gate has to
+// read as a missing run and not as a pass.
+//
 // Metric ids are the contract with bench_manifest.json and must not change.
 #include "bench_common.h"
 
@@ -48,8 +59,11 @@ namespace bench {
     // looks for: the header says what the two ids can and cannot prove.
     const MetricPolicy kBarrierPolicy{ true, 2.0, 0.0002 };
     // A frame at 1280x720 is a millisecond or more, so its floor is a
-    // correspondingly larger 2 microseconds.
-    const MetricPolicy kPresentPolicy{ true, 3.0, 0.002 };
+    // correspondingly larger 2 microseconds, and it is a frame series, so frames
+    // is true: a change that worsens Present's stutter while holding its median
+    // has to fail here the way it fails for the other frame-series ids, not pass
+    // because this one only gated the median.
+    const MetricPolicy kPresentPolicy{ true, 3.0, 0.002, true };
 
     // 3840x2160: where a full-screen pass stops being free and becomes a memory
     // stream. The bandwidth ceiling and the two barrier suites share it so their
@@ -171,6 +185,21 @@ namespace bench {
       if (FAILED(adapter->GetDesc(&desc)))
         return false;
       return desc.VendorId == 0x1414u;
+    }
+
+    // Every suite skips on a software adapter, and each says what it would have
+    // emulated: there is no driver path behind these ids on one, so a number
+    // would describe CPU emulation, and it would also take the run hostage. The
+    // multi-gigabyte bursts are already reason enough; the rest are skipped
+    // because the work itself - a resolve, a mip chain, a depth copy, blended
+    // overdraw, the hull and domain stages, an indirect round trip, Present -
+    // only means anything against a driver. Returns true when the suite has to
+    // stop.
+    bool skipSoftwareAdapter(Context& context, const std::string& reason, std::string& error) {
+      if (!softwareRenderer(context))
+        return false;
+      error = "SKIP: " + reason;
+      return true;
     }
 
     // Reads a small rectangle of a render target back, once: the evidence that a
@@ -488,10 +517,9 @@ float4 psMain(DomainVertex input) : SV_Target {
   // no barrier to insert and the pass is pure stream cost.
   bool gpuBandwidth(Context& context, std::string& error) {
     constexpr unsigned kPassesPerSample = 32;
-    if (softwareRenderer(context)) {
-      error = "SKIP: a software renderer has no memory system to measure; this sample streams 4.25 GB";
+    if (skipSoftwareAdapter(context,
+          "a software renderer has no memory system to measure; this sample streams 4.25 GB", error))
       return false;
-    }
     CopyPass setup;
     if (!createCopyPass(context, kFullWidth, kFullHeight, setup, error))
       return false;
@@ -521,10 +549,9 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr unsigned kChainLength = 8;
     constexpr unsigned kChainsPerSample = 4;
     constexpr unsigned kPassesPerSample = kChainLength * kChainsPerSample;
-    if (softwareRenderer(context)) {
-      error = "SKIP: a software renderer has no memory system to measure; this sample streams 4.25 GB";
+    if (skipSoftwareAdapter(context,
+          "a software renderer has no memory system to measure; this sample streams 4.25 GB", error))
       return false;
-    }
     CopyPass setup;
     if (!createCopyPass(context, kFullWidth, kFullHeight, setup, error))
       return false;
@@ -563,10 +590,9 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr unsigned kChainLength = 8;
     constexpr unsigned kChainsPerSample = 4;
     constexpr unsigned kPassesPerSample = kChainLength * kChainsPerSample;
-    if (softwareRenderer(context)) {
-      error = "SKIP: a software renderer has no memory system to measure; this sample streams 4.25 GB";
+    if (skipSoftwareAdapter(context,
+          "a software renderer has no memory system to measure; this sample streams 4.25 GB", error))
       return false;
-    }
     CopyPass setup;
     // The full-size target the read comes from. Nothing in this suite writes it,
     // so no pass depends on the one before it, and its description matches the
@@ -613,6 +639,10 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr UINT kHeight = 1080;
     constexpr UINT kSampleCount = 4;
     constexpr unsigned kPassesPerSample = 32;
+    if (skipSoftwareAdapter(context,
+          "a software adapter emulates the multisample resolve, so the number would be CPU time and not a "
+          "driver path", error))
+      return false;
     UINT qualityLevels = 0;
     if (FAILED(context.device()->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, kSampleCount,
           &qualityLevels)) || qualityLevels == 0) {
@@ -695,6 +725,9 @@ float4 psMain(DomainVertex input) : SV_Target {
   bool gpuMipGen(Context& context, std::string& error) {
     constexpr UINT kSize = 1024;
     constexpr unsigned kCallsPerSample = 128;
+    if (skipSoftwareAdapter(context, "a software adapter runs GenerateMips as a CPU compute pass, which is "
+          "not the pass DXUP builds", error))
+      return false;
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> level0Rtv;
     ComPtr<ID3D11ShaderResourceView> chainSrv;
@@ -754,10 +787,9 @@ float4 psMain(DomainVertex input) : SV_Target {
   bool gpuClear(Context& context, std::string& error) {
     constexpr unsigned kClearsPerSample = 64;
     constexpr unsigned kIdenticalBurst = 64;
-    if (softwareRenderer(context)) {
-      error = "SKIP: a software renderer has no memory system to measure; this sample streams 2.1 GB";
+    if (skipSoftwareAdapter(context,
+          "a software renderer has no memory system to measure; this sample streams 2.1 GB", error))
       return false;
-    }
     Target target;
     if (!context.createColorTarget(kFullWidth, kFullHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
           D3D11_BIND_RENDER_TARGET, target, error))
@@ -825,6 +857,9 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr UINT kWidth = 1920;
     constexpr UINT kHeight = 1080;
     constexpr unsigned kReadbacksPerSample = 32;
+    if (skipSoftwareAdapter(context, "a software adapter emulates the depth copy and the transitions around "
+          "it, so the number would be CPU time and not the chain this id is about", error))
+      return false;
     ComPtr<ID3D11Texture2D> depthTexture;
     ComPtr<ID3D11Texture2D> copyTexture;
     if (!createTexture(context.device(), kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, 1, 1,
@@ -925,6 +960,9 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr unsigned kLayersPerBurst = 32;
     constexpr unsigned kBurstsPerSample = 4;
     constexpr unsigned kLayersPerSample = kLayersPerBurst * kBurstsPerSample;
+    if (skipSoftwareAdapter(context, "a software adapter emulates 128 blended 2560x1440 layers per sample, "
+          "which is both a CPU fill cost and not a driver's blend path", error))
+      return false;
     Target target;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
@@ -979,11 +1017,10 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr UINT kAnisotropy = 16;
     constexpr UINT kStretch = 64;
     constexpr unsigned kPassesPerSample = 2;
-    if (softwareRenderer(context)) {
-      error = "SKIP: a software renderer has no filter hardware to measure; this sample is sixteen 4K "
-        "anisotropic taps per pixel";
+    if (skipSoftwareAdapter(context,
+          "a software renderer has no filter hardware to measure; this sample is sixteen 4K anisotropic "
+          "taps per pixel", error))
       return false;
-    }
     Target target;
     if (!context.createColorTarget(kWidth, kHeight, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET,
           target, error))
@@ -1053,6 +1090,9 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr unsigned kControlPoints = 4;
     constexpr unsigned kPatches = kPatchGrid * kPatchGrid;
     constexpr unsigned kPassesPerSample = 8;
+    if (skipSoftwareAdapter(context, "a software adapter emulates the hull and domain stages over 131k "
+          "triangles a draw, which is neither the tessellator nor a driver path", error))
+      return false;
     Target target;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
@@ -1164,6 +1204,9 @@ float4 psMain(DomainVertex input) : SV_Target {
     constexpr UINT kWidth = 256;
     constexpr UINT kHeight = 256;
     constexpr unsigned kDrawsPerSample = 4096;
+    if (skipSoftwareAdapter(context, "a software adapter emulates the dispatch, the argument copy and the "
+          "draw, so the round trip this id measures is CPU work", error))
+      return false;
     Target target;
     ComPtr<ID3D11Buffer> argsSource;
     ComPtr<ID3D11Buffer> argsIndirect;
@@ -1245,6 +1288,16 @@ float4 psMain(DomainVertex input) : SV_Target {
   // occluded presents, the suite skips when fewer than half of the frames were
   // shown, and both counts go into the results file either way.
   bool gpuPresent(Context& context, std::string& error) {
+    // Two reasons this suite produces no number, and they cannot both apply: a
+    // software adapter is skipped here, before a frame is drawn, because its
+    // present path is emulated; a hardware adapter whose desktop composes nothing
+    // is skipped further down, after the series, because every present came back
+    // occluded. The first means there is nothing to measure, the second that this
+    // session cannot show a frame - and the second is the one the coverage gate
+    // relaxes for the present-path ids.
+    if (skipSoftwareAdapter(context, "a software adapter emulates the present path this sample times, so a "
+          "run on one is not the GPU its results describe", error))
+      return false;
     const UINT width = context.backBufferWidth();
     const UINT height = context.backBufferHeight();
 
