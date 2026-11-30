@@ -57,6 +57,7 @@ def read_json_lines(path):
 def read_results(paths):
     """Metric appearances keyed by (impl, id); unknown kinds are skipped."""
     metrics = {}
+    skips = {}
     impls = []
     for path in paths:
         run = None
@@ -80,7 +81,14 @@ def read_results(paths):
                     impls.append(impl)
                 continue
             if kind != 'metric':
-                # 'note' and any kind a later schema adds.
+                # A skip note is the suite saying why an id has no number here.
+                # It is not coverage, but it is the difference between a gap
+                # and an id this session cannot measure at all.
+                if kind == 'note':
+                    key = record.get('key') or ''
+                    impl = run.get('impl') if run else None
+                    if key.startswith('skip.') and impl:
+                        skips[(impl, key[5:])] = record.get('value') or ''
                 continue
             impl = run.get('impl') if run else None
             if not impl or impl == 'unknown':
@@ -94,7 +102,7 @@ def read_results(paths):
             appearance['file'] = source
             appearance['line'] = number
             metrics.setdefault((impl, ident), []).append(appearance)
-    return metrics, impls
+    return metrics, impls, skips
 
 
 def read_manifest(path):
@@ -124,6 +132,7 @@ def read_manifest(path):
                                      % (path, ident, expected[ident]['area'], area_id))
                 expected[ident] = {'group': group_id, 'area': area_id,
                                    'why': area.get('why', ''),
+                                   'requires': area.get('requires') or [],
                                    'executable': group.get('executable', '')}
                 ids.append(ident)
             areas.append({'id': area_id, 'why': area.get('why', ''), 'metrics': ids})
@@ -279,7 +288,7 @@ def main(argv):
     arguments = parse_arguments(argv)
     try:
         manifest = read_manifest(arguments.manifest)
-        metrics, impls = read_results(arguments.results)
+        metrics, impls, skips = read_results(arguments.results)
     except InputError as error:
         sys.stderr.write('bench_coverage: %s\n' % error)
         return 2
@@ -304,6 +313,8 @@ def main(argv):
         'platforms': {},
         'missing': [],
         'missingCounts': {},
+        'relaxed': [],
+        'relaxedCounts': {},
         'warnings': [],
         'unknownMetrics': [],
         'verdict': 'pass',
@@ -356,20 +367,48 @@ def main(argv):
         report['platforms'][platform] = {'groups': rows, 'metrics': measured}
 
         if missing_here:
-            incomplete = True
-            report['missingCounts'][platform] = len(missing_here)
-            print('  coverage gaps for %s (%d)' % (platform, len(missing_here)))
+            # An id whose manifest entry declares what the session must provide
+            # is not a coverage gap when the suite reported exactly that it could
+            # not run here: the declaration is what lets the gate relax it by
+            # name instead of failing the run or, worse, passing a metric that
+            # measured nothing. A declared id with no skip note is still a gap,
+            # because then nothing explains its absence.
+            gaps = []
+            relaxed = []
             for ident in missing_here:
                 where = expected[ident]
-                print('    %s  (%s)' % (where['area'], where['executable'] or 'unknown'))
-                print('      metric: %s' % ident)
-                for line in wrap(where['why'], '      why:    ', ' '*14, width=98):
-                    print(line)
-                report['missing'].append({'platform': platform, 'group': where['group'],
-                                          'area': where['area'], 'metric': ident,
-                                          'why': where['why'],
-                                          'executable': where['executable']})
-            print('')
+                reason = skips.get((platform, where['area']))
+                if where['requires'] and reason is not None:
+                    relaxed.append((ident, where, reason))
+                else:
+                    gaps.append(ident)
+            if relaxed:
+                report['relaxedCounts'][platform] = len(relaxed)
+                print('  not measurable in this session for %s (%d)' % (platform, len(relaxed)))
+                for ident, where, reason in relaxed:
+                    print('    %s  requires %s' % (ident, ', '.join(where['requires'])))
+                    for line in wrap(reason, '      suite:  ', ' '*14, width=98):
+                        print(line)
+                    report['relaxed'].append({'platform': platform, 'group': where['group'],
+                                              'area': where['area'], 'metric': ident,
+                                              'requires': where['requires'],
+                                              'reason': reason})
+                print('')
+            if gaps:
+                incomplete = True
+                report['missingCounts'][platform] = len(gaps)
+                print('  coverage gaps for %s (%d)' % (platform, len(gaps)))
+                for ident in gaps:
+                    where = expected[ident]
+                    print('    %s  (%s)' % (where['area'], where['executable'] or 'unknown'))
+                    print('      metric: %s' % ident)
+                    for line in wrap(where['why'], '      why:    ', ' '*14, width=98):
+                        print(line)
+                    report['missing'].append({'platform': platform, 'group': where['group'],
+                                              'area': where['area'], 'metric': ident,
+                                              'why': where['why'],
+                                              'executable': where['executable']})
+                print('')
 
     registered = set(expected)
     for (impl, ident) in sorted(metrics):

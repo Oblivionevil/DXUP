@@ -267,6 +267,18 @@ function Set-RunEnvironment {
   $env:DXUP_BENCH_IMPL = $Impl
   $env:DXUP_BENCH_COMMIT = $Commit
   $env:DXUP_BENCH_BUILD = $BuildType
+  # DXUP reads this through std::getenv, which on MSVC is the CRT's copy, taken
+  # when d3d11.dll initialised - before the benchmark's main runs. Setting it in
+  # the process' own environment is therefore the only way it takes effect, and a
+  # suite that set it at runtime would only be lying to itself. Only the DXUP run
+  # is given a short interval: it makes the allocator trim land inside the frame
+  # series, which is the stutter source the residency suite exists to measure.
+  if ($Impl -eq 'dxup') {
+    $env:DXUP_TRIM_INTERVAL_MS = '500'
+  }
+  elseif (Test-Path Env:DXUP_TRIM_INTERVAL_MS) {
+    Remove-Item Env:DXUP_TRIM_INTERVAL_MS
+  }
   if ([string]::IsNullOrEmpty($Adapter)) {
     if (Test-Path Env:DXUP_ADAPTER) {
       Remove-Item Env:DXUP_ADAPTER
