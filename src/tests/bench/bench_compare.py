@@ -6,6 +6,7 @@
                           [--allow-cpu-mismatch]
                           [--allow-build-mismatch] [--allow-commit-mismatch]
                           [--min-repetitions 1] [--fail-on-noise 10]
+                          [--max-ungateable-pct 25]
                           [--json OUT] [--markdown OUT]
 
 A PATH is a .jsonl results file or a directory searched recursively for *.jsonl.
@@ -13,19 +14,32 @@ Results are grouped by implementation (native or dxup) and, inside a group, by
 metric id; the repetitions of one id, each from its own file, are combined
 before the comparison, so a single lucky run cannot decide a verdict.
 
-Two spreads are reported for every metric and both are gated: the worst spread
-inside a repetition (whether one run is repeatable) and the spread between the
-repetitions (whether the measurement is). A median of medians can sit tight
-while the repetitions disagree, so neither number can stand in for the other.
+A metric is gateable when the statistic this comparison actually reads from it
+repeats, never because its distribution is narrow. For a per-call metric that
+statistic is the median; for a frame series it is the 1% low and the hitch rate,
+and a bimodal frame series - what a hitch suite measures - is wide by
+construction while every frame of it repeats. With two or more repetitions the
+judgement is the agreement of the gated statistic between them; with one, the
+median falls back to the within-run spread and the 1% low and hitch rate have
+nothing to be judged on, which makes the metric ungateable, not unusable.
 
-A baseline is only valid on the hardware, the driver and the build it was
-recorded on, and only under the metric policy it was recorded with. A side that
-mixes GPUs, a driver that changed, a d3d9.dll that went from DXUP's to Windows'
-own, a release baseline against a debug build, a changed directional or frame
-policy: each is unusable data (exit 2, with the reason), never a verdict.
+Four outcomes, kept apart so the gate stays worth reading:
 
-Exit codes: 0 no regressions, 1 at least one regression (or a metric missing
-from the current run), 2 unusable data or a usage error.
+  PASS        no regression outside the tolerances. Files that could not be
+              gated are named; they are only a failure when there are too many
+              of them (below).
+  FAIL (1)    a regression was found, or a metric the baseline has is missing
+              from the current run.
+  UNUSABLE (2)  the data cannot support a verdict at all: another GPU, driver,
+              processor, build or commit, a changed metric policy, a side that
+              mixes GPUs, a metric that measured nothing.
+  UNGATEABLE (3)  no regression, but more than --max-ungateable-pct of the
+              compared metrics could not be gated. One flaky metric must not
+              block a verdict; a systemic noise problem must fail loudly and
+              this is the outcome that says so. 25% is the default because a
+              run of the suite has some forty ids per implementation: at 25%
+              ten of them can be unmeasurable before nobody can read the table,
+              and a metric or two - which is the ordinary case - stays a pass.
 """
 import argparse
 import json
@@ -35,26 +49,33 @@ import statistics
 import sys
 
 try:
-    # The noise budget is defined once, in bench_coverage.py, so coverage and
-    # the comparison can never disagree about what "noisy" means.
-    from bench_coverage import DEFAULT_NOISE_PCT
+    # The noise vocabulary is defined once, in bench_coverage.py: the default
+    # budget, the statistic each kind of metric gates, the hitch rate's
+    # quantisation and the manifest itself. Coverage and the comparison can
+    # never disagree about what "repeatable" means.
+    from bench_coverage import InputError as CoverageInputError
+    from bench_coverage import (DEFAULT_NOISE_PCT, hitch_tolerance, instability,
+                                read_manifest as read_manifest_contract,
+                                stability_judgements)
 except ImportError:
     sys.stderr.write('bench_compare: bench_coverage.py has to sit next to this script: '
-                     'the noise budget is defined there.\n')
+                     'the noise vocabulary and the manifest reader are defined there.\n')
     raise SystemExit(2)
 
 RESULTS_SCHEMA = 'dxup-bench/1'
 MANIFEST_SCHEMA = 'dxup-bench-manifest/1'
 DEFAULT_FAIL_ON_NOISE = DEFAULT_NOISE_PCT
-HITCH_TOLERANCE_PER_1000 = 1.0
+DEFAULT_UNGATEABLE_PCT = 25.0
 D3D9_TAG = '[d3d9: '
 VERDICT_REGRESSION = 'REGRESSION'
 VERDICT_OK = 'ok'
 VERDICT_UNUSABLE = 'unusable'
+VERDICT_UNGATEABLE = 'ungateable'
 VERDICT_NEW = 'new'
 VERDICT_MISSING = 'missing'
 RANK = {VERDICT_REGRESSION: 0, VERDICT_OK: 1, VERDICT_NEW: 2, VERDICT_MISSING: 3,
-        VERDICT_UNUSABLE: 4}
+        VERDICT_UNGATEABLE: 4, VERDICT_UNUSABLE: 5}
+SHORT_STATISTIC = {'median': 'median', 'worst1Pct': '1% low', 'hitchesPer1000': 'hitch'}
 
 
 class InputError(Exception):
@@ -163,12 +184,16 @@ def read_side(paths):
             appearance = dict(record)
             appearance['file'] = source
             # The metric line has no hardware of its own: it inherits the run
-            # line that opened the file, which is what the gates read.
+            # line that opened the file, which is what the gates read. Every
+            # field a gate compares belongs in this list: `cpu` was left out once
+            # and the processor gate could never fire, both sides reading
+            # 'unknown' by construction.
             version, module = split_driver(run.get('driver'))
             appearance['driverVersion'] = version
             appearance['d3d9Path'] = module
             appearance['d3d9Module'] = module_kind(module)
-            for field in ('vendor', 'vendorId', 'deviceId', 'commit', 'build', 'started'):
+            for field in ('vendor', 'vendorId', 'deviceId', 'commit', 'build', 'started',
+                          'cpu'):
                 appearance[field] = run.get(field)
             metrics.setdefault((impl, ident), []).append(appearance)
     return metrics
@@ -200,8 +225,9 @@ def broken_fields(appearances):
     return sorted(broken)
 
 
-def combine(appearances):
-    """One metric from its repetitions: per-file medians, both spreads, hitches pooled."""
+def combine(appearances, noise_pct):
+    """One metric from its repetitions: per-file medians, both spreads, hitches
+    pooled, and how repeatable the statistic this comparison gates is."""
     first = appearances[0]
     per_file = {}
     for appearance in appearances:
@@ -232,12 +258,13 @@ def combine(appearances):
     counts = sum(int(a.get('count') or 0) for a in appearances)
     tolerance = numeric(first, 'tolPct')
     floor = numeric(first, 'floor')
+    frames = bool(first.get('frames'))
     return {
         'id': first['id'], 'suite': first.get('suite', ''), 'unit': first.get('unit', ''),
         'dir': first.get('dir', 'lower'),
         'tolPct': tolerance if tolerance is not None else 0.0,
         'floor': floor if floor is not None else 0.0,
-        'frames': bool(first.get('frames')),
+        'frames': frames,
         'median': median,
         'worst1Pct': statistics.median(sorted(file_lows.values())) if file_lows else None,
         'withinSpreadPct': max(spreads) if spreads else None,
@@ -246,6 +273,11 @@ def combine(appearances):
         'count': counts,
         'repetitions': len(per_file),
         'files': sorted(per_file),
+        # The noise budget this id is held to (its manifest entry, or the tool's
+        # default) and the judgement of every statistic the gate reads.
+        'noisePct': noise_pct,
+        'stability': stability_judgements(appearances, frames, noise_pct,
+                                          first.get('unit', '')),
         'broken': broken_fields(appearances),
         'hardware': sorted({(a.get('vendor') or 'unknown', a.get('vendorId'),
                              a.get('deviceId')) for a in appearances}, key=str),
@@ -339,18 +371,6 @@ def gate_regression(baseline_value, current_value, tolerance, floor, higher_is_b
             better_than(current_value, baseline_value, tolerance, floor, higher_is_better))
 
 
-def hitch_tolerance(samples):
-    """Per-1000 tolerance for a hitch count.
-
-    A rate moves in steps of 1000 / count, so a flat 1.0 per 1000 turns one
-    ordinary outlier in a 7-sample run (142.9 per 1000) into a regression. Two
-    samples' worth of granularity, never below the flat 1.0.
-    """
-    if not samples or samples <= 0:
-        return HITCH_TOLERANCE_PER_1000
-    return max(HITCH_TOLERANCE_PER_1000, 2.0 * 1000.0 / samples)
-
-
 def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
     """The row for one metric present on both sides, with its verdict."""
     within = [value for value in (baseline['withinSpreadPct'], current['withinSpreadPct'])
@@ -375,8 +395,12 @@ def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
         'currentHitchesPer1000': current['hitchesPer1000'],
         'hitchTolerancePer1000': None,
         'hitchSamples': None,
+        'noiseBudgetPct': current['noisePct'],
+        'stability': current['stability'],
+        'baselineStability': baseline['stability'],
+        'currentStability': current['stability'],
         'repetitions': min(baseline['repetitions'], current['repetitions']),
-        'reasons': [], 'gates': [], 'tradeOffs': [], 'notes': [],
+        'reasons': [], 'ungateable': [], 'gates': [], 'tradeOffs': [], 'notes': [],
         'verdict': VERDICT_OK,
     }
     if baseline['median'] is not None and current['median'] is not None:
@@ -390,7 +414,9 @@ def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
     row['reasons'].extend(side_reasons.get('current', []))
 
     # Unusable data first: a verdict from another GPU, another driver, another
-    # build or a noisy run would be a claim the numbers cannot support.
+    # build would be a claim the numbers cannot support. A wide distribution is
+    # not one of these - that is judged per statistic below, because the width
+    # of a frame series says nothing about whether the gate can read it.
     for side, metric in (('baseline', baseline), ('current', current)):
         for field in metric['broken']:
             row['reasons'].append('%s: %s' % (side, field))
@@ -401,16 +427,6 @@ def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
             # answered nothing; a 0 there would read as a 1% low win.
             row['reasons'].append('%s 1%% low is 0: the frame timer answered nothing'
                                   % side)
-        if metric['withinSpreadPct'] is not None and \
-                metric['withinSpreadPct'] > arguments.fail_on_noise:
-            row['reasons'].append('%s spread %s%% > noise budget %s%%'
-                                  % (side, format_number(metric['withinSpreadPct']),
-                                     format_number(arguments.fail_on_noise)))
-        if metric['betweenSpreadPct'] is not None and \
-                metric['betweenSpreadPct'] > arguments.fail_on_noise:
-            row['reasons'].append('%s repetitions disagree by %s%% > noise budget %s%%'
-                                  % (side, format_number(metric['betweenSpreadPct']),
-                                     format_number(arguments.fail_on_noise)))
         if metric['repetitions'] < arguments.min_repetitions:
             row['reasons'].append('%s has %d repetition(s) < %d required'
                                   % (side, metric['repetitions'],
@@ -455,6 +471,17 @@ def compare_metric(impl, ident, baseline, current, arguments, side_reasons):
 
     if row['reasons']:
         row['verdict'] = VERDICT_UNUSABLE
+        return row
+
+    # Gateable next, and per statistic: the median of a per-call metric, the 1%
+    # low and the hitch rate of a frame series. A statistic that does not repeat
+    # is not a verdict, so the metric is ungateable - a different answer from
+    # unusable data, and one the run's share threshold judges.
+    for side, metric in (('baseline', baseline), ('current', current)):
+        for judgement in instability(metric['stability']):
+            row['ungateable'].append('%s: %s' % (side, judgement['text']))
+    if row['ungateable']:
+        row['verdict'] = VERDICT_UNGATEABLE
         return row
 
     tolerance = current['tolPct'] * arguments.tol_scale / 100.0
@@ -502,6 +529,11 @@ def format_number(value):
     return str(value)
 
 
+def format_share(value):
+    """A share of the metrics, one decimal: 2.5%, 23.5%, 30.0%."""
+    return '%.1f' % value
+
+
 def format_delta(value):
     if value is None:
         return '-'
@@ -515,19 +547,70 @@ def format_percent(value):
 
 
 HEADER = ('impl', 'id', 'baseline', 'current', 'delta', 'delta %', '1% low %',
-          'spread %', 'between %', 'verdict')
+          'spread %', 'between %', 'noise', 'verdict')
+
+
+def noise_number(value):
+    if value is None:
+        return '-'
+    if abs(value) >= 100.0:
+        return '%.3g' % value
+    return '%.1f' % value
+
+
+def worst_judgements(row):
+    """Per gated statistic, the side that came out worse - what the cell shows.
+
+    Either side can be the one that does not repeat, so the table has to carry
+    the judgement that decided the verdict; an unmeasured statistic is worse
+    than a measured one, and otherwise the larger deviation over its budget.
+    """
+    chosen = {}
+    for side in ('baselineStability', 'currentStability'):
+        for judgement in row[side]:
+            key = judgement['statistic']
+            previous = chosen.get(key)
+            if previous is None:
+                chosen[key] = judgement
+            elif not judgement['measured']:
+                chosen[key] = judgement
+            elif previous['measured'] and                     judgement['deviation'] / max(judgement['budget'], 1e-12) >                     previous['deviation'] / max(previous['budget'], 1e-12):
+                chosen[key] = judgement
+    return [chosen[key] for key in ('median', 'worst1Pct', 'hitchesPer1000')
+            if key in chosen]
+
+
+def noise_cell(row):
+    """Every gated statistic's deviation against its budget, in its own terms.
+
+    Percent of the statistic for the median and the 1% low, per 1000 samples for
+    a hitch rate, which moves in those steps and cannot be a share of itself.
+    """
+    cells = []
+    for judgement in worst_judgements(row):
+        short = SHORT_STATISTIC.get(judgement['statistic'], judgement['name'])
+        if not judgement['measured']:
+            cells.append('%s n/a' % short)
+        else:
+            cells.append('%s %s/%s' % (short, noise_number(judgement['deviation']),
+                                       noise_number(judgement['budget'])))
+    return ' '.join(cells) if cells else '-'
 
 
 def cells_for(row):
     verdict = row['verdict']
     if row['verdict'] == VERDICT_REGRESSION:
         verdict = 'REGRESSION [%s]' % ', '.join(row['gates'])
+    elif row['verdict'] == VERDICT_UNGATEABLE:
+        names = sorted({judgement['name']
+                        for judgement in instability(worst_judgements(row))})
+        verdict = 'ungateable [%s]' % ', '.join(names)
     return [row['impl'], row['id'], format_number(row['baseline']),
             format_number(row['current']), format_delta(row['delta']),
             format_percent(row['deltaPct']),
             format_percent(row['low1PctDeltaPct']) if row['frames'] else '-',
             format_number(row['withinSpreadPct']),
-            format_number(row['betweenSpreadPct']), verdict]
+            format_number(row['betweenSpreadPct']), noise_cell(row), verdict]
 
 
 def render_table(rows):
@@ -565,14 +648,16 @@ def parse_arguments(argv):
     parser = argparse.ArgumentParser(
         description='Compare benchmark results and gate the difference against '
                     'each metric policy.',
-        epilog='Exit 0 no regressions, 1 a regression or a missing metric, '
-               '2 unusable data or usage error.')
+        epilog='Exit 0 no regression (ungateable metrics within the threshold), '
+               '1 a regression or a missing metric, 2 unusable data or usage error, '
+               '3 more than --max-ungateable-pct of the compared metrics ungateable.')
     parser.add_argument('--baseline', required=True, nargs='+', metavar='PATH',
                         help='baseline results: .jsonl files or directories')
     parser.add_argument('--current', required=True, nargs='+', metavar='PATH',
                         help='current results: .jsonl files or directories')
     parser.add_argument('--manifest', metavar='PATH',
-                        help='bench_manifest.json, to name ids outside the contract')
+                        help='bench_manifest.json: names ids outside the contract and '
+                             'carries each entry\'s own noisePct, when it states one')
     parser.add_argument('--only', nargs='+', metavar='ID',
                         help='compare only these metric ids (a run narrowed by '
                              '-Group or -Suite); the rest are not compared')
@@ -595,9 +680,17 @@ def parse_arguments(argv):
                         help='repetitions (distinct files) of a metric each side '
                              'needs (default 1)')
     parser.add_argument('--fail-on-noise', type=float, default=DEFAULT_FAIL_ON_NOISE,
-                        metavar='PCT', help='spread or between-repetition spread above '
-                                            'which a run is noise (default %g)'
+                        metavar='PCT', help='default noise budget, in percent, for the '
+                                            'ids whose manifest entry states no noisePct: '
+                                            'how far the gated statistic may move between '
+                                            'repetitions (default %g)'
                                             % DEFAULT_FAIL_ON_NOISE)
+    parser.add_argument('--max-ungateable-pct', type=float,
+                        default=DEFAULT_UNGATEABLE_PCT, metavar='PCT',
+                        help='share of the compared metrics that may be ungateable '
+                             'before the run fails on its own noise (default %g): one '
+                             'flaky metric must not block a verdict, a systemic noise '
+                             'problem must fail loudly' % DEFAULT_UNGATEABLE_PCT)
     parser.add_argument('--json', metavar='OUT', help='write the comparison as JSON')
     parser.add_argument('--markdown', metavar='OUT', help='write the table as Markdown')
     arguments = parser.parse_args(argv)
@@ -607,26 +700,9 @@ def parse_arguments(argv):
         parser.error('--min-repetitions must be at least 1')
     if arguments.fail_on_noise < 0:
         parser.error('--fail-on-noise must not be negative')
+    if not 0 <= arguments.max_ungateable_pct <= 100:
+        parser.error('--max-ungateable-pct must be between 0 and 100')
     return arguments
-
-
-def read_manifest_ids(path):
-    try:
-        with open(path, 'r', encoding='utf-8') as handle:
-            manifest = json.load(handle)
-    except OSError as error:
-        raise InputError('%s: cannot read: %s' % (path, error))
-    except ValueError as error:
-        raise InputError('%s: not JSON: %s' % (path, error))
-    if not isinstance(manifest, dict) or manifest.get('schema') != MANIFEST_SCHEMA:
-        raise InputError('%s: schema %r is not %s'
-                         % (path, manifest.get('schema') if isinstance(manifest, dict) else None,
-                            MANIFEST_SCHEMA))
-    ids = []
-    for group in manifest.get('groups') or []:
-        for area in group.get('areas') or []:
-            ids.extend(area.get('metrics') or [])
-    return ids
 
 
 def write_text(path, lines):
@@ -666,8 +742,12 @@ def new_row(impl, ident, metric, verdict, note):
         'baselineHitchesPer1000': None, 'currentHitchesPer1000': None,
         'hitchTolerancePer1000': None,
         'hitchSamples': None,
+        'noiseBudgetPct': metric['noisePct'],
+        'stability': metric['stability'],
+        'baselineStability': metric['stability'],
+        'currentStability': metric['stability'],
         'repetitions': metric['repetitions'],
-        'reasons': [], 'gates': [], 'tradeOffs': [], 'notes': [note],
+        'reasons': [], 'ungateable': [], 'gates': [], 'tradeOffs': [], 'notes': [note],
         'verdict': verdict,
     }
 
@@ -679,10 +759,21 @@ def main(argv):
         current_files = collect_paths(arguments.current)
         baseline_metrics = read_side(baseline_files)
         current_metrics = read_side(current_files)
-        manifest_ids = read_manifest_ids(arguments.manifest) if arguments.manifest else None
-    except InputError as error:
+        manifest_ids = None
+        manifest_noise = {}
+        if arguments.manifest:
+            contract = read_manifest_contract(arguments.manifest)
+            manifest_ids = contract['ordered']
+            manifest_noise = {ident: where['noisePct']
+                              for ident, where in contract['expected'].items()
+                              if where['noisePct'] is not None}
+    except (InputError, CoverageInputError) as error:
         sys.stderr.write('bench_compare: %s\n' % error)
         return 2
+
+    def noise_budget(ident):
+        """The entry's own budget from the manifest, else the tool's default."""
+        return manifest_noise.get(ident, arguments.fail_on_noise)
 
     impls = sorted({impl for (impl, _) in baseline_metrics} |
                    {impl for (impl, _) in current_metrics})
@@ -706,10 +797,11 @@ def main(argv):
             if allowed is not None and ident not in allowed:
                 excluded.add(ident)
                 continue
+            budget = noise_budget(ident)
             rows.append(compare_metric(
                 impl, ident,
-                combine(baseline_metrics[(impl, ident)]),
-                combine(current_metrics[(impl, ident)]),
+                combine(baseline_metrics[(impl, ident)], budget),
+                combine(current_metrics[(impl, ident)], budget),
                 arguments,
                 {'baseline': side_reasons['baseline'].get(impl, []),
                  'current': side_reasons['current'].get(impl, [])}))
@@ -717,14 +809,18 @@ def main(argv):
             if allowed is not None and ident not in allowed:
                 excluded.add(ident)
                 continue
-            rows.append(new_row(impl, ident, combine(current_metrics[(impl, ident)]),
+            rows.append(new_row(impl, ident,
+                                combine(current_metrics[(impl, ident)],
+                                        noise_budget(ident)),
                                 VERDICT_NEW,
                                 'no baseline: nothing to compare this id against'))
         for ident in sorted(baseline_ids - current_ids):
             if allowed is not None and ident not in allowed:
                 excluded.add(ident)
                 continue
-            rows.append(new_row(impl, ident, combine(baseline_metrics[(impl, ident)]),
+            rows.append(new_row(impl, ident,
+                                combine(baseline_metrics[(impl, ident)],
+                                        noise_budget(ident)),
                                 VERDICT_MISSING,
                                 'the current run did not record this metric: either a '
                                 'coverage gap or a dead benchmark'))
@@ -745,6 +841,7 @@ def main(argv):
     regressions = counts[VERDICT_REGRESSION]
     missing = counts[VERDICT_MISSING]
     unusable = counts[VERDICT_UNUSABLE]
+    ungateable = counts[VERDICT_UNGATEABLE]
 
     print('baseline: %d file(s), %s' % (len(baseline_files), ', '.join(impls)))
     print('current:  %d file(s), %s' % (len(current_files), ', '.join(impls)))
@@ -793,6 +890,24 @@ def main(argv):
             affected = causes[reason]
             sections.append('  %s  (%d metric(s), e.g. %s)'
                             % (reason, len(affected), affected[0]))
+    ungateable_rows = [row for row in rows if row['verdict'] == VERDICT_UNGATEABLE]
+    compared = counts[VERDICT_OK] + regressions + ungateable
+    share = (100.0 * ungateable / compared) if compared else 0.0
+    too_ungateable = share > arguments.max_ungateable_pct
+    if ungateable_rows:
+        # Not a failure by itself: one flaky metric must not block a verdict. The
+        # share is what decides, and the section names every id so the metric can
+        # be redesigned or given a budget from a measurement.
+        sections.append('ungateable (%d of %d compared, %s%%, threshold %s%%): the '
+                        'statistic the gate reads does not repeat, so a difference in it '
+                        'would not be a verdict'
+                        % (ungateable, compared, format_share(share),
+                           format_share(arguments.max_ungateable_pct)))
+        for row in ungateable_rows:
+            sections.append('  %s %s  (noise budget %s%%)'
+                            % (row['impl'], row['id'], format_number(row['noiseBudgetPct'])))
+            for reason in row['ungateable']:
+                sections.append('    %s' % reason)
     missing_rows = [row for row in rows if row['verdict'] == VERDICT_MISSING]
     if missing_rows:
         sections.append('missing from the current run (%d): the id is in the baseline and '
@@ -806,23 +921,49 @@ def main(argv):
             print(line)
 
     print('')
-    print('summary: %d compared, %d regression(s), %d unusable, %d new, %d missing'
-          % (counts[VERDICT_OK] + regressions, regressions, unusable,
+    print('summary: %d row(s): %d compared, %d regression(s), %d ungateable (%s%% of '
+          'compared, threshold %s%%), %d unusable, %d new, %d missing'
+          % (len(rows), compared, regressions, ungateable, format_share(share),
+             format_share(arguments.max_ungateable_pct), unusable,
              counts[VERDICT_NEW], missing))
     if regressions:
         print('regressions: %s' % ', '.join(
             '%s %s [%s]' % (row['impl'], row['id'], ', '.join(row['gates']))
             for row in rows if row['verdict'] == VERDICT_REGRESSION))
     failures = []
-    if unusable:
-        # Both are reported: unusable data must not hide a regression either.
-        failures.append('%d metric(s) unusable' % unusable)
     if regressions:
         failures.append('%d regression(s)' % regressions)
     if missing:
         failures.append('%d metric(s) missing from the current run' % missing)
     if failures:
+        # A regression is a verdict, so it is the outcome whatever else the run
+        # holds; the other two are named beside it, never instead of it.
         print('verdict: FAIL (%s)' % '; '.join(failures))
+        if unusable:
+            print('  besides: %d metric(s) unusable and not compared (exit 2 on their '
+                  'own)' % unusable)
+        if too_ungateable:
+            print('  besides: %s%% of the compared metrics are ungateable, above the %s%% '
+                  'threshold' % (format_share(share),
+                                 format_share(arguments.max_ungateable_pct)))
+    elif unusable:
+        print('verdict: UNUSABLE (%d metric(s) cannot be compared: another GPU, driver, '
+              'processor, build or commit, or a changed policy, supports no verdict)'
+              % unusable)
+        if too_ungateable:
+            print('  besides: %s%% of the compared metrics are ungateable, above the %s%% '
+                  'threshold' % (format_share(share),
+                                 format_share(arguments.max_ungateable_pct)))
+    elif too_ungateable:
+        print('verdict: UNGATEABLE (%d of %d compared metric(s) ungateable, %s%% > %s%%: a '
+              'systemic noise problem, not one flaky metric)'
+              % (ungateable, compared, format_share(share),
+                 format_share(arguments.max_ungateable_pct)))
+    elif ungateable:
+        print('verdict: PASS (no regression outside the tolerances; %d of %d compared '
+              'metric(s) ungateable, %s%% within the %s%% threshold)'
+              % (ungateable, compared, format_share(share),
+                 format_share(arguments.max_ungateable_pct)))
     else:
         print('verdict: PASS (no regression outside the tolerances)')
 
@@ -837,9 +978,13 @@ def main(argv):
         'excludedByOnly': len(excluded),
         'toleranceScale': arguments.tol_scale,
         'failOnNoise': arguments.fail_on_noise,
+        'maxUngateablePct': arguments.max_ungateable_pct,
+        'ungateablePct': share,
         'minRepetitions': arguments.min_repetitions,
         'counts': counts,
-        'verdict': 'fail' if (regressions or missing or unusable) else 'pass',
+        'verdict': ('fail' if failures else
+                    'unusable' if unusable else
+                    'ungateable' if too_ungateable else 'pass'),
         'rows': rows,
         'topWorst': [{'impl': row['impl'], 'id': row['id'], 'verdict': row['verdict'],
                       'baseline': row['baseline'], 'current': row['current'],
@@ -860,10 +1005,15 @@ def main(argv):
             return 2
         print('json:     %s' % arguments.json)
 
+    # 1 a regression, 2 data that support no verdict at all, 3 a run whose metrics
+    # are too noisy to gate as a set. That order is the order of what a reader has
+    # to act on: a regression, then a broken recording, then a broken measurement.
+    if failures:
+        return 1
     if unusable:
         return 2
-    if regressions or missing:
-        return 1
+    if too_ungateable:
+        return 3
     return 0
 
 

@@ -45,30 +45,85 @@ The DXUP run is the same with DXUP's DLLs copied in, another `--out` and
 
 | tool | what it does | exit codes |
 |---|---|---|
-| `bench_coverage.py --manifest bench_manifest.json --results FILE...` | every required platform must have every metric id the manifest names; prints each missing one under its area and flags too few samples, a spread above the budget, or a metric that measured nothing | 0 covered, 1 incomplete, 2 usage or unreadable input |
-| `bench_compare.py --baseline PATH... --current PATH...` | compares per implementation and metric under each metric's policy, combines repetitions, refuses to guess | 0 no regression, 1 a regression or a missing metric, 2 unusable data or usage error |
+| `bench_coverage.py --manifest bench_manifest.json --results FILE...` | every required platform must have every metric id the manifest names; prints each missing one under its area, flags a thin or empty metric, and names the ids whose gated statistic did not repeat | 0 covered, 1 incomplete, 2 usage or unreadable input |
+| `bench_compare.py --baseline PATH... --current PATH...` | compares per implementation and metric under each metric's policy, combines repetitions, refuses to guess | 0 no regression (ungateable metrics within the threshold), 1 a regression or a missing metric, 2 unusable data or usage error, 3 too many metrics ungateable |
 | `run_benchmarks.ps1` | stages, runs, then calls both and reports their verdicts | 0 every verdict passed, 1 a verdict failed, 2 aborted |
 
-`--strict` turns coverage findings into a failure. `--only ID...` restricts the
-comparison to named ids; the script passes it for a `-Group`/`-Suite` run and
+`--strict` turns coverage data faults into a failure: too few samples, a missing
+`count` or `median`, a metric that measured nothing. A statistic that did not
+repeat is not one of those, and never fails coverage. `--only ID...` restricts
+the comparison to named ids; the script passes it for a `-Group`/`-Suite` run and
 prints how many ids it left out. `--markdown` writes the table, `--json` either
 report. A PATH is a `.jsonl` file or a directory searched for `*.jsonl`.
 
-The comparison refuses data that cannot support a verdict: a metric that measured
-0 or not a finite number, a spread or between-repetition spread above
-`--fail-on-noise` (10% by default; coverage now uses the same 10% it used to call
-20%), fewer repetitions than `--min-repetitions` (the script passes `-Repeat`),
-another vendor or device id, another driver, a `d3d9.dll` that went from DXUP's to
-Windows' own, a release baseline against a debug build, another commit, a changed
-metric policy, a side that mixes GPUs. That is the 2: another machine, another
-build or a busy minute is not a verdict. The four `--allow-*` switches exist for
-the deliberate case only.
+## Verdicts
 
-For frame metrics (`frames: true`) the 1% low is gated like the median, and the
-hitch count per thousand has a tolerance of two samples' worth,
-`max(1, 2000/count)`: a rate moves in steps of `1000/count`, so one outlier must
-not read as a regression. The table carries both spreads, `spread %` inside a
-repetition and `between %` across them.
+Four outcomes, kept apart so the gate stays worth reading.
+
+| outcome | exit | meaning |
+|---|---|---|
+| PASS | 0 | no regression outside the tolerances; any metric that could not be gated is named, within the noise threshold below |
+| FAIL | 1 | a regression was found, or a metric the baseline has is missing from the current run |
+| UNUSABLE | 2 | the data support no verdict at all: another GPU, driver, processor, build or commit, a changed metric policy, a side that mixes GPUs, a metric that measured 0 or nothing finite |
+| UNGATEABLE | 3 | no regression, but more than `--max-ungateable-pct` of the compared metrics could not be gated |
+
+The order matters when a run holds several at once: a regression is a verdict, so
+it is the outcome whatever else the file contains, and the other two are reported
+beside it.
+
+The metric policy - direction, tolerance, floor, whether it is a frame series -
+is recorded in every result line and compared: a change since the baseline is
+unusable data, and there is no override for it. The hardware, driver, processor,
+build and commit gates each have an `--allow-*` switch for the deliberate case
+only; exit 2 means another machine, another build or a busy minute, which is not
+a verdict.
+
+An ungateable metric on its own is reported and does not fail the run: one flaky
+metric must not train people to ignore the gate. The share is what fails.
+`--max-ungateable-pct` defaults to 25 because a full run holds some forty ids per
+implementation: a quarter of them can be unmeasurable before the table stops
+meaning anything, and the ordinary one or two stay a pass. A run above it is a
+systemic noise problem and fails loudly as UNGATEABLE.
+
+## Noise: judge the statistic, not the distribution
+
+A metric is gateable when the statistic the comparison reads from it repeats, not
+when its distribution is narrow. `spreadPct` is the standard deviation of the
+sample set over its mean: a bimodal frame series - exactly what the hitch suites
+measure - makes it large by construction while every frame of it repeats. What is
+gated, and so what has to repeat, is:
+
+- the **median**, for a per-call metric (`frames: false`);
+- the **1% low** and the **hitch rate**, for a frame series (`frames: true`).
+
+With two or more repetitions the judgement is the agreement of those statistics
+between the repetitions (their deviation from their median, as a share of it, or
+in per-1000 steps for a hitch rate). With one repetition the median falls back to
+its within-run spread, and the 1% low and the hitch rate have nothing recorded to
+be judged on, so the metric is reported as ungateable instead of being passed or
+clamped to a number.
+
+The budget is 10% for an entry that does not state one. An entry that is
+legitimately more variable says so in `bench_manifest.json`:
+
+```json
+{ "id": "hitch.streaming", "metrics": ["hitch.streaming.frame_ms"], "noisePct": 15 }
+```
+
+Both tools honour it. Set the number from a re-measurement on the reference
+machine, never to make a run pass.
+
+A hitch rate is held to its own quantisation, `max(1, 2000/count)` per 1000
+samples rather than a percentage: the rate moves in steps of `1000/count`, so one
+ordinary outlier must not read as a regression, and a share of a near-zero count
+is meaningless.
+
+The table carries `spread %` (inside one repetition: the distribution's width),
+`between %` (the median across repetitions) and `noise`, which is the statistic the
+gate reads against its budget - `median 1.2/10`, `1% low 0.4/10`, `hitch 3.3/6.7`.
+The first two are percentages, a hitch reading is per 1000 samples. The frame
+metrics of the table also gate the 1% low like the median, and their hitch count
+per thousand has the tolerance above: one outlier must not read as a regression.
 
 ## Baselines
 
