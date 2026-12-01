@@ -46,6 +46,7 @@ namespace Dxup.Tests
             DiagnosticsChecks();
             CrashReports();
             OptiScalerFiles();
+            OptiScalerIniEdit();
             Console.WriteLine(s_failed == 0 ? "All passed" : s_failed + " failed");
             return s_failed == 0 ? 0 : 1;
         }
@@ -951,6 +952,42 @@ namespace Dxup.Tests
         // not back up OptiScaler's own files; removal puts the game's file
         // back and takes the folders it made. Once from a .zip, once from a
         // .7z (Windows' tar, where it can write 7z).
+        // OptiScaler.ini edited in place: by section (keys of the same name in
+        // several sections), comments and spacing kept, missing keys and
+        // sections added, "auto" for keys not set.
+        static void OptiScalerIniEdit()
+        {
+            string text = "[FrameGen]\r\n; Enabled\r\nEnabled = auto\r\nFGInput=auto ; comment\r\n\r\n[CAS]\r\nEnabled = false\r\n\r\n[Menu]\r\nShortcutKey = 0x2D\r\n";
+            var ini = OptiScalerIni.Parse(text);
+            Check(ini.Get("FrameGen", "Enabled") == "auto" && ini.Get("CAS", "Enabled") == "false" && ini.Get("FrameGen", "FGInput") == "auto",
+                "OptiScaler.ini: values by section");
+            Check(ini.Get("XeFG", "InterpolationCount") == "auto", "OptiScaler.ini: a missing key reads as auto");
+            ini.Set("FrameGen", "Enabled", "true");
+            ini.Set("FrameGen", "FGInput", "fsrfg");
+            ini.Set("CAS", "Enabled", "true");
+            ini.Set("Menu", "Scale", "1.5");
+            ini.Set("XeFG", "InterpolationCount", "2");
+            string saved = ini.ToString();
+            Check(saved.Contains("; Enabled\r\nEnabled = true\r\nFGInput=fsrfg\r\n") && saved.Contains("[CAS]\r\nEnabled = true\r\n"),
+                "OptiScaler.ini: values set in place, comments and spacing kept");
+            Check(saved.Contains("ShortcutKey = 0x2D\r\nScale = 1.5\r\n") && saved.EndsWith("[XeFG]\r\nInterpolationCount = 2\r\n"),
+                "OptiScaler.ini: missing keys and sections added");
+            var again = OptiScalerIni.Parse(saved);
+            Check(again.Get("FrameGen", "Enabled") == "true" && again.Get("CAS", "Enabled") == "true" && again.Get("XeFG", "InterpolationCount") == "2",
+                "OptiScaler.ini: read back");
+            string dir = Path.Combine(Path.GetTempPath(), "dxup_ini_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                again.Save(dir);
+                again.Set("Menu", "ShowFps", "true");
+                again.Save(dir);
+                Check(OptiScalerIni.Load(dir).Get("Menu", "ShowFps") == "true" && !File.Exists(Path.Combine(dir, "OptiScaler.ini.dxup-tmp")),
+                    "OptiScaler.ini: saved and replaced");
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
         static void OptiScalerFiles()
         {
             string root = Path.Combine(Path.GetTempPath(), "dxup_opti_test");
