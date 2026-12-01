@@ -6,6 +6,7 @@
 #include "d3d12_backend_context.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cstring>
 
 #ifdef _WIN32
@@ -1114,9 +1115,35 @@ namespace dxup::d3d12 {
     frame.jitterY = jitter[1] * request.jitterScale[1];
     frame.sharpness = request.sharpness;
     frame.frameTimeMs = frameTimeMs;
+    if (request.cameraNear > 0.0f && request.cameraFar > request.cameraNear && request.cameraFovY > 0.0f) {
+      frame.cameraNear = request.cameraNear;
+      frame.cameraFar = request.cameraFar;
+      frame.fovY = request.cameraFovY;
+    }
     frame.reset = m_upscalerReset;
     const bool evaluated = m_upscaler->evaluate(m_cmdList.raw(), frame);
     m_upscalerReset = false;
+    // dxgi.frameGeneration: the same inputs for the frames generated
+    // between this one and the next.
+    if (evaluated && m_frameGeneration) {
+      framegen::PrepareData data;
+      data.depth = frame.depth;
+      data.motion = frame.motion;
+      data.renderWidth = renderWidth;
+      data.renderHeight = renderHeight;
+      data.jitterX = frame.jitterX;
+      data.jitterY = frame.jitterY;
+      data.frameTimeMs = frameTimeMs;
+      data.cameraNear = frame.cameraNear;
+      data.cameraFar = frame.cameraFar;
+      data.fovY = frame.fovY;
+      data.depthInverted = request.depthInverted;
+      // A known far plane says whether depth goes on for ever; else as the upscaler takes it.
+      data.depthInfinite = request.cameraFar > 0.0f ? request.cameraFar >= FLT_MAX : request.depthInverted;
+      data.hdr = request.hdr;
+      data.reset = frame.reset;
+      m_frameGeneration->prepare(m_device->getDevice(), m_cmdList.raw(), data);
+    }
 
     // The motion textures back to unordered access for the next frame's
     // pass, and the upscaler's writes of the output ordered before what

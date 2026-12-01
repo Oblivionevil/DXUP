@@ -2209,6 +2209,9 @@ namespace dxup {
           std::memset(request.clipRows, 0, sizeof(request.clipRows));
           request.clipRows[0] = request.clipRows[5] = request.clipRows[10] = request.clipRows[15] = 1.0f;
         }
+        // Near, far and field of view for the upscaler (and frame generation).
+        if (!current.empty())
+          taa_inject::cameraValues(current, camera.offset, camera.layout, request.cameraNear, request.cameraFar, request.cameraFovY);
         ready->store(static_cast<d3d12::D3D12BackendContext*>(backend)->runInjectedUpscaler(colorImage, request),
           std::memory_order_relaxed);
       });

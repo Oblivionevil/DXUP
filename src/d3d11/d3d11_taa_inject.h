@@ -35,6 +35,7 @@
 #include "../util/util_paths.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -109,6 +110,57 @@ namespace dxup {
         m[i] = layout ? a[(i % 4) * 4 + i / 4] : a[i];
       }
       return true;
+    }
+
+    // The camera's near and far plane and vertical field of view (radians)
+    // from its view-projection matrix (pos * M), for upscalers and frame
+    // generation: a perspective projection times a rigid view, so the clip
+    // z column is A times the w column (view distance) plus B, and depth =
+    // A + B / distance; 0 and 1 of depth give the planes, whichever way
+    // round (reversed depth), one of them infinitely far when A is 0 or 1
+    // (far is then FLT_MAX). The y column over the w column is the
+    // projection's y scale. False for anything else (orthographic, sheared).
+    inline bool cameraValues(const float m[16], float& nearZ, float& farZ, float& fovY) {
+      auto column = [&](int k, double out[4]) { for (int i = 0; i < 4; i++) out[i] = m[i * 4 + k]; };
+      double y[4], z[4], w[4];
+      column(1, y);
+      column(2, z);
+      column(3, w);
+      const double ww = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+      const double zz = z[0] * z[0] + z[1] * z[1] + z[2] * z[2];
+      if (!(ww > 1e-12))
+        return false;
+      const double a = (z[0] * w[0] + z[1] * w[1] + z[2] * w[2]) / ww;
+      const double b = z[3] - a * w[3];
+      // z is a multiple of w in its direction part (or nearly 0: infinite reversed).
+      double off = 0.0;
+      for (int i = 0; i < 3; i++)
+        off += (z[i] - a * w[i]) * (z[i] - a * w[i]);
+      if (off > 1e-4 * (std::max)(zz, ww * 1e-6) || std::fabs(b) < 1e-12)
+        return false;
+      // The distances where depth is 0 and 1 (not positive: infinitely far).
+      const double atZero = std::fabs(a) > 1e-7 ? -b / a : -1.0;
+      const double atOne = std::fabs(1.0 - a) > 1e-7 ? b / (1.0 - a) : -1.0;
+      const double lo = atZero > 0.0 && (atOne <= 0.0 || atZero < atOne) ? atZero : atOne;
+      const double hi = lo == atZero ? atOne : atZero;
+      if (!(lo > 0.0) || !std::isfinite(lo))
+        return false;
+      const double yScale = std::sqrt((y[0] * y[0] + y[1] * y[1] + y[2] * y[2]) / ww);
+      if (!(yScale > 1e-3))
+        return false;
+      const double fov = 2.0 * std::atan(1.0 / yScale);
+      if (!(fov > 0.01 && fov < 3.1))
+        return false;
+      nearZ = float(lo);
+      farZ = hi > lo && std::isfinite(hi) && hi < 1e30 ? float(hi) : FLT_MAX;
+      fovY = float(fov);
+      return true;
+    }
+
+    inline bool cameraValues(const std::vector<uint8_t>& bytes, uint32_t offset, uint32_t layout,
+                             float& nearZ, float& farZ, float& fovY) {
+      float m[16];
+      return matrixAt(bytes, offset, layout, m) && cameraValues(m, nearZ, farZ, fovY);
     }
 
     // ClipToPrevClip rows for the motion pass: current inverse times previous.

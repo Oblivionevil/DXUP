@@ -40,8 +40,13 @@ namespace dxup::upscale {
           error = "amd_fidelityfx_upscaler_dx12.dll not found";
           return false;
         }
-        const std::wstring path = m_info.runtimeDir + L"\\amd_fidelityfx_loader_dx12.dll";
-        m_module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        // The loader, or the same under its older name (OptiScaler brings it so).
+        for (const wchar_t* name : { L"\\amd_fidelityfx_loader_dx12.dll", L"\\amd_fidelityfx_dx12.dll" }) {
+          const std::wstring path = m_info.runtimeDir + name;
+          m_module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+          if (m_module)
+            break;
+        }
         if (!m_module) {
           error = "amd_fidelityfx_loader_dx12.dll not found";
           return false;

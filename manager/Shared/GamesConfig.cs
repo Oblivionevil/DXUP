@@ -26,6 +26,7 @@ namespace Dxup.Shared
         public string Upscaler = "off";  // off, dlss, fsr, xess: in place of the game's TAA
         public bool UpscalerAuto;        // find the game's TAA pass without a profile
         public bool UpscalerInject;      // DXUP's own temporal anti-aliasing for games without TAA
+        public bool FrameGeneration;     // dxgi.frameGeneration = fsr: AMD FSR frame generation from the upscaler's inputs
         public bool SpatialUpscale;      // scale a back buffer smaller than the window up at Present
         public double? RenderScale;      // percent of the asked back buffer size (33-99.99), null = all
         public float? SdrGamma;          // gamma of an SDR picture while Windows runs the monitor in HDR; null = Windows' sRGB curve
@@ -105,6 +106,7 @@ namespace Dxup.Shared
                     return true;
                 case "d3d11.upscalerauto": UpscalerAuto = ParseBool(value) ?? false; return true;
                 case "d3d11.upscalerinject": UpscalerInject = ParseBool(value) ?? false; return true;
+                case "dxgi.framegeneration": FrameGeneration = value.Trim().ToLowerInvariant() == "fsr"; return true;
                 case "dxgi.upscale": SpatialUpscale = value.Trim().Equals("spatial", StringComparison.OrdinalIgnoreCase); return true;
                 case "dxgi.adapter":
                     string adapter = value.Trim().ToLowerInvariant();
@@ -204,6 +206,7 @@ namespace Dxup.Shared
             if (Upscaler != "off") yield return Entry("d3d11.upscaler", Upscaler);
             if (UpscalerAuto) yield return Entry("d3d11.upscalerAuto", "true");
             if (UpscalerInject) yield return Entry("d3d11.upscalerInject", "true");
+            if (FrameGeneration) yield return Entry("dxgi.frameGeneration", "fsr");
             if (SpatialUpscale) yield return Entry("dxgi.upscale", "spatial");
             if (RenderScale.HasValue && RenderScale.Value < 100)
                 yield return Entry("dxgi.renderScale", (RenderScale.Value / 100.0).ToString("0.######", CultureInfo.InvariantCulture));
@@ -293,7 +296,7 @@ namespace Dxup.Shared
             Entry("dxgi.syncInterval", "-1"), Entry("dxgi.maxFrameLatency", "-1"), Entry("dxgi.lowLatency", "true"),
             Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "smooth"), Entry("d3d11.asyncShaders", "false"),
             Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "false"),
-            Entry("d3d11.upscalerInject", "false"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
+            Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
             Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
             Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),

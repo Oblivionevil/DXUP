@@ -41,7 +41,8 @@ if ($Upscalers) {
   $target = Join-Path $payload 'bin\upscalers'
   New-Item -ItemType Directory -Force -Path (Join-Path $target 'licenses') | Out-Null
   foreach ($file in 'dlss\bin\nvngx_dlss.dll', 'ffx\bin\amd_fidelityfx_loader_dx12.dll',
-                    'ffx\bin\amd_fidelityfx_upscaler_dx12.dll', 'xess\bin\libxess.dll') {
+                    'ffx\bin\amd_fidelityfx_upscaler_dx12.dll', 'ffx\bin\amd_fidelityfx_framegeneration_dx12.dll',
+                    'xess\bin\libxess.dll') {
     Copy-Item (Join-Path $Upscalers $file) $target
   }
   Copy-Item (Join-Path $Upscalers 'dlss\LICENSE.txt') (Join-Path $target 'licenses\NVIDIA-DLSS-LICENSE.txt')

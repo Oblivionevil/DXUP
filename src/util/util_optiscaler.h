@@ -49,5 +49,28 @@ namespace dxup {
     }
   }
 
+  // The folder of the OptiScaler.dll this process loaded, without a trailing
+  // separator, when it holds AMD's FidelityFX DLLs (OptiScaler brings them:
+  // amd_fidelityfx_dx12.dll, the loader, and the upscaler and frame
+  // generation DLLs). DXUP then calls FidelityFX through those: OptiScaler
+  // hooks them when they load and takes the calls as a game's FSR inputs.
+  // Empty without OptiScaler.
+  inline std::wstring optiScalerFfxFolder() {
+    HMODULE module = GetModuleHandleW(L"OptiScaler.dll");
+    if (!module)
+      return std::wstring();
+    std::wstring path(MAX_PATH, L'\0');
+    const DWORD length = GetModuleFileNameW(module, &path[0], static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size())
+      return std::wstring();
+    path.resize(length);
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+      return std::wstring();
+    path.resize(slash);
+    const DWORD attributes = GetFileAttributesW((path + L"\\amd_fidelityfx_upscaler_dx12.dll").c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY) ? path : std::wstring();
+  }
+
 }
 #endif

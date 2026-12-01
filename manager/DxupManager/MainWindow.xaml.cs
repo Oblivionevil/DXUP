@@ -40,10 +40,9 @@ namespace Dxup.Manager
                 ? Visibility.Collapsed : Visibility.Visible;
 
             FillOptions();
-            // The upscaler settings only with the upscalers' runtimes installed.
-            if (!Directory.Exists(Path.Combine(m_install.BinDir, "upscalers")))
-                foreach (UIElement element in new UIElement[] { UpscalerCaption, UpscalerBox, UpscalerHintText, UpscalerAutoBox, UpscalerInjectBox })
-                    element.Visibility = Visibility.Collapsed;
+            // The upscaler and frame generation settings stay visible without
+            // the upscalers' runtimes too: OptiScaler next to a game brings
+            // AMD's (the hint says so).
             GameList.ItemsSource = m_games;
             m_view = CollectionViewSource.GetDefaultView(m_games);
             // The other lines of games.cfg (comments, other sections) stay
@@ -93,6 +92,8 @@ namespace Dxup.Manager
             SetOptions(UpscalerBox, plain,
                 new Option(Loc.T("OptOff"), "off"), new Option("NVIDIA DLSS", "dlss"), new Option("AMD FSR", "fsr"),
                 new Option("Intel XeSS", "xess"));
+            SetOptions(FrameGenBox, plain,
+                new Option(Loc.T("OptOff"), "off"), new Option("AMD FSR", "fsr"));
             SetOptions(VSyncBox, value => Loc.F("OptVSyncInterval", value),
                 new Option(Loc.T("OptGame"), null), new Option(Loc.T("OptOff"), 0), new Option(Loc.T("OptOn"), 1));
             SetOptions(FramesBox, plain,
@@ -416,6 +417,7 @@ namespace Dxup.Manager
             Select(SgssaaBox, settings.Sgssaa);
             Select(UpscalerBox, settings.Upscaler);
             UpscalerAutoBox.IsChecked = settings.UpscalerAuto;
+            Select(FrameGenBox, settings.FrameGeneration ? "fsr" : "off");
             UpscalerInjectBox.IsChecked = settings.UpscalerInject;
             SpatialBox.IsChecked = settings.SpatialUpscale;
             Select(RenderScaleBox, settings.RenderScale);
@@ -712,6 +714,8 @@ namespace Dxup.Manager
             ScopeBox.IsEnabled = force;
             UpscalerAutoBox.IsEnabled = (Value<string>(UpscalerBox) ?? "off") != "off";
             UpscalerInjectBox.IsEnabled = UpscalerAutoBox.IsEnabled;
+            // Frame generation takes the upscaler's inputs.
+            FrameGenBox.IsEnabled = UpscalerAutoBox.IsEnabled;
             // The sharpening of DXUP's upscale at Present.
             SharpnessSlider.IsEnabled = SpatialBox.IsChecked == true || (RenderScaleBox.SelectedItem as Option)?.Value != null;
         }
@@ -793,6 +797,7 @@ namespace Dxup.Manager
             settings.Sgssaa = Value<string>(SgssaaBox) ?? "off";
             settings.Upscaler = Value<string>(UpscalerBox) ?? "off";
             settings.UpscalerAuto = UpscalerAutoBox.IsChecked == true;
+            settings.FrameGeneration = Value<string>(FrameGenBox) == "fsr";
             settings.UpscalerInject = UpscalerInjectBox.IsChecked == true;
             settings.SpatialUpscale = SpatialBox.IsChecked == true;
             settings.RenderScale = (RenderScaleBox.SelectedItem as Option)?.Value as double?;

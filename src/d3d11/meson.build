@@ -34,6 +34,9 @@ dxgi_deps = [util_dep, directx_backend_dep]
 
 if enable_d3d12_backend
   dxgi_deps += [d3d12_backend_dep]
+  if is_windows
+    dxgi_deps += [framegen_dep]
+  endif
 endif
 
 dxgi_dll_kwargs = {
@@ -64,7 +67,7 @@ d3d11_deps = [util_dep, directx_backend_dep]
 if enable_d3d12_backend
   d3d11_deps += [d3d12_backend_dep]
   if is_windows
-    d3d11_deps += [upscale_dep]
+    d3d11_deps += [upscale_dep, framegen_dep]
   endif
 endif
 

@@ -49,6 +49,12 @@ namespace {
   std::unique_ptr<upscale::Upscaler> createUpscaler(const upscale::CreateInfo& info, std::string& error) {
     upscale::CreateInfo withRuntime = info;
     withRuntime.runtimeDir = upscalerRuntimeDir();
+    // With OptiScaler, FSR goes through its FidelityFX DLLs (its inputs).
+    if (info.kind == upscale::Kind::Fsr) {
+      const std::wstring opti = optiScalerFfxFolder();
+      if (!opti.empty())
+        withRuntime.runtimeDir = opti;
+    }
     return upscale::create(withRuntime, error);
   }
 

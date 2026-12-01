@@ -50,3 +50,24 @@ upscale_dep = declare_dependency(
   link_args  : upscale_link_args,
   compile_args : upscale_args,
 )
+
+# Frame generation (dxgi.frameGeneration): FidelityFX's frame generation swap
+# chain, made where the swap chain is (dxgi.dll, and d3d11.dll, which holds
+# the same factory code). Headers only from the SDK, no libraries.
+framegen_args = []
+framegen_inc = []
+if host_machine.cpu_family() == 'x86_64' and get_option('ffx_sdk') != ''
+  framegen_args += ['-DDXUP_HAVE_FFX']
+  framegen_inc += include_directories(get_option('ffx_sdk') / 'api' / 'include',
+                                      get_option('ffx_sdk') / 'framegeneration' / 'include')
+endif
+
+framegen_lib = static_library('dxup_framegen',
+  files(['framegen_fsr.cpp']),
+  cpp_args            : framegen_args,
+  dependencies        : [util_dep],
+  include_directories : framegen_inc + [include_directories('..')],
+  pic                 : true,
+)
+
+framegen_dep = declare_dependency(link_with : [framegen_lib])

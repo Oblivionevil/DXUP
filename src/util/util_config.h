@@ -47,6 +47,13 @@ namespace dxup {
   //                                  and AMD's RCAS sharpening) instead of by
   //                                  the system's bilinear stretch
   //   dxgi.upscaleSharpness = 0.2    its sharpening (0 turns it off)
+  //   dxgi.frameGeneration = fsr     AMD FSR frame generation (FidelityFX
+  //                                  API): a frame generated between every
+  //                                  two, from the inputs DXUP gives the
+  //                                  upscaler (d3d11.upscaler with a profile,
+  //                                  upscalerAuto or upscalerInject); with
+  //                                  OptiScaler.dll next to the game, it
+  //                                  takes these calls (its FG output)
   //   dxgi.sharpen = 0.5             AMD FidelityFX RCAS sharpening of every
   //                                  frame at Present, at the game's own size
   //                                  (0-1, 0 off: default); not for HDR
@@ -201,6 +208,9 @@ namespace dxup {
     float    renderScale      = 1.0f;
     // dxgi.sharpen: RCAS at Present at the game's size (0: off).
     float    sharpen          = 0.0f;
+    // dxgi.frameGeneration = fsr: FidelityFX frame generation from the
+    // upscaler's inputs (framegen.h).
+    bool     frameGeneration  = false;
     // dxgi.sdrGamma: the gamma an SDR game's picture is shown with while the
     // monitor runs in HDR (0: the sRGB curve, as Windows maps it).
     float    sdrGamma         = 0.0f;

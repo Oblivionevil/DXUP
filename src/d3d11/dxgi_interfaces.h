@@ -29,6 +29,8 @@
 #include "../util/com_ptr.h"
 #include "../util/util_config.h"
 #include "../util/util_topmost.h"
+#include "../util/util_optiscaler.h"
+#include "../upscale/framegen.h"
 #include "../util/util_gpu_spoof.h"
 #include "../d3d12/d3d12_fps_overlay.h"
 #include "d3d11_glitch_detect.h"
@@ -106,6 +108,21 @@ namespace dxup {
        || riid == __uuidof(IDXGIFactory7)) {
         *ppvObject = static_cast<IDXGIFactory7*>(this);
         AddRef();
+        return S_OK;
+      }
+
+      // OptiScaler unwraps factories as Streamline's proxies (this IID gives
+      // the object behind one) and hooks the methods of what it gets. With
+      // Windows' factory it hooks the swap chains DXUP makes for its
+      // Direct3D 12 queue, as for a Direct3D 12 game (its menu, its frame
+      // generation), and leaves the application's Direct3D 11 swap chains
+      // alone (on those its Direct3D 11 menu and frame generation ran a
+      // second time). Only while OptiScaler is loaded.
+      static const GUID kStreamlineBaseInterface =
+        { 0xadec44e2, 0x61f0, 0x45c3, { 0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff } };
+      if (riid == kStreamlineBaseInterface && m_realFactory && GetModuleHandleW(L"OptiScaler.dll")) {
+        *ppvObject = m_realFactory.Get();
+        m_realFactory->AddRef();
         return S_OK;
       }
 
@@ -871,6 +888,16 @@ namespace dxup {
       noteWindowSize();
     }
 
+    // dxgi.frameGeneration: before the buffers are made (no direct back
+    // buffer then); the backend context hands it every upscaled frame.
+    void setFrameGeneration(std::shared_ptr<framegen::FrameGeneration> frameGeneration) {
+      m_frameGeneration = frameGeneration;
+      if (IBackendContext* ctx = backendContext())
+        ctx->executeOnBackend([frameGeneration](IBackendContext* backend) {
+          static_cast<d3d12::D3D12BackendContext*>(backend)->setFrameGeneration(frameGeneration);
+        });
+    }
+
     // See disableGhostingForFullscreenWindow: when the swap chain is made or
     // resized, and every 128 presents (a window made full screen without
     // ResizeBuffers).
@@ -895,6 +922,19 @@ namespace dxup {
     }
 
     ~DXGISwapChain() {
+      // Frame generation stops first (generated frames in flight finish):
+      // the backend context lets go of it, and its context goes before the
+      // swap chain, its own swap chain context after (framegen.h).
+      if (m_frameGeneration) {
+        // The presents still queued on the worker go first: they use it.
+        if (IBackendContext* ctx = backendContext()) {
+          ctx->executeOnBackend([](IBackendContext* backend) {
+            static_cast<d3d12::D3D12BackendContext*>(backend)->setFrameGeneration(nullptr);
+          });
+          ctx->synchronize();
+        }
+        m_frameGeneration->shutdown();
+      }
       detachDirectBackBuffer();
       // The back buffer images are not retired through the backend: let the
       // GPU finish with them before they go.
@@ -906,6 +946,8 @@ namespace dxup {
       m_proxyRenderTarget.Reset();
       m_backBufferTextures.clear();
       if (m_latencyWaitable) CloseHandle(m_latencyWaitable);
+      m_realSwapChain.Reset();
+      m_frameGeneration.reset();
       if (m_immediateContext) m_immediateContext->Release();
       if (m_commandQueue) m_commandQueue->Release();
       if (m_factory) m_factory->Release();
@@ -932,6 +974,18 @@ namespace dxup {
         AddRef();
         return S_OK;
       }
+
+      // OptiScaler wraps the swap chain an application gets from
+      // D3D11CreateDeviceAndSwapChain unless it is its own wrapper already.
+      // DXUP's real swap chain is (it hooks Windows' factory, see
+      // DXGIFactory::QueryInterface): asked for that wrapper, the application's
+      // swap chain names it, and OptiScaler's menu and frame generation stay
+      // on the real one (a second wrapper of the application's ran its menu
+      // twice a frame). Only while OptiScaler is loaded.
+      static const GUID kOptiScalerWrappedSwapChain =
+        { 0x3af622a3, 0x82d0, 0x49cd, { 0x99, 0x4f, 0xcc, 0xe0, 0x51, 0x22, 0xc2, 0x22 } };
+      if (riid == kOptiScalerWrappedSwapChain && m_realSwapChain && GetModuleHandleW(L"OptiScaler.dll"))
+        return m_realSwapChain->QueryInterface(riid, ppvObject);
 
       *ppvObject = nullptr;
       logMessage(LogLevel::Debug, "DXGISwapChain::QueryInterface unsupported riid=%s",
@@ -1554,6 +1608,8 @@ namespace dxup {
     D3D11Device*                 m_d3d11Device;
     DXGIFactory*                 m_factory;
     ComPtr<IDXGISwapChain3>      m_realSwapChain;
+    // dxgi.frameGeneration: the real swap chain is FidelityFX's (framegen.h).
+    std::shared_ptr<framegen::FrameGeneration> m_frameGeneration;
     ID3D12CommandQueue*          m_commandQueue;
     D3D11ImmediateContext*       m_immediateContext = nullptr;
     std::vector<ComPtr<IUnknown>> m_backBufferTextures;
@@ -2003,7 +2059,7 @@ namespace dxup {
     // of the Storm drew 0.11 ms a frame slower into the real buffers than
     // into the proxy with its copy at Present.)
     bool createDirectBackBuffer(UINT bufferCount) {
-      if (!UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f || !m_appFlipModel
+      if (!UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f || m_frameGeneration || !m_appFlipModel
        || m_appUnorderedAccess || m_appWidth || m_appSampleDesc.Count > 1 || bufferCount < 2 || !fetchDirectBuffers(bufferCount))
         return false;
       const D3D12_RESOURCE_DESC real = m_directBuffers[0]->GetDesc();
@@ -2244,6 +2300,9 @@ namespace dxup {
       }
       if (dxupFpsOverlayEnabled() && m_proxyBackendImage && presentImage)
         m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backendContext), presentImage);
+      // dxgi.frameGeneration: this frame's settings before its Present.
+      if (m_frameGeneration)
+        m_frameGeneration->beforePresent();
 
       backendContext->presentImage(presentImage);
       backendContext->suspendPredication(false);
@@ -2701,6 +2760,59 @@ namespace dxup {
     return S_OK;
   }
 
+  // The folder with FidelityFX's frame generation runtime: OptiScaler's
+  // (its DLLs, which it hooks), DXUP's dxup_upscalers, the installation's
+  // bin\upscalers, or the DLL's own folder.
+  inline std::wstring frameGenerationRuntimeDir() {
+    auto isFile = [](const std::wstring& path) {
+      const DWORD attributes = GetFileAttributesW(path.c_str());
+      return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    const wchar_t* runtime = L"\\amd_fidelityfx_framegeneration_dx12.dll";
+    const std::wstring opti = optiScalerFfxFolder();
+    if (!opti.empty() && isFile(opti + runtime))
+      return opti;
+    std::wstring folder = dxupSiblingPathW(L"dxup_upscalers");
+    if (isFile(folder + runtime))
+      return folder;
+    const std::wstring install = dxupInstallFolder();
+    if (!install.empty() && isFile(install + L"\\bin\\upscalers" + runtime))
+      return install + L"\\bin\\upscalers";
+    folder = dxupModuleFolderW();
+    if (!folder.empty())
+      folder.pop_back();
+    return folder;
+  }
+
+  // The real swap chain for DXUP's queue: through FidelityFX frame generation
+  // with dxgi.frameGeneration (frameGeneration set), else plainly.
+  inline HRESULT createBackendSwapChain(IDXGIFactory4* backendFactory,
+      ID3D12CommandQueue* queue, HWND window, DXGI_SWAP_CHAIN_DESC1* desc,
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, IDXGIOutput* restrictToOutput,
+      ComPtr<IDXGISwapChain1>& swapChain, std::shared_ptr<framegen::FrameGeneration>& frameGeneration) {
+    if (UserOverrides::get().frameGeneration && !restrictToOutput) {
+      DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen = {};
+      if (fullscreenDesc)
+        fullscreen = *fullscreenDesc;
+      const std::wstring dir = frameGenerationRuntimeDir();
+      std::string error;
+      // FidelityFX makes the plain swap chain through Windows' factory that
+      // made the device (OptiScaler, when loaded, has hooked its methods; see
+      // DXGIFactory::QueryInterface).
+      frameGeneration = framegen::createSwapChain(dir, backendFactory, queue, window, desc,
+        fullscreenDesc ? &fullscreen : nullptr, swapChain.ReleaseAndGetAddressOf(), error);
+      if (frameGeneration) {
+        logMessage(LogLevel::Warn, "frame generation: FidelityFX swap chain %ux%u fmt %u from %ls%s", desc->Width, desc->Height,
+          static_cast<unsigned>(desc->Format), dir.c_str(), GetModuleHandleW(L"OptiScaler.dll") ? " (OptiScaler loaded)" : "");
+        return S_OK;
+      }
+      swapChain.Reset();
+      logMessage(LogLevel::Warn, "frame generation: not available (%s), plain swap chain", error.c_str());
+    }
+    return backendFactory->CreateSwapChainForHwnd(queue, window, desc, fullscreenDesc, restrictToOutput,
+      swapChain.ReleaseAndGetAddressOf());
+  }
+
   inline HRESULT getDxgiSwapChainDeviceAndQueue(
     IUnknown*             pDevice,
     D3D11Device**         ppOurDevice,
@@ -2781,7 +2893,8 @@ namespace dxup {
     DXGI_USAGE              appUsage,
     UINT                    appBufferCount,
     UINT                    appWidth = 0,
-    UINT                    appHeight = 0) {
+    UINT                    appHeight = 0,
+    std::shared_ptr<framegen::FrameGeneration> frameGeneration = nullptr) {
     if (!factory || !ourDevice || !ppSwapChain)
       return E_INVALIDARG;
 
@@ -2793,6 +2906,8 @@ namespace dxup {
       return hr;
 
     auto* wrappedSwapChain = new DXGISwapChain(ourDevice, factory, swapChain3, commandQueue);
+    if (frameGeneration)
+      wrappedSwapChain->setFrameGeneration(std::move(frameGeneration));
     wrappedSwapChain->setApplicationBufferDesc(appFormat, appSampleDesc);
     wrappedSwapChain->setApplicationSwapModel(appSwapEffect, appUsage, appBufferCount);
     wrappedSwapChain->setApplicationFlags(appFlags);
@@ -2870,13 +2985,9 @@ namespace dxup {
     fullscreenDesc.Scaling          = pDesc->BufferDesc.Scaling;
     fullscreenDesc.Windowed         = pDesc->Windowed;
     ComPtr<IDXGISwapChain1> swapChain1;
-    hr = factoryForSwapChain->CreateSwapChainForHwnd(
-      commandQueue,
-      pDesc->OutputWindow,
-      &desc1,
-      &fullscreenDesc,
-      nullptr,   // restrict to output
-      swapChain1.ReleaseAndGetAddressOf());
+    std::shared_ptr<framegen::FrameGeneration> frameGeneration;
+    hr = createBackendSwapChain(factoryForSwapChain, commandQueue, pDesc->OutputWindow, &desc1, &fullscreenDesc,
+      nullptr, swapChain1, frameGeneration);
 
     if (FAILED(hr)) {
       ourDevice->Release();
@@ -2890,7 +3001,7 @@ namespace dxup {
 
     hr = wrapDxgiSwapChain(this, ourDevice, swapChain1, commandQueue, reinterpret_cast<void**>(ppSwapChain), __uuidof(IDXGISwapChain),
       pDesc->BufferDesc.Format, pDesc->SampleDesc, pDesc->Flags, pDesc->SwapEffect, pDesc->BufferUsage, pDesc->BufferCount,
-      scaled ? appWidth : 0, scaled ? appHeight : 0);
+      scaled ? appWidth : 0, scaled ? appHeight : 0, std::move(frameGeneration));
     ourDevice->Release();
     return hr;
   }
@@ -2950,13 +3061,9 @@ namespace dxup {
       backendFactory, m_realFactory.Get(), factoryForSwapChain, commandQueue);
 
     ComPtr<IDXGISwapChain1> swapChain1;
-    hr = factoryForSwapChain->CreateSwapChainForHwnd(
-      commandQueue,
-      hWnd,
-      &fixedDesc,
-      pFullscreenDesc,
-      realOutputOf(pRestrictToOutput).Get(),
-      swapChain1.ReleaseAndGetAddressOf());
+    std::shared_ptr<framegen::FrameGeneration> frameGeneration;
+    hr = createBackendSwapChain(factoryForSwapChain, commandQueue, hWnd, &fixedDesc, pFullscreenDesc,
+      realOutputOf(pRestrictToOutput).Get(), swapChain1, frameGeneration);
     if (FAILED(hr)) {
       logMessage(LogLevel::Error, "DXGIFactory::CreateSwapChainForHwnd: real CreateSwapChainForHwnd failed hr=0x%08X", hr);
       ourDevice->Release();
@@ -2970,7 +3077,7 @@ namespace dxup {
 
     hr = wrapDxgiSwapChain(this, ourDevice, swapChain1, commandQueue, reinterpret_cast<void**>(ppSwapChain), __uuidof(IDXGISwapChain1),
       pDesc->Format, pDesc->SampleDesc, pDesc->Flags, pDesc->SwapEffect, pDesc->BufferUsage, pDesc->BufferCount,
-      scaled ? appWidth : 0, scaled ? appHeight : 0);
+      scaled ? appWidth : 0, scaled ? appHeight : 0, std::move(frameGeneration));
     ourDevice->Release();
     return hr;
   }

@@ -5,6 +5,7 @@
 #include "d3d12_gpu_profiler.h"
 #include "d3d12_command_recorder.h"
 #include "../upscale/upscaler.h"
+#include "../upscale/framegen.h"
 #include "../util/util_config.h"
 #include <future>
 #include <map>
@@ -112,6 +113,11 @@ namespace dxup::d3d12 {
     float               jitterValue[2] = {};
     bool                directClip = false;
     float               clipRows[16] = {};
+    // The camera's planes and vertical field of view (radians) when known
+    // (taa_inject::cameraValues); 0: the upscaler's defaults.
+    float               cameraNear = 0.0f;
+    float               cameraFar = 0.0f;
+    float               cameraFovY = 0.0f;
     // Scene color with values above 1, depth 1 at the near plane.
     bool                hdr = true;
     bool                depthInverted = true;
@@ -360,6 +366,11 @@ namespace dxup::d3d12 {
     // dxup.conf dxgi.upscale: src (single-sampled) scaled up to fill dst,
     // then sharpened (sharpness 0-1, 0 off); dst ends in COPY_DEST.
     bool scaleImage(IBackendImage* dst, IBackendImage* src, float sharpness);
+    // dxgi.frameGeneration: the swap chain's frame generation, which every
+    // upscaled frame hands its inputs to (null: none). On the worker.
+    void setFrameGeneration(std::shared_ptr<framegen::FrameGeneration> frameGeneration) {
+      m_frameGeneration = std::move(frameGeneration);
+    }
     // dxgi.sharpen: src drawn into dst (same size) through AMD's RCAS
     // (sharpness 0-1); false for HDR (float) sources, which it leaves to the
     // caller's copy. dst ends in COPY_DEST.
@@ -1314,6 +1325,7 @@ namespace dxup::d3d12 {
     // Upscaling (runUpscaler): the upscaler, the motion vector pass and the
     // motion and depth textures it writes at render resolution.
     std::unique_ptr<upscale::Upscaler> m_upscaler;
+    std::shared_ptr<framegen::FrameGeneration> m_frameGeneration;
     // Created on a thread of its own (FSR and XeSS compile their pipelines
     // for hundreds of milliseconds): the game's pass runs until it is there.
     // Not std::async: its threads take the game's default stack size.

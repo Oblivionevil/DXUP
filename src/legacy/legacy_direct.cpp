@@ -12,6 +12,7 @@
 #include "../util/util_exception_trace.h"
 #include "../util/util_paths.h"
 #include "../util/util_topmost.h"
+#include "../util/util_optiscaler.h"
 
 #include <algorithm>
 #include <array>
@@ -3084,6 +3085,9 @@ namespace dxup::legacy {
           std::memset(request.clipRows, 0, sizeof(request.clipRows));
           request.clipRows[0] = request.clipRows[5] = request.clipRows[10] = request.clipRows[15] = 1.0f;
         }
+        // Near, far and field of view for the upscaler (and frame generation).
+        if (!current.empty())
+          taa_inject::cameraValues(current, camera.offset, camera.layout, request.cameraNear, request.cameraFar, request.cameraFovY);
         ready->store(static_cast<d3d12::D3D12BackendContext*>(backend)->runInjectedUpscaler(colorImage, request),
           std::memory_order_relaxed);
       });
@@ -3917,6 +3921,12 @@ namespace dxup::legacy {
           : dxupSiblingPathW(L".");
       }
       withRuntime.runtimeDir = folder;
+      // With OptiScaler, FSR goes through its FidelityFX DLLs (its inputs).
+      if (info.kind == upscale::Kind::Fsr) {
+        const std::wstring opti = optiScalerFfxFolder();
+        if (!opti.empty())
+          withRuntime.runtimeDir = opti;
+      }
       return upscale::create(withRuntime, error);
     }
   }

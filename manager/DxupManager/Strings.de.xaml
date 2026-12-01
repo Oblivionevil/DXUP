@@ -66,6 +66,8 @@
   <sys:String x:Key="Upscaler">Upscaler statt TAA</sys:String>
   <sys:String x:Key="UpscalerHint">Ersetzt das temporale Anti-Aliasing des Spiels (eingebaut: Kena). Im Spiel TAA und eine Auflösungsskalierung unter 100 % einstellen. DLSS braucht eine NVIDIA RTX-Grafikkarte.</sys:String>
   <sys:String x:Key="UpscalerAuto">TAA-Pass anderer Spiele automatisch finden; ohne TAA eigene Kantenglättung (experimentell)</sys:String>
+  <sys:String x:Key="FrameGen">Frame Generation</sys:String>
+  <sys:String x:Key="FrameGenHint">AMD FSR Frame Generation erzeugt ein Bild zwischen je zwei, aus den Daten, die DXUP dem Upscaler gibt (dafür einen Upscaler wählen). Liegt OptiScaler.dll im Spielordner, bekommt OptiScaler Upscaler und Frame Generation und kann FSR 4, XeSS oder XeFG daraus machen (OptiScaler.ini: FGInput=fsrfg). Die AMD-Dateien kommen aus dem Setup mit Upscalern oder von OptiScaler.</sys:String>
   <sys:String x:Key="UpscalerInject">Eigene temporale Kantenglättung erzwingen (Spiele ohne TAA, experimentell)</sys:String>
   <sys:String x:Key="SpatialUpscale">Kleinere Spielauflösung selbst auf die Fenstergröße hochskalieren (randloses Fenster)</sys:String>
   <sys:String x:Key="Adapter">Grafikkarte</sys:String>

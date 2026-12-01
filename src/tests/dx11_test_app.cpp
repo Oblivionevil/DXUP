@@ -531,6 +531,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"glitch_report", &Dx11TestApp::testGlitchReport},
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
+        {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"async_shaders", &Dx11TestApp::testAsyncShaders},
         {"upscaler_replace", &Dx11TestApp::testUpscalerReplace},
         {"pipeline_precompile", &Dx11TestApp::testPipelinePrecompile},
@@ -11000,6 +11001,48 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
     // it (see runUpscalerInjectChild).
     bool testUpscalerInjectDetect(std::string& error) {
       return runChildWithConfig("d3d11.upscaler = fsr\nd3d11.upscalerInject = true\n", "--upscaler-inject-child", error);
+    }
+
+    // dxup.conf dxgi.frameGeneration = fsr with DXUP's own TAA (the turning
+    // camera of upscaler_inject_detect at 320x320: OptiScaler takes swap
+    // chains of 200 pixels or less for overlays): the swap chain comes from
+    // FidelityFX frame generation, every upscaled frame hands it its inputs,
+    // and frames are generated (the log counts them). 64-bit with the
+    // FidelityFX runtime in dxup_upscalers next to the DLLs.
+    bool testFrameGeneration(std::string& error) {
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string dir = path;
+      dir.resize(dir.find_last_of('\\') + 1);
+      if (!runsOnDxup() || sizeof(void*) != 8
+       || GetFileAttributesA((dir + "dxup_upscalers\\amd_fidelityfx_framegeneration_dx12.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = "SKIP: needs DXUP (64-bit) and the FidelityFX runtime in dxup_upscalers";
+        return false;
+      }
+      if (!runChildWithConfig("d3d11.upscaler = fsr\nd3d11.upscalerInject = true\ndxgi.frameGeneration = fsr\n",
+            "--upscaler-inject-child 320", error))
+        return false;
+      std::string log;
+      for (const char* name : { "logdxup_dxgi.log", "logdxup.log" }) {
+        if (FILE* file = _fsopen((dir + name).c_str(), "rb", _SH_DENYNO)) {
+          char chunk[4096];
+          for (size_t read; (read = std::fread(chunk, 1, sizeof(chunk), file)) > 0;)
+            log.append(chunk, read);
+          std::fclose(file);
+        }
+      }
+      const size_t at = log.find("frame generation: FidelityFX swap chain");
+      const size_t count = log.find(" frames generated");
+      unsigned long long generated = 0;
+      if (count != std::string::npos) {
+        const size_t start = log.rfind(": ", count);
+        generated = start != std::string::npos ? std::strtoull(log.c_str() + start + 2, nullptr, 10) : 0;
+      }
+      if (at == std::string::npos || generated < 100) {
+        error = at == std::string::npos ? "no frame generation swap chain" : "only " + std::to_string(generated) + " frames generated";
+        return false;
+      }
+      return true;
     }
 
     bool testUpscalerAutoDetect(std::string& error) {
@@ -25815,7 +25858,7 @@ void main(uint2 id : SV_DispatchThreadID) {
 
 namespace {
   // See testUpscalerInjectDetect. Returns 0 or the failed check.
-  int runUpscalerInjectChild() {
+  int runUpscalerInjectChild(UINT size = 128) {
     const bool dxup = runsOnDxup();
     char dllPath[MAX_PATH] = {};
     std::string profilePath;
@@ -25824,14 +25867,14 @@ namespace {
       profilePath = profilePath.substr(0, profilePath.find_last_of("\\/") + 1) + "dxup_upscaler_inject.txt";
       DeleteFileA(profilePath.c_str());
     }
-    const UINT size = 128;
     WNDCLASSA windowClass = {};
     windowClass.lpfnWndProc = DefWindowProcA;
     windowClass.hInstance = GetModuleHandleA(nullptr);
     windowClass.lpszClassName = "Dx11TestUpscalerInject";
     RegisterClassA(&windowClass);
     HWND window = CreateWindowExA(0, windowClass.lpszClassName, "upscaler inject", WS_OVERLAPPEDWINDOW,
-      CW_USEDEFAULT, CW_USEDEFAULT, 300, 300, nullptr, nullptr, windowClass.hInstance, nullptr);
+      CW_USEDEFAULT, CW_USEDEFAULT, int((std::max)(size + 100, 300u)), int((std::max)(size + 100, 300u)),
+      nullptr, nullptr, windowClass.hInstance, nullptr);
     if (!window)
       return 2;
     DXGI_SWAP_CHAIN_DESC scDesc = {};
@@ -27995,7 +28038,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--async-shaders-child") == 0)
     return runAsyncShadersChild();
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-inject-child") == 0)
-    return runUpscalerInjectChild();
+    return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)
     return runUpscalerAutoChild();
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)

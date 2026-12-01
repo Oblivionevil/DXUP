@@ -85,6 +85,7 @@ namespace Dxup.Tests
             game.Settings.SpoofVendor = "amd";
             game.Settings.SpatialSharpness = 0.5f;
             game.Settings.Sharpen = 0.65f;
+            game.Settings.FrameGeneration = true;
             game.Settings.CustomVendorId = GameSettings.ParseHex(" 0x10DE ");
             game.Settings.CustomDeviceId = "2684";
             game.Settings.CustomDeviceDesc = "NVIDIA GeForce RTX 4090";
@@ -119,6 +120,7 @@ namespace Dxup.Tests
                 "games.cfg keeps the settings");
             var more = back.Settings;
             Check(more.Sharpen == 0.65f && text.Contains("dxgi.sharpen = 0.65"), "games.cfg keeps the RCAS sharpening");
+            Check(more.FrameGeneration && text.Contains("dxgi.frameGeneration = fsr"), "games.cfg keeps frame generation");
             Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sharpen = 0\n")[0].Settings.Sharpen == null, "dxgi.sharpen 0 is off");
             Check(more.SpatialSharpness == 0.5f && more.CustomVendorId == "10de" && more.CustomDeviceId == "2684"
                && more.CustomDeviceDesc == "NVIDIA GeForce RTX 4090" && !more.DirectBackBuffer && more.FloatEmulation == "strict"

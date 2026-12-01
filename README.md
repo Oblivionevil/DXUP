@@ -118,6 +118,20 @@ early as it would load as `dxgi.dll`. With `dxup_info_log.txt` the log says
 "OptiScaler.dll loaded". OptiScaler is 64-bit only; 32-bit games do not
 load it. Install it under one name only.
 
+DXUP feeds OptiScaler as a Direct3D 12 game with AMD's FidelityFX API
+would: with an upscaler (`d3d11.upscaler = fsr` with the Kena profile,
+`d3d11.upscalerAuto` or `d3d11.upscalerInject`), the color, depth, motion
+vectors, jitter and camera (near, far, field of view) go through OptiScaler's
+FidelityFX DLLs, which it hooks, so its menu can put FSR 4, XeSS or DLSS in
+their place. With `dxgi.frameGeneration = fsr` DXUP makes the swap chain
+through FidelityFX frame generation and hands it the same inputs every
+frame; OptiScaler takes that as the game's FSR frame generation
+(`FGInput=fsrfg` in `OptiScaler.ini`) and can output FSR 4 frame generation
+or XeFG. Without OptiScaler the same works with AMD's own FSR upscaling and
+frame generation (the setup with upscalers brings AMD's DLLs). The
+interface the game draws after the scene is generated with the frames (no
+HUD-less image yet).
+
 ## Status and known issues
 
 - DXUP is tested on one PC with an NVIDIA GeForce RTX 5090. Other NVIDIA,
