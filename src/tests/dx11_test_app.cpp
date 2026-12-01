@@ -10694,8 +10694,9 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
       if (!runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = ctrl+alt+shift+f12\n", "--topmost-child", error))
         return false;
       // F12 alone, which Windows does not register (DXUP watches the key), and
-      // the focus guard (hidden windows: it never takes the focus here).
-      if (!runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = f12\ndxgi.alwaysOnTopFocus = true\n", "--topmost-child", error)) {
+      // the focus guard (hidden windows: it never takes the focus here) and the
+      // key locks (they only act while the game has the foreground).
+      if (!runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = f12\ndxgi.alwaysOnTopFocus = true\ndxgi.disableWinKey = true\ndxgi.disableAltTab = true\n", "--topmost-child", error)) {
         error = "with f12: " + error;
         return false;
       }

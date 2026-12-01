@@ -65,6 +65,11 @@ namespace dxup {
   //   dxgi.alwaysOnTopFocus = true   with alwaysOnTop: the game takes the
   //                                  keyboard focus back whenever another
   //                                  program gets it (the hotkey turns both off)
+  //   dxgi.disableWinKey = true      the Windows key (and Ctrl+Esc) does nothing
+  //                                  while the game is in the foreground
+  //   dxgi.disableAltTab = true      Alt+Tab and Alt+Esc do nothing while the
+  //                                  game is in the foreground (the always on
+  //                                  top hotkey turns both off and on, too)
   //   dxgi.directBackBuffer = false  the application draws into a copy of
   //                                  the back buffer that DXUP copies at
   //                                  Present (default: into the real buffer)
@@ -251,6 +256,10 @@ namespace dxup {
     std::string alwaysOnTopHotkey = "ctrl+alt+t";
     // dxgi.alwaysOnTopFocus: on top and in the foreground, with the focus.
     bool     alwaysOnTopFocus = false;
+    // dxgi.disableWinKey / dxgi.disableAltTab: a low-level keyboard hook of
+    // DXUP swallows these keys while the game has the foreground.
+    bool     disableWinKey    = false;
+    bool     disableAltTab    = false;
     // The GPU DXUP renders on, whatever the application asks for: part of
     // its name in lower case ("intel", "uhd", "rtx 4070"), or "warp" for
     // Microsoft's software renderer (dxgi.adapter). Empty: the

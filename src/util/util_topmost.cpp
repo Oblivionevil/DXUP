@@ -37,8 +37,12 @@ namespace dxup {
     // Hotkey window and raise counter: the hotkey thread's only.
     HWND g_hotkeyWindow = nullptr;
     int g_raisesLeft = 0;
-    // dxgi.alwaysOnTopFocus (set before the thread starts).
+    // dxgi.alwaysOnTop, dxgi.alwaysOnTopFocus (with it), dxgi.disableWinKey
+    // and dxgi.disableAltTab (set before the hotkey thread starts).
+    bool g_onTop = false;
     bool g_takeFocus = false;
+    bool g_blockWinKey = false;
+    bool g_blockAltTab = false;
     // With it, the hotkey thread also checks the foreground 20 times a second:
     // a switch it was not told about (or one Windows let through before the
     // lock below took hold) is undone within 50 ms.
@@ -200,14 +204,50 @@ namespace dxup {
     void raiseWindows() {
       if (!g_hotkeyWindow || GetPropW(g_hotkeyWindow, kOffProp))
         return;
-      EnumWindows(placeProcessWindow, 2);
+      if (g_onTop)
+        EnumWindows(placeProcessWindow, 2);
       if (g_takeFocus)
         takeFocus();
     }
 
+    // dxgi.disableWinKey / dxgi.disableAltTab: swallows the Windows keys
+    // (and Ctrl+Esc, which opens the Start menu too), Alt+Tab and Alt+Esc
+    // while the game has the foreground and the hotkey has not turned it off.
+    // Runs on a thread of its own that does nothing else: Windows waits for a
+    // low-level hook before it passes any key on, so it must never wait for
+    // the game (as the hotkey thread does when it activates the window).
+    LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
+      if (code == HC_ACTION && !(g_hotkeyWindow && GetPropW(g_hotkeyWindow, kOffProp)) && gameIsForeground()) {
+        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const bool alt = (key->flags & LLKHF_ALTDOWN) != 0;
+        const bool winKey = key->vkCode == VK_LWIN || key->vkCode == VK_RWIN
+                         || (key->vkCode == VK_ESCAPE && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && !alt);
+        const bool altSwitch = alt && (key->vkCode == VK_TAB || key->vkCode == VK_ESCAPE);
+        if ((g_blockWinKey && winKey) || (g_blockAltTab && altSwitch))
+          return 1;
+      }
+      return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+
+    DWORD WINAPI keyboardThread(void*) {
+      const HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook,
+        thisModule(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT), 0);
+      if (!hook) {
+        logMessage(LogLevel::Warn, "keyboard: no low-level keyboard hook (error %lu)", GetLastError());
+        return 1;
+      }
+      logMessage(LogLevel::Info, "keyboard: %s%s%s blocked while the game has the foreground", g_blockWinKey ? "Windows key" : "",
+        g_blockWinKey && g_blockAltTab ? " and " : "", g_blockAltTab ? "Alt+Tab" : "");
+      MSG message;
+      while (GetMessageW(&message, nullptr, 0, 0) > 0)
+        DispatchMessageW(&message);
+      UnhookWindowsHookEx(hook);
+      return 0;
+    }
+
     // Another process's window came to the front (the game lost the focus).
     void CALLBACK foregroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-      if (!g_hotkeyWindow || GetPropW(g_hotkeyWindow, kOffProp))
+      if (!g_hotkeyWindow || GetPropW(g_hotkeyWindow, kOffProp) || !(g_onTop || g_takeFocus))
         return;
       raiseWindows();
       g_raisesLeft = kRaiseRepeats;
@@ -246,7 +286,8 @@ namespace dxup {
           RemovePropW(window, kOffProp);
         else
           SetPropW(window, kOffProp, reinterpret_cast<HANDLE>(1));
-        EnumWindows(placeProcessWindow, onTop ? 1 : 0);
+        if (g_onTop)
+          EnumWindows(placeProcessWindow, onTop ? 1 : 0);
         if (onTop && g_takeFocus)
           takeFocus();
         else if (!onTop && g_takeFocus)
@@ -293,6 +334,14 @@ namespace dxup {
         SetTimer(window, kGuardTimer, kGuardMilliseconds, nullptr);
         lockForeground();
       }
+      if (g_blockWinKey || g_blockAltTab) {
+        const HANDLE keyboard = CreateThread(nullptr, 64 * 1024, keyboardThread, nullptr, 0, nullptr);
+        if (keyboard) {
+          // Keys wait for the hook: it must not be slowed by the game's work.
+          SetThreadPriority(keyboard, THREAD_PRIORITY_HIGHEST);
+          CloseHandle(keyboard);
+        }
+      }
       // A key Windows does not register (F12 is reserved for debuggers,
       // other keys may be another program's hotkey) is watched instead: the
       // hotkey thread looks at the key's state 40 times a second. The game
@@ -326,7 +375,11 @@ namespace dxup {
       if (!window) {
         StartInfo info;
         std::memcpy(info.name, name, sizeof(name));
-        g_takeFocus = UserOverrides::get().alwaysOnTopFocus;
+        const UserOverrides& overrides = UserOverrides::get();
+        g_onTop = overrides.alwaysOnTop;
+        g_takeFocus = overrides.alwaysOnTop && overrides.alwaysOnTopFocus;
+        g_blockWinKey = overrides.disableWinKey;
+        g_blockAltTab = overrides.disableAltTab;
         if (!parseHotkey(hotkey.c_str(), info.modifiers, info.key) && hotkey != "off" && !hotkey.empty())
           logMessage(LogLevel::Warn, "always on top: hotkey \"%s\" not understood", hotkey.c_str());
         info.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -396,7 +449,7 @@ namespace dxup {
 
   void noteGameWindow(HWND window, bool windowed) {
     const UserOverrides& overrides = UserOverrides::get();
-    if (!overrides.alwaysOnTop || !window)
+    if (!(overrides.alwaysOnTop || overrides.disableWinKey || overrides.disableAltTab) || !window)
       return;
     // A child window (an editor's viewport) goes on top with its top-level window.
     const HWND root = GetAncestor(window, GA_ROOT);
@@ -404,7 +457,7 @@ namespace dxup {
       window = root;
     SetPropW(window, kWindowProp, reinterpret_cast<HANDLE>(1));
     const HWND hotkey = hotkeyWindow(overrides.alwaysOnTopHotkey);
-    if (windowed && !(hotkey && GetPropW(hotkey, kOffProp)))
+    if (overrides.alwaysOnTop && windowed && !(hotkey && GetPropW(hotkey, kOffProp)))
       placeWindow(window, true);
   }
 

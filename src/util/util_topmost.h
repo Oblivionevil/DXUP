@@ -24,6 +24,10 @@ namespace dxup {
   // lost the focus); with dxgi.alwaysOnTopFocus the game's window also takes
   // the focus back, other programs cannot take it while the game has it
   // (LockSetForegroundWindow), and the foreground is checked every 50 ms.
+  // dxgi.disableWinKey and dxgi.disableAltTab (also without always on top)
+  // swallow those keys while the game has the foreground, through a
+  // low-level keyboard hook on a thread of its own; the hotkey turns them
+  // off and on with the rest.
   void noteGameWindow(HWND window, bool windowed);
 
   // Parses "ctrl+alt+t" into RegisterHotKey's modifiers and virtual key.

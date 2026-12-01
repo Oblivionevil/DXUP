@@ -72,6 +72,8 @@ namespace Dxup.Tests
             game.Settings.ShaderPrecompile = false;
             game.Settings.AlwaysOnTop = true;
             game.Settings.AlwaysOnTopFocus = true;
+            game.Settings.DisableWinKey = true;
+            game.Settings.DisableAltTab = true;
             game.Settings.AlwaysOnTopHotkey = GameSettings.NormalizeHotkey("Shift + Strg + F12");
             game.Settings.Upscaler = "xess";
             game.Settings.UpscalerAuto = true;
@@ -120,6 +122,8 @@ namespace Dxup.Tests
                && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread && more.D3d9Direct && more.D3d8Direct && more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks
                && !more.BarrierHoisting && more.RelaxedUavBarriers == false && more.LazyTargets == true,
                 "games.cfg keeps the advanced and Direct3D 7-9 settings");
+            Check(more.DisableWinKey && more.DisableAltTab && text.Contains("dxgi.disableWinKey = true") && text.Contains("dxgi.disableAltTab = true"),
+                "games.cfg keeps the key locks");
             Check(more.AlwaysOnTop && more.AlwaysOnTopFocus && text.Contains("dxgi.alwaysOnTopFocus = true")
                && more.AlwaysOnTopHotkey == "ctrl+shift+f12" && text.Contains("dxgi.alwaysOnTop = true")
                && text.Contains("dxgi.alwaysOnTopHotkey = ctrl+shift+f12"), "games.cfg keeps always on top and its hotkey");

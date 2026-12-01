@@ -422,6 +422,8 @@ namespace Dxup.Manager
             Select(SdrGammaBox, settings.SdrGamma);
             AlwaysOnTopBox.IsChecked = settings.AlwaysOnTop;
             AlwaysOnTopFocusBox.IsChecked = settings.AlwaysOnTopFocus;
+            DisableWinKeyBox.IsChecked = settings.DisableWinKey;
+            DisableAltTabBox.IsChecked = settings.DisableAltTab;
             HotkeyBox.Text = settings.AlwaysOnTopHotkey ?? GameSettings.DefaultHotkey;
             if (!string.IsNullOrEmpty(settings.Adapter) && !((List<Option>)AdapterBox.ItemsSource).Exists(o => Equals(o.Value, settings.Adapter)))
                 AdapterBox.ItemsSource = AdapterOptions(settings.Adapter);
@@ -776,6 +778,8 @@ namespace Dxup.Manager
             settings.SdrGamma = (SdrGammaBox.SelectedItem as Option)?.Value as float?;
             settings.AlwaysOnTop = AlwaysOnTopBox.IsChecked == true;
             settings.AlwaysOnTopFocus = AlwaysOnTopFocusBox.IsChecked == true;
+            settings.DisableWinKey = DisableWinKeyBox.IsChecked == true;
+            settings.DisableAltTab = DisableAltTabBox.IsChecked == true;
             // A key DXUP would not understand keeps the one before.
             string hotkey = HotkeyBox.Text.Trim();
             if (hotkey.Length == 0 || GameSettings.NormalizeHotkey(hotkey) != null || hotkey.Equals(GameSettings.DefaultHotkey, StringComparison.OrdinalIgnoreCase))
