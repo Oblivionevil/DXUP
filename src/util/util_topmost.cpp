@@ -27,6 +27,16 @@ namespace dxup {
     // How often a key Windows does not register is looked at: a short tap
     // lasts about 50 ms or more.
     constexpr UINT kWatchMilliseconds = 25;
+    // After another program's window comes to the front, the game's windows
+    // go on top again, then three more times 100 ms apart: Explorer puts the
+    // taskbar (a topmost window too) back in front of a full screen window
+    // that lost the focus, a moment after the switch.
+    constexpr UINT_PTR kRaiseTimer = 2;
+    constexpr UINT kRaiseMilliseconds = 100;
+    constexpr int kRaiseRepeats = 3;
+    // Hotkey window and raise counter: the hotkey thread's only.
+    HWND g_hotkeyWindow = nullptr;
+    int g_raisesLeft = 0;
 
     // The key the hotkey thread watches when RegisterHotKey refused it
     // (written before the timer starts, read on that thread only).
@@ -69,15 +79,37 @@ namespace dxup {
       SetWindowPos(window, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, flags);
     }
 
+    // onTop: 0 off, 1 on, 2 on again for the windows that show.
     BOOL CALLBACK placeProcessWindow(HWND window, LPARAM onTop) {
       DWORD process = 0;
       GetWindowThreadProcessId(window, &process);
-      if (process == GetCurrentProcessId() && GetPropW(window, kWindowProp))
+      if (process == GetCurrentProcessId() && GetPropW(window, kWindowProp)
+       && (onTop != 2 || (IsWindowVisible(window) && !IsIconic(window))))
         placeWindow(window, onTop != 0);
       return TRUE;
     }
 
+    void raiseWindows() {
+      if (g_hotkeyWindow && !GetPropW(g_hotkeyWindow, kOffProp))
+        EnumWindows(placeProcessWindow, 2);
+    }
+
+    // Another process's window came to the front (the game lost the focus).
+    void CALLBACK foregroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+      if (!g_hotkeyWindow || GetPropW(g_hotkeyWindow, kOffProp))
+        return;
+      raiseWindows();
+      g_raisesLeft = kRaiseRepeats;
+      SetTimer(g_hotkeyWindow, kRaiseTimer, kRaiseMilliseconds, nullptr);
+    }
+
     LRESULT CALLBACK hotkeyWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+      if (message == WM_TIMER && wParam == kRaiseTimer) {
+        raiseWindows();
+        if (--g_raisesLeft <= 0)
+          KillTimer(window, kRaiseTimer);
+        return 0;
+      }
       if (message == WM_TIMER && wParam == kWatchTimer) {
         // Toggles once per press, when the combination goes down.
         const bool down = watchedKeyDown();
@@ -126,6 +158,13 @@ namespace dxup {
       SetEvent(info->ready);
       if (!window)
         return 1;
+      g_hotkeyWindow = window;
+      // Out of context: Windows tells this thread through its message loop,
+      // nothing is loaded into other processes. Switches inside the game's
+      // own process need nothing: the game's window comes to the front itself.
+      if (!SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, foregroundChanged, 0, 0,
+                           WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
+        logMessage(LogLevel::Warn, "always on top: no foreground notifications (error %lu)", GetLastError());
       // A key Windows does not register (F12 is reserved for debuggers,
       // other keys may be another program's hotkey) is watched instead: the
       // hotkey thread looks at the key's state 40 times a second. The game
