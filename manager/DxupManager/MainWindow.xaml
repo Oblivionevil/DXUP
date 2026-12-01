@@ -122,6 +122,7 @@
                     <Button x:Name="ToggleButton" Click="OnToggle" Style="{StaticResource AccentButton}" />
                     <Button x:Name="FixButton" Click="OnFix" Visibility="Collapsed" />
                     <Button Content="{DynamicResource OpenFolder}" Click="OnOpenFolder" />
+                    <Button x:Name="OptiScalerButton" Click="OnOptiScaler" />
                   </StackPanel>
                 </StackPanel>
               </DockPanel>

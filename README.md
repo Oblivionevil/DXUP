@@ -110,8 +110,13 @@ zip and in [`src/util/util_config.h`](src/util/util_config.h).
 
 ### OptiScaler
 
+DXUP Manager installs it with one button (**Install OptiScaler** next to a
+game): the newest release from GitHub or an archive you pick (.zip or .7z),
+as `OptiScaler.dll` in the game's folder; files of the game with the same
+names are backed up and come back when it is removed there again.
+
 [OptiScaler](https://github.com/optiscaler/OptiScaler) is usually installed
-as `dxgi.dll`, which is DXUP's. Rename it to **`OptiScaler.dll`** instead
+as `dxgi.dll`, which is DXUP's. By hand, rename it to **`OptiScaler.dll`** instead
 (a name it supports) and put it with its files next to the game's
 executable (or DXUP's DLLs): DXUP's DLLs load it when the game starts, as
 early as it would load as `dxgi.dll`. With `dxup_info_log.txt` the log says

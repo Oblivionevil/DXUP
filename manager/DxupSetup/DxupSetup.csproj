@@ -15,6 +15,9 @@
     <Page Include="..\Shared\Themes\*.xaml" Link="Themes\%(Filename)%(Extension)" />
     <Resource Include="..\Shared\dxup.ico" Link="dxup.ico" />
     <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
     <EmbeddedResource Include="$(PayloadDir)\**\*" LogicalName="payload/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

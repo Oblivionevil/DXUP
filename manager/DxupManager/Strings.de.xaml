@@ -66,6 +66,27 @@
   <sys:String x:Key="Upscaler">Upscaler statt TAA</sys:String>
   <sys:String x:Key="UpscalerHint">Ersetzt das temporale Anti-Aliasing des Spiels (eingebaut: Kena). Im Spiel TAA und eine Auflösungsskalierung unter 100 % einstellen. DLSS braucht eine NVIDIA RTX-Grafikkarte.</sys:String>
   <sys:String x:Key="UpscalerAuto">TAA-Pass anderer Spiele automatisch finden; ohne TAA eigene Kantenglättung (experimentell)</sys:String>
+  <sys:String x:Key="OptiInstall">OptiScaler installieren</sys:String>
+  <sys:String x:Key="OptiInstalled">OptiScaler {0}</sys:String>
+  <sys:String x:Key="OptiNoFolder">Der Ordner des Spiels ist nicht da.</sys:String>
+  <sys:String x:Key="Opti32Bit">OptiScaler gibt es nur für 64-Bit-Spiele.</sys:String>
+  <sys:String x:Key="OptiRunning">Das Spiel läuft. Bitte erst beenden.</sys:String>
+  <sys:String x:Key="OptiDialogTitle">OptiScaler installieren</sys:String>
+  <sys:String x:Key="OptiDialogText">OptiScaler kommt als OptiScaler.dll in den Ordner des Spiels. DXUP lädt es beim Spielstart und gibt ihm die Daten seines Upscalers und der Frame Generation (dafür in DXUP einen Upscaler wählen). OptiScalers Menü öffnet im Spiel die Einfg-Taste. Dateien des Spiels mit gleichem Namen werden gesichert und beim Entfernen zurückgelegt; eine vorhandene OptiScaler.ini bleibt.</sys:String>
+  <sys:String x:Key="OptiCurrent">Installiert: OptiScaler {0}</sys:String>
+  <sys:String x:Key="OptiNone">OptiScaler ist in diesem Spiel nicht installiert.</sys:String>
+  <sys:String x:Key="OptiLatest">Neueste Version herunterladen</sys:String>
+  <sys:String x:Key="OptiArchive">Archiv auswählen …</sys:String>
+  <sys:String x:Key="OptiArchiveFilter">OptiScaler-Archiv (*.zip, *.7z)</sys:String>
+  <sys:String x:Key="OptiRemove">Entfernen</sys:String>
+  <sys:String x:Key="OptiClose">Schließen</sys:String>
+  <sys:String x:Key="OptiSearching">Suche die neueste Version auf GitHub …</sys:String>
+  <sys:String x:Key="OptiDownloading">Lade {0} herunter …</sys:String>
+  <sys:String x:Key="OptiUnpacking">Entpacke und installiere …</sys:String>
+  <sys:String x:Key="OptiDone">OptiScaler {0} ist installiert ({1} Dateien).</sys:String>
+  <sys:String x:Key="OptiDoneHint">Für Upscaler und Frame Generation in DXUP einen Upscaler (z. B. AMD FSR, bei Spielen ohne TAA mit eigener Kantenglättung) und Frame Generation wählen; in OptiScaler.ini FGInput=fsrfg setzen, damit OptiScaler die Frame Generation übernimmt.</sys:String>
+  <sys:String x:Key="OptiRemoveConfirm">OptiScaler aus dem Ordner des Spiels entfernen? Gesicherte Dateien des Spiels kommen zurück.</sys:String>
+  <sys:String x:Key="OptiFailed">OptiScaler konnte nicht installiert werden: {0}</sys:String>
   <sys:String x:Key="FrameGen">Frame Generation</sys:String>
   <sys:String x:Key="FrameGenHint">AMD FSR Frame Generation erzeugt ein Bild zwischen je zwei, aus den Daten, die DXUP dem Upscaler gibt (dafür einen Upscaler wählen). Liegt OptiScaler.dll im Spielordner, bekommt OptiScaler Upscaler und Frame Generation und kann FSR 4, XeSS oder XeFG daraus machen (OptiScaler.ini: FGInput=fsrfg). Die AMD-Dateien kommen aus dem Setup mit Upscalern oder von OptiScaler.</sys:String>
   <sys:String x:Key="UpscalerInject">Eigene temporale Kantenglättung erzwingen (Spiele ohne TAA, experimentell)</sys:String>

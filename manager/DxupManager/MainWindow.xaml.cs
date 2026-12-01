@@ -383,6 +383,7 @@ namespace Dxup.Manager
             FixButton.Visibility = item.Known && (item.State == GameState.Outdated || item.State == GameState.Missing)
                 ? Visibility.Visible : Visibility.Collapsed;
             FixButton.Content = Loc.T(item.State == GameState.Outdated ? "Update" : "Repair");
+            ShowOptiScaler(entry);
             LoadSettings(entry.Settings);
             LegacySection.Visibility = item.UsesLegacy ? Visibility.Visible : Visibility.Collapsed;
             ShowLargeAddress(item);
@@ -980,6 +981,39 @@ namespace Dxup.Manager
             StatusText.Text = Loc.F("StatusUpdated", updated);
             if (errors.Length != 0)
                 Error(Loc.F("ErrInstall", errors.ToString()));
+        }
+
+        // ---- OptiScaler in a game's folder (OptiScalerInstaller) ----
+
+        void ShowOptiScaler(GameEntry entry)
+        {
+            string version = entry.ValidPath && Directory.Exists(entry.Dir) ? OptiScalerInstaller.InstalledVersion(entry.Dir) : null;
+            OptiScalerButton.Content = version != null ? Loc.F("OptiInstalled", version) : Loc.T("OptiInstall");
+        }
+
+        void OnOptiScaler(object sender, RoutedEventArgs e)
+        {
+            var item = Selected;
+            if (item == null)
+                return;
+            var entry = item.Entry;
+            if (!GameDeployer.FolderExists(entry))
+            {
+                Error(Loc.T("OptiNoFolder"));
+                return;
+            }
+            if (PeFile.Read(entry.ExePath)?.Is64Bit != true)
+            {
+                Error(Loc.T("Opti32Bit"));
+                return;
+            }
+            if (GameDeployer.IsRunning(entry))
+            {
+                Error(Loc.T("OptiRunning"));
+                return;
+            }
+            new OptiScalerWindow(this, entry.Dir).ShowDialog();
+            ShowOptiScaler(entry);
         }
 
         void OnOpenFolder(object sender, RoutedEventArgs e)

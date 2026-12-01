@@ -45,6 +45,7 @@ namespace Dxup.Tests
             ReplaceInUse();
             DiagnosticsChecks();
             CrashReports();
+            OptiScalerFiles();
             Console.WriteLine(s_failed == 0 ? "All passed" : s_failed + " failed");
             return s_failed == 0 ? 0 : 1;
         }
@@ -940,6 +941,74 @@ namespace Dxup.Tests
                     FreeLibrary(module);
                 DeleteTree(dir);
             }
+        }
+
+        // OptiScaler from a release archive (a folder in it holds OptiScaler.dll):
+        // the game's own file of the same name is kept as *.dxup-backup, the
+        // scripts and notes stay out, an update keeps the user's ini and does
+        // not back up OptiScaler's own files; removal puts the game's file
+        // back and takes the folders it made. Once from a .zip, once from a
+        // .7z (Windows' tar, where it can write 7z).
+        static void OptiScalerFiles()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "dxup_opti_test");
+            if (Directory.Exists(root))
+                Directory.Delete(root, true);
+            string pack = Path.Combine(root, "pack", "Optiscaler_9.9");
+            Directory.CreateDirectory(Path.Combine(pack, "D3D12_Optiscaler"));
+            File.WriteAllText(Path.Combine(pack, "OptiScaler.dll"), "opti");
+            File.WriteAllText(Path.Combine(pack, "OptiScaler.ini"), "[Upscalers]");
+            File.WriteAllText(Path.Combine(pack, "libxess.dll"), "opti xess");
+            File.WriteAllText(Path.Combine(pack, "D3D12_Optiscaler", "D3D12Core.dll"), "core");
+            File.WriteAllText(Path.Combine(pack, "setup_windows.bat"), "rem");
+            File.WriteAllText(Path.Combine(pack, "!! README_EXTRACT ALL FILES TO GAME FOLDER !!.txt"), "readme");
+            string zip = Path.Combine(root, "opti.zip");
+            ZipFile.CreateFromDirectory(Path.Combine(root, "pack"), zip);
+            string sevenZip = Path.Combine(root, "opti.7z");
+            var tar = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "tar.exe"), "--format 7zip -cf \"" + sevenZip + "\" -C \"" + Path.Combine(root, "pack") + "\" .")
+                { UseShellExecute = false, CreateNoWindow = true });
+            tar.WaitForExit();
+            var archives = new List<string> { zip };
+            if (tar.ExitCode == 0 && File.Exists(sevenZip))
+                archives.Add(sevenZip);
+            else
+                Console.WriteLine("[SKIP] OptiScaler .7z: this tar cannot write 7z");
+            foreach (string archive in archives)
+            {
+                string kind = Path.GetExtension(archive);
+                string game = Path.Combine(root, "game" + kind);
+                Directory.CreateDirectory(game);
+                File.WriteAllText(Path.Combine(game, "libxess.dll"), "game xess");
+                File.WriteAllText(Path.Combine(game, "dxgi.dll"), "dxup");
+                string source = OptiScalerInstaller.Extract(archive, Path.Combine(root, "x" + kind));
+                Check(Path.GetFileName(source) == "Optiscaler_9.9", "OptiScaler " + kind + ": the folder with OptiScaler.dll is found");
+                int count = OptiScalerInstaller.Install(source, game);
+                Check(count == 4 && File.ReadAllText(Path.Combine(game, "OptiScaler.dll")) == "opti"
+                   && File.Exists(Path.Combine(game, "D3D12_Optiscaler", "D3D12Core.dll"))
+                   && !File.Exists(Path.Combine(game, "setup_windows.bat")) && !Directory.EnumerateFiles(game, "!!*").Any()
+                   && File.ReadAllText(Path.Combine(game, "dxgi.dll")) == "dxup",
+                    "OptiScaler " + kind + ": its files in, scripts and notes out, DXUP's dxgi.dll untouched");
+                Check(File.ReadAllText(Path.Combine(game, "libxess.dll")) == "opti xess"
+                   && File.ReadAllText(Path.Combine(game, "libxess.dll" + GameDeployer.BackupSuffix)) == "game xess",
+                    "OptiScaler " + kind + ": the game's file of the same name is backed up");
+                // The user changes the ini; an update keeps it and the backup.
+                File.WriteAllText(Path.Combine(game, "OptiScaler.ini"), "user");
+                OptiScalerInstaller.Install(source, game);
+                Check(File.ReadAllText(Path.Combine(game, "OptiScaler.ini")) == "user"
+                   && File.ReadAllText(Path.Combine(game, "libxess.dll" + GameDeployer.BackupSuffix)) == "game xess",
+                    "OptiScaler " + kind + ": an update keeps the user's ini and the game's backup");
+                Check(OptiScalerInstaller.IsInstalled(game) && OptiScalerInstaller.InstalledVersion(game) != null,
+                    "OptiScaler " + kind + ": seen as installed");
+                OptiScalerInstaller.Remove(game);
+                Check(!File.Exists(Path.Combine(game, "OptiScaler.dll")) && !File.Exists(Path.Combine(game, "OptiScaler.ini"))
+                   && !Directory.Exists(Path.Combine(game, "D3D12_Optiscaler")) && !File.Exists(Path.Combine(game, OptiScalerInstaller.Manifest))
+                   && File.ReadAllText(Path.Combine(game, "libxess.dll")) == "game xess"
+                   && !File.Exists(Path.Combine(game, "libxess.dll" + GameDeployer.BackupSuffix))
+                   && File.ReadAllText(Path.Combine(game, "dxgi.dll")) == "dxup",
+                    "OptiScaler " + kind + ": removal puts the game's file back and leaves DXUP");
+            }
+            Directory.Delete(root, true);
         }
 
         static void CrashReports()
