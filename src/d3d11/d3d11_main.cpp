@@ -380,6 +380,14 @@ HRESULT WINAPI D3D11On12CreateDevice(
     NodeMask, ppDevice, ppImmediateContext, pChosenFeatureLevel);
 }
 
+// Calls into Windows' D3D11CreateDevice on this thread. A module that hooks
+// it and hands the call to "the" D3D11CreateDevice (OptiScaler hooks DXUP's
+// and Windows' and keeps one original: DXUP's) comes back into DXUP from
+// there: DXUP then makes its own device (D3D11CreateDevice) or fails
+// (createNativeDevice) instead of going round again until the stack runs
+// out (Trine 4 with OptiScaler crashed so).
+static thread_local int t_nativeCreateDepth = 0;
+
 // Without a Direct3D 12 device (a GPU without a Direct3D 12 driver, a
 // virtual machine) the game gets Windows' own Direct3D 11 device: it runs
 // as it would without DXUP. An adapter from DXUP's DXGI is handed over as
@@ -401,12 +409,18 @@ static HRESULT createNativeDevice(
     ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(sysD3D11, "D3D11CreateDevice")) : nullptr;
   if (!systemCreate)
     return E_FAIL;
+  if (t_nativeCreateDepth > 0) {
+    logMessage(LogLevel::Warn, "D3D11CreateDevice: %s, but Windows' Direct3D 11 leads back here (hooked): failed", why);
+    return E_FAIL;
+  }
   IDXGIAdapter* adapter = pAdapter;
   ComPtr<IDXGIAdapter2> real;
   if (pAdapter && SUCCEEDED(pAdapter->QueryInterface(IID_PPV_ARGS(&real))))
     adapter = real.Get();
+  ++t_nativeCreateDepth;
   const HRESULT hr = systemCreate(adapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels,
     SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
+  --t_nativeCreateDepth;
   logMessage(LogLevel::Warn, "D3D11CreateDevice: %s, Windows' Direct3D 11 instead (hr=0x%08x)",
     why, static_cast<unsigned>(hr));
   return hr;
@@ -495,7 +509,9 @@ HRESULT __stdcall D3D11CreateDevice(
   // and makes its swap chain with Windows' factory, which cannot take
   // DXUP's device (it crashed there). It gets Windows' Direct3D 11 device and
   // runs as it would without DXUP.
-  if (pAdapter && isWindowsDxgiAdapter(pAdapter))
+  // Back here from inside Windows' D3D11CreateDevice (see
+  // t_nativeCreateDepth): DXUP's device for the adapter's GPU.
+  if (pAdapter && t_nativeCreateDepth == 0 && isWindowsDxgiAdapter(pAdapter))
     return createNativeDevice(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels,
       SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext,
       "the adapter comes from Windows' DXGI, not DXUP's (the application loads Windows' dxgi.dll itself)");

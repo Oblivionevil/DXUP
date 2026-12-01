@@ -2790,7 +2790,16 @@ namespace dxup {
       ID3D12CommandQueue* queue, HWND window, DXGI_SWAP_CHAIN_DESC1* desc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, IDXGIOutput* restrictToOutput,
       ComPtr<IDXGISwapChain1>& swapChain, std::shared_ptr<framegen::FrameGeneration>& frameGeneration) {
-    if (UserOverrides::get().frameGeneration && !restrictToOutput) {
+    // Not for the small swap chains games make for a moment or on the side
+    // (Trine 4 makes a 2x2 one first): OptiScaler takes those for overlays
+    // and does not make them frame generation swap chains.
+    UINT width = desc->Width, height = desc->Height;
+    RECT client = {};
+    if ((!width || !height) && GetClientRect(window, &client)) {
+      width = width ? width : UINT(client.right - client.left);
+      height = height ? height : UINT(client.bottom - client.top);
+    }
+    if (UserOverrides::get().frameGeneration && !restrictToOutput && width > 200 && height > 200) {
       DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen = {};
       if (fullscreenDesc)
         fullscreen = *fullscreenDesc;
