@@ -1992,6 +1992,7 @@ namespace dxup {
           setInjectJitter(false);
         return;
       }
+      injectTrace("draw");
       auto* dsvView = static_cast<D3D11DepthStencilView*>(m_state.om.depthStencilView);
       auto* rtv = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[0]);
       // The frame without its interface: the back buffer before the first
@@ -2023,9 +2024,16 @@ namespace dxup {
         rtv ? rtv->GetResourceRaw() : nullptr, ds.DepthEnable != FALSE, greater);
       if (scene) {
         m_injectTaa->noteSceneDraw();
-        // Scene-depth draws after the upscaler (interface) are not jittered.
+        // Scene-depth draws after the upscaler (interface) are not jittered,
+        // except those testing for equal depth: they draw the scene's own
+        // geometry again (Trine 4's glow mask) and match the jittered depth
+        // only with the same jitter (else the test fails on part of the
+        // pixels, a different part each frame: flickering glow).
+        const bool equalDepth = ds.DepthFunc == D3D11_COMPARISON_EQUAL || ds.DepthFunc == D3D11_COMPARISON_LESS_EQUAL
+          || ds.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL;
         const bool jitter = (m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling())
-          && !m_injectTaa->inserted() && m_injectReady->load(std::memory_order_relaxed);
+          && (!m_injectTaa->inserted() || (equalDepth && !(rtv && isSwapChainView(rtv))))
+          && m_injectReady->load(std::memory_order_relaxed);
         if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
           setInjectJitter(jitter);
         if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())
@@ -2089,6 +2097,7 @@ namespace dxup {
     void injectObserveDispatch() {
       if (m_injectTaa->state() == InjectTaa::State::Failed)
         return;
+      injectTrace("dispatch");
       auto* cs = static_cast<D3D11ComputeShader*>(m_state.cs.shader);
       const uint64_t hash = cs && cs->GetBackendShader() ? cs->GetBackendShader()->getBytecodeHash() : 0;
       if (m_injectTaa->wantsColorReads() && readsResource(m_state.cs, m_injectTaa->color()))
@@ -2111,8 +2120,13 @@ namespace dxup {
       if (!m_state.rs.numViewports)
         return;
       float jitter[2] = {};
-      if (on)
+      if (on) {
+        // d3d11.upscalerJitterScale scales the shift too (the upscaler is
+        // told the same; 0 turns DXUP's jitter off for diagnostics).
         m_injectTaa->jitter(jitter);
+        jitter[0] *= m_overrides.upscalerJitterScale[0];
+        jitter[1] *= m_overrides.upscalerJitterScale[1];
+      }
       Viewport viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX];
       for (UINT i = 0; i < m_state.rs.numViewports; i++) {
         const auto& viewport = m_state.rs.viewports[i];
@@ -2162,7 +2176,111 @@ namespace dxup {
 
     // The upscaler (or, while calibrating, the camera measurement) on the
     // scene color as it is now.
+    // Diagnostics (dxup_inject_trace.txt next to the DLL): every draw and
+    // dispatch of one frame 600 frames after the upscaler started, with its
+    // targets and inputs, into dxup_inject_trace.log.
+    static std::string injectTraceResource(ID3D11Resource* resource) {
+      char text[96];
+      ComPtr<ID3D11Texture2D> texture;
+      if (resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        texture->GetDesc(&desc);
+        std::snprintf(text, sizeof(text), "%p:%ux%u/f%u", static_cast<void*>(resource), desc.Width, desc.Height, desc.Format);
+      } else {
+        std::snprintf(text, sizeof(text), "%p", static_cast<void*>(resource));
+      }
+      return text;
+    }
+
+    void injectTrace(const char* kind) {
+      if (m_injectTraceState == 0)
+        m_injectTraceState = dxupSiblingExists("dxup_inject_trace.txt") ? 1 : 3;
+      if (m_injectTraceState == 3 || !m_injectTaa)
+        return;
+      const uint64_t frame = m_injectTaa->frame();
+      if (m_injectTraceState == 1) {
+        if (m_injectTaa->state() == InjectTaa::State::Active && m_injectTaa->inserted()) {
+          m_injectTraceFrame = frame + 600;
+          m_injectTraceState = 2;
+        }
+        return;
+      }
+      if (frame < m_injectTraceFrame)
+        return;
+      if (frame > m_injectTraceFrame) {
+        if (m_injectTraceFile)
+          std::fclose(m_injectTraceFile);
+        m_injectTraceFile = nullptr;
+        m_injectTraceState = 3;
+        return;
+      }
+      if (!m_injectTraceFile) {
+        m_injectTraceFile = dxupOpenSibling("dxup_inject_trace.log", "w");
+        if (!m_injectTraceFile) {
+          m_injectTraceState = 3;
+          return;
+        }
+        std::fprintf(m_injectTraceFile, "frame %llu color %s depth %s\n", static_cast<unsigned long long>(frame),
+          injectTraceResource(m_injectTaa->color()).c_str(), injectTraceResource(m_injectTaa->depth()).c_str());
+      }
+      std::string line = std::to_string(m_injectTraceCalls++) + " " + kind;
+      const bool compute = kind[0] == 'd' && kind[1] == 'i';
+      if (kind[0] == 'U') {
+        line += m_injectTaa->inserted() ? " (inserted)" : "";
+      } else if (compute) {
+        auto* cs = static_cast<D3D11ComputeShader*>(m_state.cs.shader);
+        char hash[24];
+        std::snprintf(hash, sizeof(hash), " cs %016llx", static_cast<unsigned long long>(cs && cs->GetBackendShader() ? cs->GetBackendShader()->getBytecodeHash() : 0));
+        line += hash;
+        for (UINT slot = 0; slot < 8; slot++) {
+          if (m_state.cs.uavs[slot]) {
+            ComPtr<ID3D11Resource> resource;
+            m_state.cs.uavs[slot]->GetResource(resource.GetAddressOf());
+            line += " u" + std::to_string(slot) + "=" + injectTraceResource(resource.Get());
+          }
+        }
+      } else {
+        auto* ps = static_cast<D3D11PixelShader*>(m_state.ps.shader);
+        char hash[24];
+        std::snprintf(hash, sizeof(hash), " ps %016llx", static_cast<unsigned long long>(ps && ps->GetBackendShader() ? ps->GetBackendShader()->getBytecodeHash() : 0));
+        line += hash;
+        for (UINT rt = 0; rt < m_state.om.numRenderTargets; rt++) {
+          if (auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[rt]))
+            line += " rt" + std::to_string(rt) + "=" + (isSwapChainView(view) ? std::string("SWAP") : injectTraceResource(view->GetResourceRaw()));
+        }
+        if (auto* dsv = static_cast<D3D11DepthStencilView*>(m_state.om.depthStencilView)) {
+          D3D11_DEPTH_STENCIL_DESC ds = {};
+          ds.DepthEnable = TRUE;
+          ds.DepthFunc = D3D11_COMPARISON_LESS;
+          if (m_state.om.depthStencilState)
+            m_state.om.depthStencilState->GetDesc(&ds);
+          line += " ds=" + injectTraceResource(dsv->GetResourceRaw()) + (ds.DepthEnable ? "/test" + std::to_string(ds.DepthFunc) : std::string("/off"));
+        }
+        D3D11_BLEND_DESC blend = {};
+        if (m_state.om.blendState)
+          m_state.om.blendState->GetDesc(&blend);
+        if (blend.RenderTarget[0].BlendEnable)
+          line += " blend";
+        if (m_state.rs.numViewports) {
+          char viewport[64];
+          std::snprintf(viewport, sizeof(viewport), " vp %.0fx%.0f", m_state.rs.viewports[0].Width, m_state.rs.viewports[0].Height);
+          line += viewport;
+        }
+      }
+      const auto& stage = compute ? m_state.cs : m_state.ps;
+      for (UINT word = 0; word < 2; word++) {
+        for (uint64_t bits = stage.srvMask[word]; bits; bits &= bits - 1) {
+          const UINT slot = word * 64 + lowestSetBit(bits);
+          line += " t" + std::to_string(slot) + "=" + injectTraceResource(stage.srvResources[slot]);
+        }
+      }
+      line += m_injectTaa->inserted() ? " [after]" : "";
+      std::fprintf(m_injectTraceFile, "%s\n", line.c_str());
+      std::fflush(m_injectTraceFile);
+    }
+
     void runInjectedPass() {
+      injectTrace("UPSCALER");
       // The upscaler pass sets scissor rects of its own (the backend sets
       // ours again after it; sending them once more costs one command).
       invalidateSentScissors();
@@ -4481,6 +4599,10 @@ namespace dxup {
     // the viewports shifted by the jitter, and of which frame.
     std::unique_ptr<InjectTaa> m_injectTaa;
     bool     m_injectViewportJittered = false;
+    uint32_t m_injectTraceState = 0;   // 0 unchecked, 1 waiting, 2 armed, 3 off/done
+    uint64_t m_injectTraceFrame = 0;
+    uint64_t m_injectTraceCalls = 0;
+    FILE*    m_injectTraceFile = nullptr;
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
     uint64_t m_injectJitterFrame = 0;
     // The scissor rects last sent to the backend (see sendScissorRects).

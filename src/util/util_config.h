@@ -199,7 +199,8 @@ namespace dxup {
     uint32_t upscaler         = 0;
     float    upscalerSharpness = 0.0f;
     uint64_t upscalerShader   = 0;
-    // Multiplies the game's jitter (diagnostics: -1 flips an axis).
+    // Multiplies the game's jitter, or DXUP's own with upscalerInject (diagnostics:
+    // -1 flips an axis, 0 turns DXUP's jitter off).
     float    upscalerJitterScale[2] = { 1.0f, 1.0f };
     // The game's TAA pass found by its feedback (d3d11.upscalerAuto).
     bool     upscalerAuto     = false;
