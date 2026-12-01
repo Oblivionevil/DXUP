@@ -57,6 +57,11 @@ namespace dxup {
   //                                  the sRGB curve Windows assumes (darker
   //                                  shadows, as on an SDR monitor); "srgb"
   //                                  (default) leaves it to Windows
+  //   dxgi.alwaysOnTop = true        the game's window stays above all other
+  //                                  windows (windowed and borderless games)
+  //   dxgi.alwaysOnTopHotkey = ctrl+alt+t  turns that off and on again from any
+  //                                  program (ctrl, alt, shift, win plus a
+  //                                  letter, digit or f1-f24; "off": no key)
   //   dxgi.directBackBuffer = false  the application draws into a copy of
   //                                  the back buffer that DXUP copies at
   //                                  Present (default: into the real buffer)
@@ -236,6 +241,11 @@ namespace dxup {
     // Flip model applications draw into the real swap chain buffers, no
     // proxy copied at Present (dxgi.directBackBuffer).
     bool     directBackBuffer = true;
+    // dxgi.alwaysOnTop: DXUP keeps the window of each swap chain the game
+    // creates in windowed mode above the other windows; the global hotkey
+    // dxgi.alwaysOnTopHotkey turns that off and on (util_topmost.h).
+    bool     alwaysOnTop      = false;
+    std::string alwaysOnTopHotkey = "ctrl+alt+t";
     // The GPU DXUP renders on, whatever the application asks for: part of
     // its name in lower case ("intel", "uhd", "rtx 4070"), or "warp" for
     // Microsoft's software renderer (dxgi.adapter). Empty: the

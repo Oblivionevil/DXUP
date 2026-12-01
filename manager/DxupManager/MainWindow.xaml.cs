@@ -420,6 +420,8 @@ namespace Dxup.Manager
             SpatialBox.IsChecked = settings.SpatialUpscale;
             Select(RenderScaleBox, settings.RenderScale);
             Select(SdrGammaBox, settings.SdrGamma);
+            AlwaysOnTopBox.IsChecked = settings.AlwaysOnTop;
+            HotkeyBox.Text = settings.AlwaysOnTopHotkey ?? GameSettings.DefaultHotkey;
             if (!string.IsNullOrEmpty(settings.Adapter) && !((List<Option>)AdapterBox.ItemsSource).Exists(o => Equals(o.Value, settings.Adapter)))
                 AdapterBox.ItemsSource = AdapterOptions(settings.Adapter);
             Select(AdapterBox, settings.Adapter);
@@ -771,6 +773,11 @@ namespace Dxup.Manager
             settings.SpatialUpscale = SpatialBox.IsChecked == true;
             settings.RenderScale = (RenderScaleBox.SelectedItem as Option)?.Value as double?;
             settings.SdrGamma = (SdrGammaBox.SelectedItem as Option)?.Value as float?;
+            settings.AlwaysOnTop = AlwaysOnTopBox.IsChecked == true;
+            // A key DXUP would not understand keeps the one before.
+            string hotkey = HotkeyBox.Text.Trim();
+            if (hotkey.Length == 0 || GameSettings.NormalizeHotkey(hotkey) != null || hotkey.Equals(GameSettings.DefaultHotkey, StringComparison.OrdinalIgnoreCase))
+                settings.AlwaysOnTopHotkey = GameSettings.NormalizeHotkey(hotkey);
             settings.Adapter = Value<string>(AdapterBox);
             settings.SpoofVendor = Value<string>(SpoofBox);
             // Ids DXUP cannot read are left out (the box shows what is kept).
@@ -814,6 +821,7 @@ namespace Dxup.Manager
                 m_loading = false;
             }
             m_loading = true;
+            HotkeyBox.Text = settings.AlwaysOnTopHotkey ?? GameSettings.DefaultHotkey;
             VendorIdBox.Text = settings.CustomVendorId ?? "";
             DeviceIdBox.Text = settings.CustomDeviceId ?? "";
             DeviceDescBox.Text = settings.CustomDeviceDesc ?? "";

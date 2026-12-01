@@ -11,6 +11,7 @@
 #include "../upscale/upscaler.h"
 #include "../util/util_exception_trace.h"
 #include "../util/util_paths.h"
+#include "../util/util_topmost.h"
 
 #include <algorithm>
 #include <array>
@@ -4042,6 +4043,8 @@ namespace dxup::legacy {
     if (FAILED(hr))
       return hr;
     factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    // Direct3D 7-9 full screen is a window covering the monitor.
+    noteGameWindow(window, true);
     ComPtr<IDXGISwapChain3> real;
     hr = created.As(&real);
     if (FAILED(hr))

@@ -28,6 +28,7 @@
 #include "../d3d12/d3d12_backend_context.h"
 #include "../util/com_ptr.h"
 #include "../util/util_config.h"
+#include "../util/util_topmost.h"
 #include "../util/util_gpu_spoof.h"
 #include "../d3d12/d3d12_fps_overlay.h"
 #include "d3d11_glitch_detect.h"
@@ -2857,6 +2858,7 @@ namespace dxup {
     // Alt+Enter off in a window; what the application associated through
     // this factory goes to the one of the swap chain too.
     associateBackendFactory(factoryForSwapChain, pDesc->OutputWindow, pDesc->Windowed != FALSE);
+    noteGameWindow(pDesc->OutputWindow, pDesc->Windowed != FALSE);
 
     hr = wrapDxgiSwapChain(this, ourDevice, swapChain1, commandQueue, reinterpret_cast<void**>(ppSwapChain), __uuidof(IDXGISwapChain),
       pDesc->BufferDesc.Format, pDesc->SampleDesc, pDesc->Flags, pDesc->SwapEffect, pDesc->BufferUsage, pDesc->BufferCount,
@@ -2934,6 +2936,7 @@ namespace dxup {
     }
     // (No Alt+Enter default here: DXGI keeps handling it, as before.)
     associateBackendFactory(factoryForSwapChain, hWnd, false);
+    noteGameWindow(hWnd, !pFullscreenDesc || pFullscreenDesc->Windowed);
 
     logMessage(LogLevel::Info, "DXGIFactory::CreateSwapChainForHwnd: swap chain created successfully");
 

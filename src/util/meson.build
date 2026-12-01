@@ -1,5 +1,6 @@
 util_src = files([
   'util_config.cpp',
+  'util_topmost.cpp',
   'util_types.cpp',
 ])
 

@@ -522,6 +522,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"spatial_upscale", &Dx11TestApp::testSpatialUpscale},
         {"render_scale", &Dx11TestApp::testRenderScale},
         {"sdr_gamma", &Dx11TestApp::testSdrGamma},
+        {"always_on_top", &Dx11TestApp::testAlwaysOnTop},
         {"glitch_report", &Dx11TestApp::testGlitchReport},
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
@@ -10683,6 +10684,14 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
     // share of the size it asks for (natively the size it asks for).
     bool testRenderScale(std::string& error) {
       return runChildWithConfig("dxgi.renderScale = 0.5\n", "--spatial-child scale", error);
+    }
+
+    // dxup.conf dxgi.alwaysOnTop: a windowed swap chain's window goes on top
+    // (hidden test windows, nothing shows); the hotkey (posted to DXUP's
+    // hotkey window, nothing is pressed) takes it off and puts it back, and
+    // a swap chain created while it is off leaves its window where it is.
+    bool testAlwaysOnTop(std::string& error) {
+      return runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = ctrl+alt+shift+f12\n", "--topmost-child", error);
     }
 
     // dxup.conf dxgi.sdrGamma: the application keeps its 8-bit buffers
@@ -25966,6 +25975,94 @@ void main(uint2 id : SV_DispatchThreadID) {
   }
 
   // See testSpatialUpscale. Returns 0 or the failed check.
+  int runTopmostChild() {
+    if (!runsOnDxup())
+      return 0;
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestTopmost";
+    RegisterClassA(&windowClass);
+    auto makeWindow = [&] {
+      return CreateWindowExA(0, windowClass.lpszClassName, "always on top", WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 200, 150, nullptr, nullptr, windowClass.hInstance, nullptr);
+    };
+    auto topmost = [](HWND window) { return (GetWindowLongA(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+    // The hotkey thread moves the window asynchronously: this thread owns it
+    // and has to pump its messages.
+    auto waitFor = [&](HWND window, bool expected) {
+      for (int i = 0; i < 200; ++i) {
+        MSG message;
+        while (PeekMessageA(&message, nullptr, 0, 0, PM_REMOVE))
+          DispatchMessageA(&message);
+        if (topmost(window) == expected)
+          return true;
+        Sleep(10);
+      }
+      return false;
+    };
+    HWND window = makeWindow();
+    if (!window)
+      return 2;
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = 64;
+    scDesc.BufferDesc.Height = 64;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<IDXGISwapChain> swapChain;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, nullptr)))
+      return 3;
+    if (!topmost(window)) {
+      std::printf("the swap chain's window is not on top\n");
+      return 4;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "DXUP.AlwaysOnTop.%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+    HWND hotkey = FindWindowExA(HWND_MESSAGE, nullptr, nullptr, name);
+    if (!hotkey) {
+      std::printf("no hotkey window %s\n", name);
+      return 5;
+    }
+    PostMessageA(hotkey, WM_HOTKEY, 0x4458, 0);
+    if (!waitFor(window, false)) {
+      std::printf("the hotkey did not take the window off the top\n");
+      return 6;
+    }
+    // While it is off, a new swap chain leaves its window alone.
+    HWND second = makeWindow();
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory> factory;
+    ComPtr<IDXGISwapChain> secondChain;
+    scDesc.OutputWindow = second;
+    if (!second || FAILED(device.As(&dxgiDevice)) || FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf()))
+     || FAILED(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf())))
+     || FAILED(factory->CreateSwapChain(device.Get(), &scDesc, secondChain.GetAddressOf())))
+      return 7;
+    if (topmost(second)) {
+      std::printf("a swap chain created while the hotkey turned it off went on top\n");
+      return 8;
+    }
+    PostMessageA(hotkey, WM_HOTKEY, 0x4458, 0);
+    if (!waitFor(window, true) || !waitFor(second, true)) {
+      std::printf("the hotkey did not put the windows back on top\n");
+      return 9;
+    }
+    secondChain.Reset();
+    swapChain.Reset();
+    DestroyWindow(second);
+    DestroyWindow(window);
+    return 0;
+  }
+
   int runSpatialChild(bool renderScale, bool gamma = false) {
     // Under DXUP with dxgi.renderScale = 0.5, half the size asked for.
     const UINT divisor = renderScale && runsOnDxup() ? 2 : 1;
@@ -27624,6 +27721,8 @@ int main(int argc, char** argv) {
     return runUpscalerAutoChild();
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)
     return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0, argc > 2 && std::strcmp(argv[2], "gamma") == 0);
+  if (argc > 1 && std::strcmp(argv[1], "--topmost-child") == 0)
+    return runTopmostChild();
   if (argc > 1 && std::strcmp(argv[1], "--glitch-child") == 0)
     return runGlitchChild();
   if (argc > 1 && std::strcmp(argv[1], "--msaa-nan-child") == 0)

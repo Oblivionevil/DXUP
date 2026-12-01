@@ -76,6 +76,10 @@
   <sys:String x:Key="SdrGamma">Gamma bei HDR</sys:String>
   <sys:String x:Key="SdrGammaHint">Mit eingeschaltetem Windows-HDR zeigt Windows SDR-Spiele mit der sRGB-Kurve: Dunkles wirkt heller und flauer als auf einem SDR-Monitor. Mit 2.2 oder 2.4 zeigt DXUP das Bild mit dieser Gamma-Kurve. Ohne HDR ändert sich nichts.</sys:String>
   <sys:String x:Key="OptSdrGammaWindows">Windows (sRGB)</sys:String>
+  <sys:String x:Key="AlwaysOnTopCaption">Fenster</sys:String>
+  <sys:String x:Key="AlwaysOnTop">Immer im Vordergrund</sys:String>
+  <sys:String x:Key="AlwaysOnTopHotkey">Hotkey zum Umschalten:</sys:String>
+  <sys:String x:Key="AlwaysOnTopHint">Das Spielfenster bleibt über allen anderen Fenstern (Fenster- und randloser Modus). Der Hotkey schaltet das aus und wieder ein, auch wenn ein anderes Programm den Fokus hat. Strg, Alt, Shift, Win und eine Taste, z. B. ctrl+alt+t; &quot;off&quot; für keinen.</sys:String>
   <sys:String x:Key="RenderScale">Renderauflösung</sys:String>
   <sys:String x:Key="RenderScaleHint">Das Spiel rendert mit diesem Anteil der Auflösung, DXUP skaliert hoch. Nur für Spiele, die ihre Größe aus der Swap Chain nehmen.</sys:String>
   <sys:String x:Key="AppliesNextStart">Änderungen werden sofort gespeichert und gelten beim nächsten Start des Spiels.</sys:String>

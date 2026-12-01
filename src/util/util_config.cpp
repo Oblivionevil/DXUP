@@ -518,6 +518,8 @@ namespace dxup {
     // At least one frame is always queued; DXGI allows up to 16.
     overrides.maxFrameLatency = clampSetting(config.getInt("dxgi.maxFrameLatency", -1), 1, 16);
     overrides.lowLatency = config.getBool("dxgi.lowLatency", true);
+    overrides.alwaysOnTop = config.getBool("dxgi.alwaysOnTop", false);
+    overrides.alwaysOnTopHotkey = config.getString("dxgi.alwaysOnTopHotkey", "ctrl+alt+t");
     const float maxFrameRate = config.getFloat("dxgi.maxFrameRate", 0.0f);
     overrides.maxFrameRate = maxFrameRate >= 1.0f ? (std::min)(maxFrameRate, 10000.0f) : 0.0f;
     overrides.frameLimiter = config.getString("dxgi.frameLimiter", "smooth") == "latency" ? FrameLimiterMode::Latency : FrameLimiterMode::Smooth;

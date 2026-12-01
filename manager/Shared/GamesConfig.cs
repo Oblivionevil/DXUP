@@ -29,6 +29,8 @@ namespace Dxup.Shared
         public bool SpatialUpscale;      // scale a back buffer smaller than the window up at Present
         public double? RenderScale;      // percent of the asked back buffer size (33-99.99), null = all
         public float? SdrGamma;          // gamma of an SDR picture while Windows runs the monitor in HDR; null = Windows' sRGB curve
+        public bool AlwaysOnTop;         // the game's window stays above other windows
+        public string AlwaysOnTopHotkey; // the global key that turns it off and on ("ctrl+alt+t" form); null = DXUP's ctrl+alt+t
         public string Adapter;           // part of the GPU's name in lower case, "warp"; null = the game's choice
         public string SpoofVendor;       // nvidia, amd, intel: the GPU the game sees; null = the real one
         public float? SpatialSharpness;  // sharpening of DXUP's upscale at Present (0-1); null = DXUP's 0.2
@@ -155,6 +157,8 @@ namespace Dxup.Shared
                         default: LazyTargets = null; break;
                     }
                     return true;
+                case "dxgi.alwaysontop": AlwaysOnTop = ParseBool(value) ?? false; return true;
+                case "dxgi.alwaysontophotkey": AlwaysOnTopHotkey = NormalizeHotkey(value); return true;
                 case "dxgi.sdrgamma":
                     float? gamma = ParseFloat(value);
                     // As DXUP reads it: 1-3, anything else (srgb, off) is Windows' curve.
@@ -193,6 +197,8 @@ namespace Dxup.Shared
             if (RenderScale.HasValue && RenderScale.Value < 100)
                 yield return Entry("dxgi.renderScale", (RenderScale.Value / 100.0).ToString("0.######", CultureInfo.InvariantCulture));
             if (SdrGamma.HasValue) yield return Entry("dxgi.sdrGamma", SdrGamma.Value.ToString("0.0#", CultureInfo.InvariantCulture));
+            if (AlwaysOnTop) yield return Entry("dxgi.alwaysOnTop", "true");
+            if (AlwaysOnTopHotkey != null) yield return Entry("dxgi.alwaysOnTopHotkey", AlwaysOnTopHotkey);
             if (!string.IsNullOrEmpty(Adapter)) yield return Entry("dxgi.adapter", Adapter);
             if (!string.IsNullOrEmpty(SpoofVendor)) yield return Entry("dxgi.spoofVendor", SpoofVendor);
             if (SpatialSharpness.HasValue)
@@ -218,6 +224,47 @@ namespace Dxup.Shared
 
         static KeyValuePair<string, string> Entry(string key, string value) => new KeyValuePair<string, string>(key, value);
 
+        public const string DefaultHotkey = "ctrl+alt+t";
+
+        // A hotkey as DXUP reads it (util_topmost.cpp parseHotkey): ctrl, alt,
+        // shift, win and one key (a letter, a digit, f1-f24, space, pause,
+        // insert, delete, home, end, pageup, pagedown, scrolllock), in lower
+        // case and that order; "off" for none. Null for DXUP's default and
+        // for a text DXUP would not understand.
+        public static string NormalizeHotkey(string text)
+        {
+            if (text == null)
+                return null;
+            string trimmed = text.Trim().ToLowerInvariant();
+            if (trimmed == "off" || trimmed == "")
+                return trimmed == "off" ? "off" : null;
+            bool ctrl = false, alt = false, shift = false, win = false;
+            string key = null;
+            foreach (string part in trimmed.Split('+'))
+            {
+                string token = part.Trim();
+                if (token == "ctrl" || token == "control" || token == "strg") ctrl = true;
+                else if (token == "alt") alt = true;
+                else if (token == "shift" || token == "umschalt") shift = true;
+                else if (token == "win" || token == "windows") win = true;
+                else if (key == null && IsHotkeyKey(token)) key = token;
+                else return null;
+            }
+            if (key == null)
+                return null;
+            string result = (ctrl ? "ctrl+" : "") + (alt ? "alt+" : "") + (shift ? "shift+" : "") + (win ? "win+" : "") + key;
+            return result == DefaultHotkey ? null : result;
+        }
+
+        static bool IsHotkeyKey(string token)
+        {
+            if (token.Length == 1)
+                return char.IsLetterOrDigit(token[0]) && token[0] < 128;
+            if (token.Length >= 2 && token.Length <= 3 && token[0] == 'f' && int.TryParse(token.Substring(1), out int number))
+                return number >= 1 && number <= 24;
+            return Array.IndexOf(new[] { "space", "pause", "insert", "delete", "home", "end", "pageup", "pagedown", "scrolllock" }, token) >= 0;
+        }
+
         // Every setting of Entries with the value that gives DXUP's default,
         // which Set reads back as the default: a game's block names it when
         // the game keeps the default against another value in [global]. The
@@ -231,7 +278,8 @@ namespace Dxup.Shared
             Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "smooth"), Entry("d3d11.asyncShaders", "false"),
             Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "false"),
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
-            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.directBackBuffer", "true"),
+            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey),
+            Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
             Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d11"), Entry("d3d8.backend", "d3d11"),
             Entry("ddraw.backend", "d3d11"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),

@@ -1,0 +1,201 @@
+#include "util_topmost.h"
+
+#ifdef _WIN32
+#include "util_config.h"
+#include "util_types.h"
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+namespace dxup {
+
+  namespace {
+
+    // On the game's windows: DXUP keeps them on top while the hotkey has not
+    // turned it off.
+    constexpr wchar_t kWindowProp[] = L"DXUP.AlwaysOnTop";
+    // On the hotkey window while the user has turned it off: windows noted
+    // later (a swap chain created anew) stay where they are, too.
+    constexpr wchar_t kOffProp[] = L"DXUP.AlwaysOnTop.Off";
+    constexpr wchar_t kClassName[] = L"DXUP.AlwaysOnTop";
+    constexpr int kHotkeyId = 0x4458;
+
+    HMODULE thisModule(DWORD extraFlags) {
+      HMODULE module = nullptr;
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | extraFlags,
+        reinterpret_cast<LPCWSTR>(&thisModule), &module);
+      return module;
+    }
+
+    void hotkeyWindowName(wchar_t (&name)[64]) {
+      std::swprintf(name, 64, L"DXUP.AlwaysOnTop.%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+    }
+
+    void placeWindow(HWND window, bool onTop) {
+      // From the hotkey thread the window belongs to another thread: an
+      // asynchronous move cannot wait for a game thread that is busy (or
+      // waits for us).
+      UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+      if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId())
+        flags |= SWP_ASYNCWINDOWPOS;
+      SetWindowPos(window, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+
+    BOOL CALLBACK placeProcessWindow(HWND window, LPARAM onTop) {
+      DWORD process = 0;
+      GetWindowThreadProcessId(window, &process);
+      if (process == GetCurrentProcessId() && GetPropW(window, kWindowProp))
+        placeWindow(window, onTop != 0);
+      return TRUE;
+    }
+
+    LRESULT CALLBACK hotkeyWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+      if (message == WM_HOTKEY && wParam == kHotkeyId) {
+        const bool onTop = GetPropW(window, kOffProp) != nullptr;
+        if (onTop)
+          RemovePropW(window, kOffProp);
+        else
+          SetPropW(window, kOffProp, reinterpret_cast<HANDLE>(1));
+        EnumWindows(placeProcessWindow, onTop ? 1 : 0);
+        logMessage(LogLevel::Info, "always on top: %s by the hotkey", onTop ? "on" : "off");
+        return 0;
+      }
+      return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+    struct StartInfo {
+      HANDLE  ready     = nullptr;
+      HWND    window    = nullptr;
+      UINT    modifiers = 0;
+      UINT    key       = 0;
+      wchar_t name[64]  = {};
+    };
+
+    DWORD WINAPI hotkeyThread(void* param) {
+      auto* info = static_cast<StartInfo*>(param);
+      const HMODULE module = thisModule(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT);
+      WNDCLASSEXW windowClass = {};
+      windowClass.cbSize = sizeof(windowClass);
+      windowClass.lpfnWndProc = hotkeyWindowProc;
+      windowClass.hInstance = module;
+      windowClass.lpszClassName = kClassName;
+      RegisterClassExW(&windowClass);
+      const HWND window = CreateWindowExW(0, kClassName, info->name, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, module, nullptr);
+      const UINT modifiers = info->modifiers;
+      const UINT key = info->key;
+      info->window = window;
+      // info lives on the starting thread's stack: not used after this.
+      SetEvent(info->ready);
+      if (!window)
+        return 1;
+      // The window stays without the key too (taken by another program): the
+      // setting still works, it just cannot be turned off.
+      if (key && !RegisterHotKey(window, kHotkeyId, modifiers | MOD_NOREPEAT, key))
+        logMessage(LogLevel::Warn, "always on top: the hotkey is taken by another program (error %lu)", GetLastError());
+      MSG message;
+      while (GetMessageW(&message, nullptr, 0, 0) > 0)
+        DispatchMessageW(&message);
+      return 0;
+    }
+
+    // The process's hotkey window, started by the first DXUP DLL that needs it.
+    HWND hotkeyWindow(const std::string& hotkey) {
+      static std::mutex lock;
+      std::lock_guard<std::mutex> guard(lock);
+      wchar_t name[64];
+      hotkeyWindowName(name);
+      // Another DXUP DLL of the process may be starting one right now.
+      std::wstring mutexName = std::wstring(L"Local\\") + name;
+      const HANDLE mutex = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+      if (mutex)
+        WaitForSingleObject(mutex, INFINITE);
+      HWND window = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, name);
+      if (!window) {
+        StartInfo info;
+        std::memcpy(info.name, name, sizeof(name));
+        if (!parseHotkey(hotkey.c_str(), info.modifiers, info.key) && hotkey != "off" && !hotkey.empty())
+          logMessage(LogLevel::Warn, "always on top: hotkey \"%s\" not understood", hotkey.c_str());
+        info.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        // The thread runs this DLL's code until the process ends.
+        thisModule(GET_MODULE_HANDLE_EX_FLAG_PIN);
+        const HANDLE thread = info.ready ? CreateThread(nullptr, 64 * 1024, hotkeyThread, &info, 0, nullptr) : nullptr;
+        if (thread) {
+          WaitForSingleObject(info.ready, INFINITE);
+          CloseHandle(thread);
+          window = info.window;
+        }
+        if (info.ready)
+          CloseHandle(info.ready);
+        logMessage(LogLevel::Info, "always on top: hotkey \"%s\"%s", hotkey.c_str(), window ? "" : " (no window: no hotkey)");
+      }
+      if (mutex) {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+      }
+      return window;
+    }
+
+  }
+
+  bool parseHotkey(const char* text, UINT& modifiers, UINT& key) {
+    modifiers = 0;
+    key = 0;
+    if (!text)
+      return false;
+    std::string token;
+    for (const char* p = text;; ++p) {
+      if (*p && *p != '+') {
+        if (!std::isspace(static_cast<unsigned char>(*p)))
+          token += static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+        continue;
+      }
+      if (token == "ctrl" || token == "control") modifiers |= MOD_CONTROL;
+      else if (token == "alt") modifiers |= MOD_ALT;
+      else if (token == "shift") modifiers |= MOD_SHIFT;
+      else if (token == "win" || token == "windows") modifiers |= MOD_WIN;
+      else if (token.size() == 1 && std::isalnum(static_cast<unsigned char>(token[0])))
+        key = static_cast<UINT>(std::toupper(static_cast<unsigned char>(token[0])));
+      else if (token.size() >= 2 && token.size() <= 3 && token[0] == 'f' && std::isdigit(static_cast<unsigned char>(token[1]))) {
+        const int number = std::atoi(token.c_str() + 1);
+        if (number < 1 || number > 24)
+          return false;
+        key = VK_F1 + static_cast<UINT>(number - 1);
+      }
+      else if (token == "space") key = VK_SPACE;
+      else if (token == "pause") key = VK_PAUSE;
+      else if (token == "insert") key = VK_INSERT;
+      else if (token == "delete") key = VK_DELETE;
+      else if (token == "home") key = VK_HOME;
+      else if (token == "end") key = VK_END;
+      else if (token == "pageup") key = VK_PRIOR;
+      else if (token == "pagedown") key = VK_NEXT;
+      else if (token == "scrolllock") key = VK_SCROLL;
+      else if (!token.empty())
+        return false;
+      token.clear();
+      if (!*p)
+        break;
+    }
+    return key != 0;
+  }
+
+  void noteGameWindow(HWND window, bool windowed) {
+    const UserOverrides& overrides = UserOverrides::get();
+    if (!overrides.alwaysOnTop || !window)
+      return;
+    // A child window (an editor's viewport) goes on top with its top-level window.
+    const HWND root = GetAncestor(window, GA_ROOT);
+    if (root)
+      window = root;
+    SetPropW(window, kWindowProp, reinterpret_cast<HANDLE>(1));
+    const HWND hotkey = hotkeyWindow(overrides.alwaysOnTopHotkey);
+    if (windowed && !(hotkey && GetPropW(hotkey, kOffProp)))
+      placeWindow(window, true);
+  }
+
+}
+#endif

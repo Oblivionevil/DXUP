@@ -5,6 +5,7 @@
 #include "../util/util_config.h"
 #include "../util/util_thread.h"
 #include "../util/util_paths.h"
+#include "../util/util_topmost.h"
 #include "../d3d12/d3d12_dxbc.h"
 
 #include "ffp_vs.h"
@@ -6179,6 +6180,8 @@ namespace dxup::legacy {
       if (FAILED(hr))
         return hr;
       m_factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+      // Direct3D 7-9 full screen is a window covering the monitor.
+      noteGameWindow(window, true);
       created->width = width;
       created->height = height;
       chain = created.get();
