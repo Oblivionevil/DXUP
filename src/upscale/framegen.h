@@ -50,6 +50,11 @@ namespace dxup::framegen {
     // descriptor heaps, root signature and pipeline state are FidelityFX's
     // afterwards.
     virtual void prepare(ID3D12Device* device, ID3D12GraphicsCommandList* list, const PrepareData& data) = 0;
+    // The frame's picture without the interface, at the swap chain's size
+    // and format, in NON_PIXEL_SHADER_RESOURCE (null: none): FidelityFX takes
+    // the interface out of the generated frames and puts it on top. For the
+    // next beforePresent; the resource stays unchanged until the frame after.
+    virtual void setHudless(ID3D12Resource* hudless) = 0;
     // Right before the swap chain's Present: the frame's settings (frames
     // are generated when it was prepared), then the next frame.
     virtual void beforePresent() = 0;
@@ -59,6 +64,14 @@ namespace dxup::framegen {
     // frame generation context goes (the swap chain context with the object).
     virtual void shutdown() = 0;
   };
+
+  // d3d11.upscalerQuality: the render size FidelityFX gives for the
+  // quality mode (1-4) and the display size, asked without a context as a
+  // game asks before it renders (OptiScaler answers with its own ratio when
+  // its DLLs are the ones in runtimeDir). False when the runtime is missing:
+  // the caller takes FidelityFX's own ratios.
+  bool upscaleRenderSize(const std::wstring& runtimeDir, uint32_t quality, uint32_t width, uint32_t height,
+                         uint32_t& renderWidth, uint32_t& renderHeight);
 
   // The real swap chain through FidelityFX frame generation, for the
   // command queue; the factory is the one FidelityFX makes the plain swap

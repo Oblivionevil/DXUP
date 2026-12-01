@@ -37,6 +37,13 @@ namespace dxup {
   //   d3d11.upscalerAuto = true      find the game's TAA pass by itself (the
   //                                  pass whose output it reads back the next
   //                                  frame) when no known pass matches
+  //   d3d11.upscalerQuality = quality  with upscalerInject: the game renders
+  //                                  smaller (quality 1.5x, balanced 1.7x,
+  //                                  performance 2x, ultra 3x per side, as
+  //                                  FidelityFX - or OptiScaler - answers)
+  //                                  and the upscaler scales the whole frame
+  //                                  up at Present; native (default): at the
+  //                                  game's own size, anti-aliasing only
   //   d3d11.upscalerInject = true    temporal anti-aliasing with the upscaler
   //                                  for games without TAA (DXUP jitters the
   //                                  scene and works out the camera motion);
@@ -198,6 +205,10 @@ namespace dxup {
     bool     upscalerAuto     = false;
     // DXUP's own temporal anti-aliasing for games without (d3d11.upscalerInject).
     bool     upscalerInject   = false;
+    // d3d11.upscalerQuality: 0 native (anti-aliasing at the game's size), 1-4
+    // FidelityFX's quality, balanced, performance, ultra performance: the
+    // game renders smaller and the upscaler scales up at Present.
+    uint32_t upscalerQuality  = 0;
     // The profiles DXUP brings (Kena); false lets upscalerAuto find the pass
     // there too (diagnostics: d3d11.upscalerBuiltin).
     bool     upscalerBuiltin  = true;

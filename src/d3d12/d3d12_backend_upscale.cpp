@@ -59,6 +59,31 @@ namespace dxup::d3d12 {
       "  motionOut[id] = float2(-screenMotion.x, screenMotion.y) * 0.5 * viewSize;\n"
       "}\n";
 
+    // The frame with its interface from the frame without, upscaled: where
+    // the application's frame differs from its picture without the
+    // interface (the interface), the frame itself scaled up (bilinear);
+    // elsewhere the upscaled picture. No ghosting of the interface, which
+    // the upscaler would have reprojected with the scene's motion.
+    const char kHudComposeShader[] =
+      "Texture2D<float4> upscaled : register(t0);\n"
+      "Texture2D<float4> frame : register(t1);\n"
+      "Texture2D<float4> hudless : register(t2);\n"
+      "RWTexture2D<float4> output : register(u0);\n"
+      "SamplerState linearClamp : register(s0);\n"
+      "cbuffer Constants : register(b0) { float2 outSize, invOutSize; };\n"
+      "[numthreads(8, 8, 1)]\n"
+      "void main(uint2 id : SV_DispatchThreadID) {\n"
+      "  if (any(float2(id) >= outSize))\n"
+      "    return;\n"
+      "  const float2 uv = (float2(id) + 0.5) * invOutSize;\n"
+      "  const float4 f = frame.SampleLevel(linearClamp, uv, 0);\n"
+      "  const float4 h = hudless.SampleLevel(linearClamp, uv, 0);\n"
+      "  const float3 d = abs(f.rgb - h.rgb);\n"
+      "  const float w = saturate((max(d.r, max(d.g, d.b)) - 2.0 / 255.0) * 24.0);\n"
+      "  const float4 u = upscaled.Load(int3(id, 0));\n"
+      "  output[id] = float4(lerp(u.rgb, f.rgb, w), u.a);\n"
+      "}\n";
+
     struct MotionConstants {
       float rows[16];
       float viewSize[2];
@@ -219,6 +244,10 @@ namespace dxup::d3d12 {
 
   void setUpscalerFactory(UpscalerFactory factory) {
     g_upscalerFactory = factory;
+  }
+
+  UpscalerFactory upscalerFactory() {
+    return g_upscalerFactory;
   }
 
 #ifdef _WIN32
@@ -734,6 +763,319 @@ namespace dxup::d3d12 {
     restoreAfterForeignCommands();
   }
 
+  namespace {
+    // A typed format UAVs can write (sRGB stored as its UNORM bits).
+    DXGI_FORMAT typedUnorm(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:                                return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:                                 return DXGI_FORMAT_R10G10B10A2_UNORM;
+        default:                                                               return format;
+      }
+    }
+  }
+
+  bool D3D12BackendContext::createHudComposePass() {
+    if (m_hudComposePso)
+      return true;
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 3;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].OffsetInDescriptorsFromTableStart = 3;
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable.NumDescriptorRanges = 2;
+    params[0].DescriptorTable.pDescriptorRanges = ranges;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.Num32BitValues = 4;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC desc = {};
+    desc.NumParameters = 2;
+    desc.pParameters = params;
+    desc.NumStaticSamplers = 1;
+    desc.pStaticSamplers = &sampler;
+    auto* device = m_device->getDevice();
+    ComPtr<ID3DBlob> serialized, errors;
+    HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), errors.GetAddressOf());
+    if (SUCCEEDED(hr))
+      hr = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        IID_PPV_ARGS(&m_hudComposeRootSignature));
+    ComPtr<ID3DBlob> bytecode;
+    if (SUCCEEDED(hr))
+      hr = D3DCompile(kHudComposeShader, sizeof(kHudComposeShader) - 1, "hud_compose", nullptr, nullptr, "main", "cs_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, bytecode.GetAddressOf(), errors.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) {
+      D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
+      pso.pRootSignature = m_hudComposeRootSignature.Get();
+      pso.CS = { bytecode->GetBufferPointer(), bytecode->GetBufferSize() };
+      hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_hudComposePso));
+    }
+    if (FAILED(hr)) {
+      logMessage(LogLevel::Error, "upscaler: interface composition pass failed: 0x%08x %s", static_cast<unsigned>(hr),
+        errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+      return false;
+    }
+    return true;
+  }
+
+  void D3D12BackendContext::captureHudless(IBackendImage* backBufferImage) {
+    ContextLock ctxLock(*this);
+    auto* backBuffer = static_cast<D3D12BackendImage*>(backBufferImage);
+    if (m_deviceRemoved || !backBuffer || backBuffer->getDesc().sampleCount > 1)
+      return;
+    const ImageDesc& src = backBuffer->getDesc();
+    const DXGI_FORMAT format = typedUnorm(src.format);
+    const ImageDesc* have = m_hudless ? &m_hudless->getDesc() : nullptr;
+    if (!have || have->width != src.width || have->height != src.height || have->format != format) {
+      if (m_hudless)
+        synchronize();
+      ImageDesc desc = {};
+      desc.type = ImageType::Tex2D;
+      desc.width = src.width;
+      desc.height = src.height;
+      desc.depth = 1;
+      desc.mipLevels = 1;
+      desc.arraySize = 1;
+      desc.format = format;
+      desc.sampleCount = 1;
+      desc.bindFlags = BindFlags::ShaderResource;
+      m_hudless = m_device->createImage(desc);
+      if (!m_hudless)
+        return;
+    }
+    copyImage(m_hudless.get(), ImageSubresource{}, backBuffer, ImageSubresource{});
+    m_hudlessValid = true;
+  }
+
+  ID3D12Resource* D3D12BackendContext::takeFrameGenerationHudless(IBackendImage* presentImage) {
+    ContextLock ctxLock(*this);
+    // The upscaled one from presentInjectedUpscale this frame.
+    if (ID3D12Resource* upscaled = m_frameGenHudless) {
+      m_frameGenHudless = nullptr;
+      m_hudlessValid = false;
+      return upscaled;
+    }
+    const bool valid = m_hudlessValid;
+    m_hudlessValid = false;
+    auto* present = static_cast<D3D12BackendImage*>(presentImage);
+    if (!valid || !present || m_deviceRemoved)
+      return nullptr;
+    const ImageDesc& dst = present->getDesc();
+    const ImageDesc& src = m_hudless->getDesc();
+    if (src.width != dst.width || src.height != dst.height)
+      return nullptr;
+    // A copy of its own: frame generation reads it while the next frame's
+    // picture is taken.
+    const DXGI_FORMAT format = typedUnorm(dst.format);
+    Rc<IBackendImage>& out = m_hudlessOutputs[m_hudlessOutputIndex];
+    m_hudlessOutputIndex ^= 1;
+    const ImageDesc* have = out ? &out->getDesc() : nullptr;
+    if (!have || have->width != dst.width || have->height != dst.height || have->format != format) {
+      if (out)
+        synchronize();
+      ImageDesc desc = {};
+      desc.type = ImageType::Tex2D;
+      desc.width = dst.width;
+      desc.height = dst.height;
+      desc.depth = 1;
+      desc.mipLevels = 1;
+      desc.arraySize = 1;
+      desc.format = format;
+      desc.sampleCount = 1;
+      desc.bindFlags = BindFlags::ShaderResource | BindFlags::UnorderedAccess;
+      out = m_device->createImage(desc);
+      if (!out)
+        return nullptr;
+    }
+    auto* image = static_cast<D3D12BackendImage*>(out.get());
+    copyImage(image, ImageSubresource{}, m_hudless.get(), ImageSubresource{});
+    transitionResource(image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    flushBarriers();
+    return image->getResource();
+  }
+
+  bool D3D12BackendContext::deferInjectedUpscale(UpscaleRequest request, std::shared_ptr<std::atomic<bool>> ready) {
+    ContextLock ctxLock(*this);
+    m_presentReady = std::move(ready);
+    if (m_deviceRemoved || !request.depth || request.prepareOnly)
+      return false;
+    D3D12BackendImage* depth = shaderReadableDepth(request.depth);
+    if (!depth)
+      return false;
+    // The depth as it is now: what the game draws until Present (its
+    // interface) may write it.
+    const ImageDesc& depthDesc = depth->getDesc();
+    const ImageDesc* have = m_presentDepth ? &m_presentDepth->getDesc() : nullptr;
+    if (!have || have->width != depthDesc.width || have->height != depthDesc.height || have->format != depthDesc.format) {
+      if (m_presentDepth)
+        synchronize();
+      ImageDesc desc = depthDesc;
+      desc.mipLevels = 1;
+      desc.arraySize = 1;
+      desc.sampleCount = 1;
+      desc.miscFlags = 0;
+      m_presentDepth = m_device->createImage(desc);
+      if (!m_presentDepth)
+        return false;
+    }
+    copyImage(m_presentDepth.get(), ImageSubresource{}, depth, ImageSubresource{});
+    request.depth = static_cast<D3D12BackendImage*>(m_presentDepth.get());
+    m_presentRequest = request;
+    m_presentPending = true;
+    return true;
+  }
+
+  bool D3D12BackendContext::presentInjectedUpscale(IBackendImage* dstImage, IBackendImage* colorImage) {
+    ContextLock ctxLock(*this);
+    auto* dst = static_cast<D3D12BackendImage*>(dstImage);
+    auto* color = static_cast<D3D12BackendImage*>(colorImage);
+    const bool pending = m_presentPending;
+    m_presentPending = false;
+    auto tell = [&](bool ran) {
+      if (m_presentReady)
+        m_presentReady->store(ran, std::memory_order_relaxed);
+      return ran;
+    };
+    if (!pending || !dst || !color || m_deviceRemoved || color->getDesc().sampleCount > 1)
+      return tell(false);
+    UpscaleRequest request = m_presentRequest;
+    const ImageDesc& colorDesc = color->getDesc();
+    const ImageDesc& dstDesc = dst->getDesc();
+    // The scene was drawn at the application's size: its depth too.
+    if (request.depth->getDesc().width < colorDesc.width || request.depth->getDesc().height < colorDesc.height)
+      return tell(false);
+    auto ensure = [&](Rc<IBackendImage>& image, uint32_t width, uint32_t height, DXGI_FORMAT format, bool uav) {
+      const ImageDesc* have = image ? &image->getDesc() : nullptr;
+      if (have && have->width == width && have->height == height && have->format == format)
+        return true;
+      if (image)
+        synchronize();
+      ImageDesc desc = {};
+      desc.type = ImageType::Tex2D;
+      desc.width = width;
+      desc.height = height;
+      desc.depth = 1;
+      desc.mipLevels = 1;
+      desc.arraySize = 1;
+      desc.format = format;
+      desc.sampleCount = 1;
+      desc.bindFlags = BindFlags::ShaderResource | (uav ? BindFlags::UnorderedAccess : BindFlags::ShaderResource);
+      image = m_device->createImage(desc);
+      return image != nullptr;
+    };
+    // The color in a typed format (the back buffer may be typeless).
+    D3D12BackendImage* input = color;
+    const DXGI_FORMAT colorTyped = typedUnorm(colorDesc.format);
+    if (colorTyped != colorDesc.format || (colorDesc.bindFlags & BindFlags::ShaderResource) == BindFlags::None) {
+      if (!ensure(m_presentInput, colorDesc.width, colorDesc.height, colorTyped, false))
+        return tell(false);
+      input = static_cast<D3D12BackendImage*>(m_presentInput.get());
+      copyImage(input, ImageSubresource{}, color, ImageSubresource{});
+    }
+    const DXGI_FORMAT outputFormat = typedUnorm(dstDesc.format);
+    // The frame without its interface (captureHudless) is what the upscaler
+    // takes; the interface goes on top afterwards (kHudComposeShader).
+    const bool hudless = m_hudlessValid && m_hudless && m_hudless->getDesc().width == colorDesc.width
+      && m_hudless->getDesc().height == colorDesc.height && createHudComposePass();
+    m_hudlessValid = false;
+    Rc<IBackendImage>& upscaledImage = hudless ? m_hudlessOutputs[m_hudlessOutputIndex] : m_presentOutput;
+    if (!ensure(upscaledImage, dstDesc.width, dstDesc.height, outputFormat, true)
+     || (hudless && !ensure(m_presentComposed, dstDesc.width, dstDesc.height, outputFormat, true)))
+      return tell(false);
+    if (hudless)
+      m_hudlessOutputIndex ^= 1;
+    request.color = hudless ? static_cast<D3D12BackendImage*>(m_hudless.get()) : input;
+    request.output = static_cast<D3D12BackendImage*>(upscaledImage.get());
+    request.viewSize = {};
+    request.hdr = outputFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && colorTyped == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!request.velocity) {
+      request.velocity = request.depth;
+      request.velocityFormat = depthReadFormat(request.depthFormat != DXGI_FORMAT_UNKNOWN
+        ? request.depthFormat : request.depth->getDesc().format);
+    }
+    if (!runUpscaler(request)) {
+      m_frameGenHudless = nullptr;
+      return tell(false);
+    }
+    if (!hudless) {
+      copyImage(dst, ImageSubresource{}, m_presentOutput.get(), ImageSubresource{});
+      transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+      return tell(true);
+    }
+    // The interface from the application's frame on top of the upscaled
+    // picture without it.
+    static bool logged = false;
+    if (!logged)
+      logMessage(LogLevel::Warn, "upscaler: the interface (%ux%u) is kept out of the upscaler and laid on top", colorDesc.width, colorDesc.height);
+    logged = true;
+    auto* upscaled = static_cast<D3D12BackendImage*>(upscaledImage.get());
+    auto* composed = static_cast<D3D12BackendImage*>(m_presentComposed.get());
+    auto* hudlessImage = static_cast<D3D12BackendImage*>(m_hudless.get());
+    holdBatchResource(upscaled->getResource());
+    holdBatchResource(composed->getResource());
+    holdBatchResource(input->getResource());
+    holdBatchResource(hudlessImage->getResource());
+    transitionResource(upscaled, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transitionResource(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transitionResource(hudlessImage, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transitionResource(composed, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ensureDescriptorHeapSpace();
+    flushBarriers();
+    auto* device = m_device->getDevice();
+    const D3D12_CPU_DESCRIPTOR_HANDLE first = allocateShaderVisibleCbvSrvUav();
+    const uint32_t firstIndex = m_cbvSrvUavHeapOffset - 1;
+    for (uint32_t i = 1; i < 4; i++)
+      allocateShaderVisibleCbvSrvUav();
+    auto handle = [&](uint32_t i) {
+      D3D12_CPU_DESCRIPTOR_HANDLE h = first;
+      h.ptr += SIZE_T(i) * m_cbvSrvUavDescSize;
+      return h;
+    };
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    srv.Format = outputFormat;
+    device->CreateShaderResourceView(upscaled->getResource(), &srv, handle(0));
+    srv.Format = typedUnorm(input->getDesc().format);
+    device->CreateShaderResourceView(input->getResource(), &srv, handle(1));
+    srv.Format = hudlessImage->getDesc().format;
+    device->CreateShaderResourceView(hudlessImage->getResource(), &srv, handle(2));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    uav.Format = outputFormat;
+    device->CreateUnorderedAccessView(composed->getResource(), nullptr, &uav, handle(3));
+    D3D12_GPU_DESCRIPTOR_HANDLE table = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+    table.ptr += uint64_t(firstIndex) * m_cbvSrvUavDescSize;
+    const float constants[4] = { float(dstDesc.width), float(dstDesc.height), 1.0f / float(dstDesc.width), 1.0f / float(dstDesc.height) };
+    m_cmdList.drain();
+    m_cmdList->SetComputeRootSignature(m_hudComposeRootSignature.Get());
+    m_cmdList->SetPipelineState(m_hudComposePso.Get());
+    ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
+    m_cmdList->SetDescriptorHeaps(2, heaps);
+    m_cmdList->SetComputeRootDescriptorTable(0, table);
+    m_cmdList->SetComputeRoot32BitConstants(1, 4, constants, 0);
+    m_cmdList->Dispatch((dstDesc.width + 7) / 8, (dstDesc.height + 7) / 8, 1);
+    restoreAfterForeignCommands();
+    copyImage(dst, ImageSubresource{}, composed, ImageSubresource{});
+    transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    // Frame generation reads the upscaled picture without the interface.
+    transitionResource(upscaled, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    flushBarriers();
+    m_frameGenHudless = upscaled->getResource();
+    return tell(true);
+  }
+
   bool D3D12BackendContext::runInjectedUpscaler(D3D12BackendImage* sceneColor, UpscaleRequest request) {
     ContextLock ctxLock(*this);
     if (m_deviceRemoved || !sceneColor || !request.depth)
@@ -887,7 +1229,7 @@ namespace dxup::d3d12 {
 
   bool D3D12BackendContext::runUpscaler(const UpscaleRequest& request) {
     ContextLock ctxLock(*this);
-    if (m_deviceRemoved || request.kind == upscale::Kind::Off || !g_upscalerFactory)
+    if (m_deviceRemoved || request.kind == upscale::Kind::Off || !m_upscalerFactory)
       return false;
     if (!request.color || !request.depth || !request.velocity || !request.output)
       return false;
@@ -988,7 +1330,7 @@ namespace dxup::d3d12 {
       info.outputHeight = outputDesc.height;
       info.settings.hdr = request.hdr;
       info.settings.depthInverted = request.depthInverted;
-      const UpscalerFactory factory = g_upscalerFactory;
+      const UpscalerFactory factory = m_upscalerFactory;
       // The last one has handed over its upscaler: it is done or about to be.
       if (m_upscalerThread.joinable())
         m_upscalerThread.join();
@@ -1138,8 +1480,10 @@ namespace dxup::d3d12 {
       data.cameraFar = frame.cameraFar;
       data.fovY = frame.fovY;
       data.depthInverted = request.depthInverted;
-      // A known far plane says whether depth goes on for ever; else as the upscaler takes it.
-      data.depthInfinite = request.cameraFar > 0.0f ? request.cameraFar >= FLT_MAX : request.depthInverted;
+      // As the upscaler takes it: the far plane worked out from the camera
+      // can come out finite in one frame and infinite in the next, and every
+      // change made the frame generation context anew (flicker).
+      data.depthInfinite = request.depthInverted;
       data.hdr = request.hdr;
       data.reset = frame.reset;
       m_frameGeneration->prepare(m_device->getDevice(), m_cmdList.raw(), data);

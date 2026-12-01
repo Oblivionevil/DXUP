@@ -833,6 +833,7 @@ namespace dxup::d3d12 {
   D3D12BackendContext::D3D12BackendContext(D3D12BackendDevice* device, bool copyOnly)
   : m_device(device), m_copyOnly(copyOnly) {
 #ifdef _WIN32
+    m_upscalerFactory = upscalerFactory();
     m_perfStatsEnabled = perfStatsEnabled();
     m_perfTimingEnabled = perfTimingEnabled();
     m_infoDiagnosticsEnabled = infoDiagnosticsEnabled();

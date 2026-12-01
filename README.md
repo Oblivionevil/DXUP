@@ -133,9 +133,16 @@ through FidelityFX frame generation and hands it the same inputs every
 frame; OptiScaler takes that as the game's FSR frame generation
 (`FGInput=fsrfg` in `OptiScaler.ini`) and can output FSR 4 frame generation
 or XeFG. Without OptiScaler the same works with AMD's own FSR upscaling and
-frame generation (the setup with upscalers brings AMD's DLLs). The
-interface the game draws after the scene is generated with the frames (no
-HUD-less image yet).
+frame generation (the setup with upscalers brings AMD's DLLs). DXUP takes
+the frame before the game's first blended draw into its back buffer as the
+frame without its interface and hands it to frame generation, which keeps
+the interface out of the generated frames.
+
+With `d3d11.upscalerInject`, `d3d11.upscalerQuality = quality|balanced|
+performance|ultra` makes the game render smaller (FidelityFX's size for the
+mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at
+Present; the interface stays out of the upscaler and is laid on top. Only for
+games that render at their swap chain's size.
 
 ## Status and known issues
 

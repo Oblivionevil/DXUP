@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <ffx_api.h>
+#include <ffx_upscale.h>
 #include <ffx_framegeneration.h>
 #include <dx12/ffx_api_dx12.h>
 #include <dx12/ffx_api_framegeneration_dx12.h>
@@ -143,8 +144,13 @@ namespace dxup::framegen {
           ffxCreateContextDescFrameGenerationVersion version = {};
           version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
           version.version = FFX_FRAMEGENERATION_VERSION;
+          // The picture without the interface comes in the back buffer's format.
+          ffxCreateContextDescFrameGenerationHudless hudless = {};
+          hudless.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
+          hudless.hudlessBackBufferFormat = create.backBufferFormat;
           create.header.pNext = &backend.header;
           backend.header.pNext = &version.header;
+          version.header.pNext = &hudless.header;
           const ffxReturnCode_t result = m_create(&m_context, &create.header, nullptr);
           if (result != FFX_API_RETURN_OK) {
             logMessage(LogLevel::Warn, "frame generation: context for %ux%u (render up to %ux%u, fmt %u) failed: error %u",
@@ -194,7 +200,8 @@ namespace dxup::framegen {
           configure.frameGenerationCallbackUserContext = this;
           configure.frameGenerationEnabled = m_preparedFrame == m_frameId;
           configure.allowAsyncWorkloads = false;
-          configure.HUDLessColor = FfxApiResource {};
+          configure.HUDLessColor = m_hudless ? ffxApiGetResourceDX12(m_hudless, FFX_API_RESOURCE_STATE_COMPUTE_READ)
+                                             : FfxApiResource {};
           configure.flags = 0;
           configure.onlyPresentGenerated = false;
           configure.generationRect = { 0, 0, int32_t(m_displayWidth), int32_t(m_displayHeight) };
@@ -202,7 +209,13 @@ namespace dxup::framegen {
           if (m_configure(&m_context, &configure.header) == FFX_API_RETURN_OK && configure.frameGenerationEnabled)
             m_generated.fetch_add(1, std::memory_order_relaxed);
         }
+        m_hudless = nullptr;
         m_frameId++;
+      }
+
+      void setHudless(ID3D12Resource* hudless) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_hudless = hudless;
       }
 
       uint64_t generatedFrames() const override {
@@ -252,6 +265,7 @@ namespace dxup::framegen {
       ffxContext             m_context = nullptr;
       std::atomic<ffxContext> m_callbackContext{ nullptr };   // m_context for the swap chain's thread
       IDXGISwapChain4*       m_swapChain = nullptr;   // owned by the caller
+      ID3D12Resource*        m_hudless = nullptr;     // this frame's, owned by the backend context
       uint32_t               m_displayWidth = 0, m_displayHeight = 0;
       DXGI_FORMAT            m_format = DXGI_FORMAT_UNKNOWN;
       uint32_t               m_contextDisplayWidth = 0, m_contextDisplayHeight = 0;
@@ -263,6 +277,37 @@ namespace dxup::framegen {
       std::atomic<uint64_t>  m_generated{ 0 };
     };
 
+  }
+
+  bool upscaleRenderSize(const std::wstring& runtimeDir, uint32_t quality, uint32_t width, uint32_t height,
+                         uint32_t& renderWidth, uint32_t& renderHeight) {
+    // The provider first (the loader finds it among the loaded modules).
+    const std::wstring provider = runtimeDir + L"\\amd_fidelityfx_upscaler_dx12.dll";
+    if (!LoadLibraryExW(provider.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS))
+      return false;
+    HMODULE loader = nullptr;
+    for (const wchar_t* name : { L"\\amd_fidelityfx_loader_dx12.dll", L"\\amd_fidelityfx_dx12.dll" }) {
+      const std::wstring path = runtimeDir + name;
+      loader = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+      if (loader)
+        break;
+    }
+    auto query = loader ? reinterpret_cast<PfnFfxQuery>(GetProcAddress(loader, "ffxQuery")) : nullptr;
+    if (!query)
+      return false;
+    uint32_t outWidth = 0, outHeight = 0;
+    ffxQueryDescUpscaleGetRenderResolutionFromQualityMode desc = {};
+    desc.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE;
+    desc.displayWidth = width;
+    desc.displayHeight = height;
+    desc.qualityMode = quality;
+    desc.pOutRenderWidth = &outWidth;
+    desc.pOutRenderHeight = &outHeight;
+    if (query(nullptr, &desc.header) != FFX_API_RETURN_OK || !outWidth || !outHeight || outWidth > width || outHeight > height)
+      return false;
+    renderWidth = outWidth;
+    renderHeight = outHeight;
+    return true;
   }
 
   std::shared_ptr<FrameGeneration> createSwapChain(const std::wstring& runtimeDir, IDXGIFactory* factory,
@@ -280,6 +325,10 @@ namespace dxup::framegen {
 #elif defined(_WIN32)
 
 namespace dxup::framegen {
+
+  bool upscaleRenderSize(const std::wstring&, uint32_t, uint32_t, uint32_t, uint32_t&, uint32_t&) {
+    return false;
+  }
 
   std::shared_ptr<FrameGeneration> createSwapChain(const std::wstring&, IDXGIFactory*, ID3D12CommandQueue*, HWND,
       DXGI_SWAP_CHAIN_DESC1*, DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGISwapChain1**, std::string& error) {

@@ -94,6 +94,10 @@ namespace Dxup.Manager
                 new Option("Intel XeSS", "xess"));
             SetOptions(FrameGenBox, plain,
                 new Option(Loc.T("OptOff"), "off"), new Option("AMD FSR", "fsr"));
+            SetOptions(UpscalerQualityBox, plain,
+                new Option(Loc.T("OptQualityNative"), "native"), new Option(Loc.T("OptQualityQuality"), "quality"),
+                new Option(Loc.T("OptQualityBalanced"), "balanced"), new Option(Loc.T("OptQualityPerformance"), "performance"),
+                new Option(Loc.T("OptQualityUltra"), "ultra"));
             SetOptions(VSyncBox, value => Loc.F("OptVSyncInterval", value),
                 new Option(Loc.T("OptGame"), null), new Option(Loc.T("OptOff"), 0), new Option(Loc.T("OptOn"), 1));
             SetOptions(FramesBox, plain,
@@ -419,6 +423,7 @@ namespace Dxup.Manager
             Select(UpscalerBox, settings.Upscaler);
             UpscalerAutoBox.IsChecked = settings.UpscalerAuto;
             Select(FrameGenBox, settings.FrameGeneration ? "fsr" : "off");
+            Select(UpscalerQualityBox, settings.UpscalerQuality);
             UpscalerInjectBox.IsChecked = settings.UpscalerInject;
             SpatialBox.IsChecked = settings.SpatialUpscale;
             Select(RenderScaleBox, settings.RenderScale);
@@ -717,6 +722,8 @@ namespace Dxup.Manager
             UpscalerInjectBox.IsEnabled = UpscalerAutoBox.IsEnabled;
             // Frame generation takes the upscaler's inputs.
             FrameGenBox.IsEnabled = UpscalerAutoBox.IsEnabled;
+            // A smaller render size needs DXUP's own anti-aliasing (it scales the whole frame).
+            UpscalerQualityBox.IsEnabled = UpscalerAutoBox.IsEnabled && UpscalerInjectBox.IsChecked == true;
             // The sharpening of DXUP's upscale at Present.
             SharpnessSlider.IsEnabled = SpatialBox.IsChecked == true || (RenderScaleBox.SelectedItem as Option)?.Value != null;
         }
@@ -799,6 +806,7 @@ namespace Dxup.Manager
             settings.Upscaler = Value<string>(UpscalerBox) ?? "off";
             settings.UpscalerAuto = UpscalerAutoBox.IsChecked == true;
             settings.FrameGeneration = Value<string>(FrameGenBox) == "fsr";
+            settings.UpscalerQuality = Value<string>(UpscalerQualityBox) ?? "native";
             settings.UpscalerInject = UpscalerInjectBox.IsChecked == true;
             settings.SpatialUpscale = SpatialBox.IsChecked == true;
             settings.RenderScale = (RenderScaleBox.SelectedItem as Option)?.Value as double?;

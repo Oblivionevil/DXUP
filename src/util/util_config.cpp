@@ -549,6 +549,11 @@ namespace dxup {
     overrides.upscalerJitterScale[1] = config.getFloat("d3d11.upscalerJitterScaleY", 1.0f);
     overrides.upscalerAuto = config.getBool("d3d11.upscalerAuto", false);
     overrides.upscalerInject = config.getBool("d3d11.upscalerInject", false);
+    {
+      const std::string quality = config.getString("d3d11.upscalerQuality", "native");
+      overrides.upscalerQuality = quality == "quality" ? 1 : quality == "balanced" ? 2 : quality == "performance" ? 3
+        : quality == "ultra" || quality == "ultraperformance" ? 4 : 0;
+    }
     overrides.upscalerBuiltin = config.getBool("d3d11.upscalerBuiltin", true);
     overrides.spatialUpscale = config.getString("dxgi.upscale", "off") == "spatial";
     overrides.spatialSharpness = (std::min)((std::max)(config.getFloat("dxgi.upscaleSharpness", 0.2f), 0.0f), 1.0f);

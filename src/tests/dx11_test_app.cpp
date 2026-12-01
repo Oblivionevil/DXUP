@@ -532,6 +532,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
+        {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
         {"async_shaders", &Dx11TestApp::testAsyncShaders},
         {"upscaler_replace", &Dx11TestApp::testUpscalerReplace},
         {"pipeline_precompile", &Dx11TestApp::testPipelinePrecompile},
@@ -11041,6 +11042,44 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       if (at == std::string::npos || generated < 100) {
         error = at == std::string::npos ? "no frame generation swap chain" : "only " + std::to_string(generated) + " frames generated";
         return false;
+      }
+      return true;
+    }
+
+    // dxup.conf d3d11.upscalerQuality = performance with DXUP's own TAA and
+    // frame generation (the turning camera at 640x640 with an interface in
+    // a corner): the application gets a 320x320 back buffer (FidelityFX's
+    // size), the upscaler scales its frame up at Present with the interface
+    // kept out and laid on top, and frames are generated. 64-bit with the
+    // FidelityFX runtime in dxup_upscalers next to the DLLs.
+    bool testUpscalerQuality(std::string& error) {
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string dir = path;
+      dir.resize(dir.find_last_of('\\') + 1);
+      if (!runsOnDxup() || sizeof(void*) != 8
+       || GetFileAttributesA((dir + "dxup_upscalers\\amd_fidelityfx_framegeneration_dx12.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        error = "SKIP: needs DXUP (64-bit) and the FidelityFX runtime in dxup_upscalers";
+        return false;
+      }
+      if (!runChildWithConfig("d3d11.upscaler = fsr\nd3d11.upscalerInject = true\nd3d11.upscalerQuality = performance\ndxgi.frameGeneration = fsr\n",
+            "--upscaler-inject-child 640 hud", error))
+        return false;
+      std::string log;
+      for (const char* name : { "logdxup_dxgi.log", "logdxup.log" }) {
+        if (FILE* file = _fsopen((dir + name).c_str(), "rb", _SH_DENYNO)) {
+          char chunk[4096];
+          for (size_t read; (read = std::fread(chunk, 1, sizeof(chunk), file)) > 0;)
+            log.append(chunk, read);
+          std::fclose(file);
+        }
+      }
+      for (const char* expected : { "the game renders 320x320 for 640x640", "upscaler: FSR for 640x640 (render up to 320x320",
+                                    "the interface (320x320) is kept out of the upscaler", "frames generated" }) {
+        if (log.find(expected) == std::string::npos) {
+          error = std::string("the log lacks \"") + expected + "\"";
+          return false;
+        }
       }
       return true;
     }
@@ -25858,7 +25897,7 @@ void main(uint2 id : SV_DispatchThreadID) {
 
 namespace {
   // See testUpscalerInjectDetect. Returns 0 or the failed check.
-  int runUpscalerInjectChild(UINT size = 128) {
+  int runUpscalerInjectChild(UINT size = 128, bool hud = false) {
     const bool dxup = runsOnDxup();
     char dllPath[MAX_PATH] = {};
     std::string profilePath;
@@ -25952,7 +25991,12 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
      || !compiler.compile(kInterfacePs, "main", "ps_5_0", blob, error)
      || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, interfacePs.GetAddressOf())))
       return 4;
-    D3D11_TEXTURE2D_DESC desc = { size, size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+    // The scene at the back buffer's size (d3d11.upscalerQuality gives a
+    // smaller one than asked for, as dxgi.renderScale does).
+    DXGI_SWAP_CHAIN_DESC madeDesc = {};
+    swapChain->GetDesc(&madeDesc);
+    const UINT sceneSize = madeDesc.BufferDesc.Width ? madeDesc.BufferDesc.Width : size;
+    D3D11_TEXTURE2D_DESC desc = { sceneSize, sceneSize, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
     ComPtr<ID3D11Texture2D> scene, depth, backBuffer;
     ComPtr<ID3D11RenderTargetView> sceneRtv, backRtv;
@@ -25982,7 +26026,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     const float nearPlane = 0.5f, farPlane = 200.0f, focal = 1.0f / std::tan(0.6f);
     const float proj[16] = { focal, 0, 0, 0, 0, focal, 0, 0, 0, 0, farPlane / (farPlane - nearPlane), 1,
                              0, 0, -nearPlane * farPlane / (farPlane - nearPlane), 0 };
-    D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+    D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(sceneSize), float(sceneSize), 0.0f, 1.0f };
     uint32_t foundAt = 0;
     // The camera stands still for the first 150 frames (a menu): DXUP
     // upscales without motion then, and frames 120 and 121 differ (jitter);
@@ -26038,6 +26082,28 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       context->PSSetShader(interfacePs.Get(), nullptr, 0);
       context->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
       context->Draw(3, 0);
+      // An interface on top (hud): a blended draw into a corner of the back
+      // buffer, which DXUP keeps out of what the upscaler takes.
+      if (hud) {
+        static ComPtr<ID3D11BlendState> blend;
+        if (!blend) {
+          D3D11_BLEND_DESC blendDesc = {};
+          blendDesc.RenderTarget[0].BlendEnable = TRUE;
+          blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+          blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+          blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+          blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+          blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+          blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+          blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+          device->CreateBlendState(&blendDesc, blend.GetAddressOf());
+        }
+        const D3D11_VIEWPORT corner = { 0.0f, 0.0f, float(sceneSize) / 4, float(sceneSize) / 8, 0.0f, 1.0f };
+        context->RSSetViewports(1, &corner);
+        context->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
+        context->Draw(3, 0);
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+      }
       ID3D11ShaderResourceView* noSrv = nullptr;
       context->PSSetShaderResources(0, 1, &noSrv);
       if (step == 120 || step == 121)
@@ -28038,7 +28104,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--async-shaders-child") == 0)
     return runAsyncShadersChild();
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-inject-child") == 0)
-    return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u);
+    return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u, argc > 3 && std::strcmp(argv[3], "hud") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)
     return runUpscalerAutoChild();
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)

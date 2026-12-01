@@ -59,6 +59,7 @@ framegen_inc = []
 if host_machine.cpu_family() == 'x86_64' and get_option('ffx_sdk') != ''
   framegen_args += ['-DDXUP_HAVE_FFX']
   framegen_inc += include_directories(get_option('ffx_sdk') / 'api' / 'include',
+                                      get_option('ffx_sdk') / 'upscalers' / 'include',
                                       get_option('ffx_sdk') / 'framegeneration' / 'include')
 endif
 

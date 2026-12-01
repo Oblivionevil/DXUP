@@ -1799,6 +1799,7 @@ namespace dxup {
         if (m_injectTaa->atPresent())
           runInjectedPass();
         m_injectTaa->endFrame();
+        m_injectHudlessTaken = false;
       }
     }
 
@@ -1993,6 +1994,25 @@ namespace dxup {
       }
       auto* dsvView = static_cast<D3D11DepthStencilView*>(m_state.om.depthStencilView);
       auto* rtv = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[0]);
+      // The frame without its interface: the back buffer before the first
+      // blended draw into it after the upscaler's place (post-processing
+      // writes it opaque, the interface blends). For d3d11.upscalerQuality
+      // and frame generation.
+      if ((m_overrides.upscalerQuality != 0 || m_overrides.frameGeneration) && !m_injectHudlessTaken && m_injectTaa->inserted() && rtv && isSwapChainView(rtv)) {
+        D3D11_BLEND_DESC blend = {};
+        if (m_state.om.blendState)
+          m_state.om.blendState->GetDesc(&blend);
+        if (blend.RenderTarget[0].BlendEnable) {
+          m_injectHudlessTaken = true;
+          ComPtr<ID3D11Resource> resource;
+          rtv->GetResource(resource.GetAddressOf());
+          readForcedMsaa(resource.Get());
+          if (IBackendImage* image = getBackendImage(resource.Get()))
+            m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
+              static_cast<d3d12::D3D12BackendContext*>(backend)->captureHudless(image);
+            });
+        }
+      }
       D3D11_DEPTH_STENCIL_DESC ds = {};
       ds.DepthEnable = TRUE;
       ds.DepthFunc = D3D11_COMPARISON_LESS;
@@ -2148,6 +2168,10 @@ namespace dxup {
                  || colorFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
       request.depthInverted = m_injectTaa->depthInverted();
       request.reset = m_injectTaa->takeHistoryReset();
+      // d3d11.upscalerQuality: the game renders smaller and the upscaler
+      // takes the whole frame at Present (deferInjectedUpscale); here only
+      // the depth and the request are kept.
+      const bool atPresent = m_overrides.upscalerQuality != 0;
       if (m_injectTaa->stillUpscaling()) {
         // The camera stands still: no motion. Every eighth frame the image
         // is compared with the one eight frames before.
@@ -2160,18 +2184,21 @@ namespace dxup {
         auto ready = m_injectReady;
         auto probe = m_injectTaa->stillProbe();
         const bool probeFrame = m_injectTaa->stillProbeFrame();
-        m_backendCtx->executeOnBackend([colorImage, colorFormat, depthImage, request, ready, probe, probeFrame](IBackendContext* backend) {
+        m_backendCtx->executeOnBackend([colorImage, colorFormat, depthImage, request, ready, probe, probeFrame, atPresent](IBackendContext* backend) {
           auto* d3d12Backend = static_cast<d3d12::D3D12BackendContext*>(backend);
           if (probeFrame && probe)
             d3d12Backend->calibrateCamera(colorImage, colorFormat, depthImage, DXGI_FORMAT_UNKNOWN, 0, nullptr, probe, 0);
-          ready->store(d3d12Backend->runInjectedUpscaler(colorImage, request), std::memory_order_relaxed);
+          if (atPresent)
+            d3d12Backend->deferInjectedUpscale(request, ready);
+          else
+            ready->store(d3d12Backend->runInjectedUpscaler(colorImage, request), std::memory_order_relaxed);
         });
         writeForcedMsaaImage(color, true);
         return;
       }
       if (m_injectTaa->state() == InjectTaa::State::Calibrating) {
         // The upscaler is made while the camera is measured.
-        if (m_injectPreparedFor != color) {
+        if (m_injectPreparedFor != color && !atPresent) {
           m_injectPreparedFor = color;
           d3d12::UpscaleRequest prepare = request;
           prepare.prepareOnly = true;
@@ -2202,7 +2229,7 @@ namespace dxup {
       }
       const taa_inject::Candidate camera = m_injectTaa->camera();
       auto ready = m_injectReady;
-      m_backendCtx->executeOnBackend([colorImage, request, cameras, frame, camera, ready](IBackendContext* backend) mutable {
+      m_backendCtx->executeOnBackend([colorImage, request, cameras, frame, camera, ready, atPresent](IBackendContext* backend) mutable {
         std::vector<uint8_t> current, previous;
         if (!cameras->pair(camera.slot, frame, current, previous)
          || !taa_inject::clipToPrevClip(current, previous, camera.offset, camera.layout, request.clipRows)) {
@@ -2212,8 +2239,11 @@ namespace dxup {
         // Near, far and field of view for the upscaler (and frame generation).
         if (!current.empty())
           taa_inject::cameraValues(current, camera.offset, camera.layout, request.cameraNear, request.cameraFar, request.cameraFovY);
-        ready->store(static_cast<d3d12::D3D12BackendContext*>(backend)->runInjectedUpscaler(colorImage, request),
-          std::memory_order_relaxed);
+        auto* d3d12Backend = static_cast<d3d12::D3D12BackendContext*>(backend);
+        if (atPresent)
+          d3d12Backend->deferInjectedUpscale(request, ready);
+        else
+          ready->store(d3d12Backend->runInjectedUpscaler(colorImage, request), std::memory_order_relaxed);
       });
       // The image holds the result now, all of it.
       writeForcedMsaaImage(color, true);
@@ -4412,6 +4442,7 @@ namespace dxup {
     // the viewports shifted by the jitter, and of which frame.
     std::unique_ptr<InjectTaa> m_injectTaa;
     bool     m_injectViewportJittered = false;
+    bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
     uint64_t m_injectJitterFrame = 0;
     // The scissor rects last sent to the backend (see sendScissorRects).
     Rect     m_sentScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};

@@ -795,6 +795,31 @@ namespace dxup {
   // that share of the size asked for (0: the window's). Else, in a window
   // with stretched buffers smaller than its client area in both directions,
   // the real buffers get the client area. Otherwise false, all unchanged.
+  inline std::wstring frameGenerationRuntimeDir();
+
+  // d3d11.upscalerQuality (with DXUP's own TAA): the size the application
+  // renders at for a real size, from FidelityFX (OptiScaler's ratio when it
+  // is loaded) or FidelityFX's own ratios. False for native.
+  inline bool upscalerQualitySize(UINT width, UINT height, UINT& appWidth, UINT& appHeight) {
+    const UserOverrides& overrides = UserOverrides::get();
+    if (!overrides.upscalerQuality || !overrides.upscaler || !overrides.upscalerInject || !width || !height)
+      return false;
+    uint32_t renderWidth = 0, renderHeight = 0;
+    const bool asked = framegen::upscaleRenderSize(frameGenerationRuntimeDir(), overrides.upscalerQuality, width, height,
+      renderWidth, renderHeight);
+    if (!asked) {
+      static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+      const float ratio = kRatios[(std::min)(overrides.upscalerQuality, 4u)];
+      renderWidth = (std::max)(1u, UINT(float(width) / ratio + 0.5f));
+      renderHeight = (std::max)(1u, UINT(float(height) / ratio + 0.5f));
+    }
+    appWidth = renderWidth;
+    appHeight = renderHeight;
+    logMessage(LogLevel::Warn, "d3d11.upscalerQuality %u: the game renders %ux%u for %ux%u (%s), the upscaler scales up at Present",
+      overrides.upscalerQuality, appWidth, appHeight, width, height, asked ? "FidelityFX's size" : "FidelityFX's ratio");
+    return appWidth < width || appHeight < height;
+  }
+
   inline bool spatialUpscaleSize(HWND window, bool windowed, DXGI_SCALING scaling, UINT& width, UINT& height,
                                  UINT& appWidth, UINT& appHeight) {
     const UserOverrides& overrides = UserOverrides::get();
@@ -802,6 +827,15 @@ namespace dxup {
     const bool haveClient = window && GetClientRect(window, &client);
     const UINT clientWidth = haveClient ? UINT(client.right - client.left) : 0;
     const UINT clientHeight = haveClient ? UINT(client.bottom - client.top) : 0;
+    if (overrides.upscalerQuality && overrides.upscaler && overrides.upscalerInject) {
+      const UINT realWidth = width ? width : clientWidth, realHeight = height ? height : clientHeight;
+      if (upscalerQualitySize(realWidth, realHeight, appWidth, appHeight)) {
+        width = realWidth;
+        height = realHeight;
+        return true;
+      }
+      return false;
+    }
     if (overrides.renderScale < 1.0f) {
       const UINT realWidth = width ? width : clientWidth, realHeight = height ? height : clientHeight;
       if (!realWidth || !realHeight)
@@ -2245,7 +2279,11 @@ namespace dxup {
         auto* d3d12Context = static_cast<d3d12::D3D12BackendContext*>(backendContext);
         // dxgi.sdrGamma: scaled into a picture of the real size first.
         IBackendImage* scaled = promotedBuffers() ? gammaImageFor(presentImage) : presentImage;
-        if (!d3d12Context->scaleImage(scaled, source, UserOverrides::get().spatialSharpness)) {
+        // d3d11.upscalerQuality: the injected upscaler's frame (FidelityFX,
+        // or what OptiScaler puts in its place) when this frame has one.
+        if (d3d12Context->presentInjectedUpscale(scaled, source)) {
+          // Scaled already.
+        } else if (!d3d12Context->scaleImage(scaled, source, UserOverrides::get().spatialSharpness)) {
           static bool warned = false;
           if (!warned)
             logMessage(LogLevel::Warn, "dxgi.upscale: scaling the back buffer failed");
@@ -2300,9 +2338,13 @@ namespace dxup {
       }
       if (dxupFpsOverlayEnabled() && m_proxyBackendImage && presentImage)
         m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backendContext), presentImage);
-      // dxgi.frameGeneration: this frame's settings before its Present.
-      if (m_frameGeneration)
+      // dxgi.frameGeneration: this frame's settings before its Present, with
+      // its picture without the interface when DXUP took one.
+      if (m_frameGeneration) {
+        if (presentImage)
+          m_frameGeneration->setHudless(static_cast<d3d12::D3D12BackendContext*>(backendContext)->takeFrameGenerationHudless(presentImage));
         m_frameGeneration->beforePresent();
+      }
 
       backendContext->presentImage(presentImage);
       backendContext->suspendPredication(false);

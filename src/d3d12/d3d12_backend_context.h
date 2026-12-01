@@ -158,6 +158,9 @@ namespace dxup::d3d12 {
   // which links the backend too): d3d11.dll hands its factory over here.
   using UpscalerFactory = std::unique_ptr<upscale::Upscaler> (*)(const upscale::CreateInfo&, std::string&);
   void setUpscalerFactory(UpscalerFactory factory);
+  // The factory of the DLL whose code is running (each DXUP DLL has its
+  // own copy of this code; only d3d11.dll and the legacy core set one).
+  UpscalerFactory upscalerFactory();
 
   class D3D12BackendContext final : public IBackendContext {
   public:
@@ -363,6 +366,20 @@ namespace dxup::d3d12 {
     // copied in, the result (in a texture of DXUP's that allows UAVs) copied
     // back; request.color and output are filled in here.
     bool runInjectedUpscaler(D3D12BackendImage* sceneColor, UpscaleRequest request);
+    // d3d11.upscalerQuality: the injected upscaler at Present instead. At the
+    // insertion point the scene depth is copied and the request (camera,
+    // jitter) kept; presentInjectedUpscale then scales the application's
+    // whole frame (color, at render size) up into dst (the real buffer's
+    // size). ready is told whether it ran (the scene is jittered then).
+    bool deferInjectedUpscale(UpscaleRequest request, std::shared_ptr<std::atomic<bool>> ready);
+    bool presentInjectedUpscale(IBackendImage* dst, IBackendImage* color);
+    // The application's back buffer as it is before the first blended draw
+    // into it after the injected upscaler's place: the frame without its
+    // interface (on the worker, from the application thread's draw).
+    void captureHudless(IBackendImage* backBuffer);
+    // At Present: the frame without its interface at presentImage's size for
+    // frame generation (null: none this frame); kept until the frame after.
+    ID3D12Resource* takeFrameGenerationHudless(IBackendImage* presentImage);
     // dxup.conf dxgi.upscale: src (single-sampled) scaled up to fill dst,
     // then sharpened (sharpness 0-1, 0 off); dst ends in COPY_DEST.
     bool scaleImage(IBackendImage* dst, IBackendImage* src, float sharpness);
@@ -1325,6 +1342,9 @@ namespace dxup::d3d12 {
     // Upscaling (runUpscaler): the upscaler, the motion vector pass and the
     // motion and depth textures it writes at render resolution.
     std::unique_ptr<upscale::Upscaler> m_upscaler;
+    // The factory of the DLL that made this context: dxgi.dll's copy of the
+    // backend code (Present: presentInjectedUpscale) has none of its own.
+    UpscalerFactory             m_upscalerFactory = nullptr;
     std::shared_ptr<framegen::FrameGeneration> m_frameGeneration;
     // Created on a thread of its own (FSR and XeSS compile their pipelines
     // for hundreds of milliseconds): the game's pass runs until it is there.
@@ -1369,6 +1389,25 @@ namespace dxup::d3d12 {
     Rc<IBackendImage>           m_injectDepth;
     D3D12BackendImage* shaderReadableDepth(D3D12BackendImage* depth);
     Rc<IBackendImage>           m_injectOutput;
+    // deferInjectedUpscale / presentInjectedUpscale.
+    Rc<IBackendImage>           m_presentDepth;
+    Rc<IBackendImage>           m_presentInput;
+    Rc<IBackendImage>           m_presentOutput;
+    UpscaleRequest              m_presentRequest;
+    bool                        m_presentPending = false;
+    std::shared_ptr<std::atomic<bool>> m_presentReady;
+    // captureHudless: this frame's picture without the interface, the
+    // upscaled ones (two, frame generation reads the last one while the
+    // next is made) and the frame with the interface laid on top.
+    Rc<IBackendImage>           m_hudless;
+    bool                        m_hudlessValid = false;
+    Rc<IBackendImage>           m_hudlessOutputs[2];
+    uint32_t                    m_hudlessOutputIndex = 0;
+    Rc<IBackendImage>           m_presentComposed;
+    ID3D12Resource*             m_frameGenHudless = nullptr;
+    ComPtr<ID3D12RootSignature> m_hudComposeRootSignature;
+    ComPtr<ID3D12PipelineState> m_hudComposePso;
+    bool createHudComposePass();
     uint32_t                    m_upscalerSettings = 0;
     bool ensureUpscaleTextures(uint32_t width, uint32_t height);
     // Everything a foreign library may have changed on the command list.
