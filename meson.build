@@ -1,5 +1,5 @@
 project('dxup', ['c', 'cpp'],
-  version : '1.1.1',
+  version : '1.1.2',
   default_options : [
     'cpp_std=c++17',
     'warning_level=2',
