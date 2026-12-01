@@ -7,6 +7,7 @@
 #include <mutex>
 #include <new>
 #include <utility>
+#include "../util/util_optiscaler.h"
 
 static HINSTANCE s_dxgiDllInstance = nullptr;
 
@@ -176,6 +177,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
       s_dxgiDllInstance = hinstDLL;
       DisableThreadLibraryCalls(hinstDLL);
       logMessage(LogLevel::Info, "DXUP dxgi.dll loaded (DLL_PROCESS_ATTACH)");
+      loadOptiScalerIfPresent();
       break;
     case DLL_PROCESS_DETACH:
       logMessage(LogLevel::Info, "DXUP dxgi.dll unloading (DLL_PROCESS_DETACH)");

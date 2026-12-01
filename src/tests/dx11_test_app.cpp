@@ -526,6 +526,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"sdr_gamma", &Dx11TestApp::testSdrGamma},
         {"rcas_reference", &Dx11TestApp::testRcasReference},
         {"sharpen_present", &Dx11TestApp::testSharpenPresent},
+        {"optiscaler_load", &Dx11TestApp::testOptiScalerLoad},
         {"always_on_top", &Dx11TestApp::testAlwaysOnTop},
         {"glitch_report", &Dx11TestApp::testGlitchReport},
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
@@ -10931,6 +10932,30 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       }
       if (ownMarker)
         DeleteFileA(marker.c_str());
+      return passed;
+    }
+
+    // OptiScaler.dll next to the game (here a copy of Windows' msimg32.dll
+    // under that name, which does nothing when it loads): DXUP's DLLs load it
+    // when they load, Windows' Direct3D does not (see runOptiScalerChild).
+    bool testOptiScalerLoad(std::string& error) {
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string target = path;
+      target.resize(target.find_last_of('\\') + 1);
+      target += "OptiScaler.dll";
+      if (GetFileAttributesA(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        error = "SKIP: an OptiScaler.dll lies next to the test program";
+        return false;
+      }
+      char system[MAX_PATH] = {};
+      GetSystemDirectoryA(system, MAX_PATH);
+      if (!CopyFileA((std::string(system) + "\\msimg32.dll").c_str(), target.c_str(), TRUE)) {
+        error = "cannot copy msimg32.dll to " + target;
+        return false;
+      }
+      const bool passed = runChildProcess("--optiscaler-child", error);
+      DeleteFileA(target.c_str());
       return passed;
     }
 
@@ -26458,6 +26483,16 @@ float4 main() : SV_Target { return color; }
     return result;
   }
 
+  // See testOptiScalerLoad. Returns 0 or the failed check.
+  int runOptiScalerChild() {
+    const bool loaded = GetModuleHandleA("OptiScaler.dll") != nullptr;
+    if (loaded != runsOnDxup()) {
+      std::printf("OptiScaler.dll %s\n", loaded ? "loaded without DXUP" : "not loaded by DXUP");
+      return 2;
+    }
+    return 0;
+  }
+
   // See testGlitchReport. Returns 0 or the failed check.
   int runGlitchChild() {
     WNDCLASSA windowClass = {};
@@ -27966,6 +28001,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)
     return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0, argc > 2 && std::strcmp(argv[2], "gamma") == 0,
       argc > 2 && std::strcmp(argv[2], "sharpen") == 0);
+  if (argc > 1 && std::strcmp(argv[1], "--optiscaler-child") == 0)
+    return runOptiScalerChild();
   if (argc > 1 && std::strcmp(argv[1], "--topmost-child") == 0)
     return runTopmostChild();
   if (argc > 1 && std::strcmp(argv[1], "--glitch-child") == 0)

@@ -16,6 +16,7 @@
 #include <exception>
 #include <intrin.h>
 #include <cstring>
+#include "../util/util_optiscaler.h"
 
 using namespace dxup;
 
@@ -332,6 +333,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
       logMessage(LogLevel::Info, "DXUP d3d11.dll loaded (DLL_PROCESS_ATTACH)");
       d3d12::setUpscalerFactory(&createUpscaler);
       installExceptionTrace(hinstDLL);
+      loadOptiScalerIfPresent();
       break;
     case DLL_PROCESS_DETACH:
       logMessage(LogLevel::Info, "DXUP d3d11.dll unloading (DLL_PROCESS_DETACH)");

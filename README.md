@@ -108,6 +108,16 @@ missing until it is drawn again.
 The full list with explanations is in `dxup.conf.example` in the portable
 zip and in [`src/util/util_config.h`](src/util/util_config.h).
 
+### OptiScaler
+
+[OptiScaler](https://github.com/optiscaler/OptiScaler) is usually installed
+as `dxgi.dll`, which is DXUP's. Rename it to **`OptiScaler.dll`** instead
+(a name it supports) and put it with its files next to the game's
+executable (or DXUP's DLLs): DXUP's DLLs load it when the game starts, as
+early as it would load as `dxgi.dll`. With `dxup_info_log.txt` the log says
+"OptiScaler.dll loaded". OptiScaler is 64-bit only; 32-bit games do not
+load it. Install it under one name only.
+
 ## Status and known issues
 
 - DXUP is tested on one PC with an NVIDIA GeForce RTX 5090. Other NVIDIA,

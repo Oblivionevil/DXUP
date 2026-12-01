@@ -3,6 +3,7 @@
 #include "d3d9_objects.h"
 
 #include "../util/util_types.h"
+#include "../util/util_optiscaler.h"
 
 using namespace dxup;
 
@@ -36,6 +37,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(instance);
     logMessage(LogLevel::Info, "DXUP d3d9.dll loaded (DLL_PROCESS_ATTACH)");
+    loadOptiScalerIfPresent();
   }
   return TRUE;
 }
