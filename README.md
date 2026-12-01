@@ -75,6 +75,8 @@ dxgi.alwaysOnTopHotkey = ctrl+alt+t  # global key that turns it off and on ("off
 dxgi.alwaysOnTopFocus = true   # with alwaysOnTop: the game takes the keyboard focus back from other programs
 dxgi.disableWinKey = true      # the Windows key does nothing while the game is in the foreground
 dxgi.disableAltTab = true      # Alt+Tab does nothing while the game is in the foreground
+dxgi.menu = false              # no in-game menu (on by default)
+dxgi.menuKey = ctrl+f10        # the key that opens it (default: home)
 dxgi.upscale = spatial         # scale a back buffer smaller than the window with DXUP's filter
 dxgi.spoofVendor = nvidia      # the game sees an NVIDIA, AMD or Intel GPU; DXUP renders on the real one
 d3d9.shaderCompiler = fxc      # Direct3D 7-9 shaders through Microsoft's HLSL compiler, not DXUP's
@@ -85,6 +87,15 @@ ddraw.backend = d3d12          # the same for DirectDraw and Direct3D 7
 d3d12.recordThread = true      # experimental: a second thread records DXUP's Direct3D 12 commands
 d3d12.submitThread = true      # command lists go to the GPU on a thread of their own
 ```
+
+DXUP's in-game menu opens with Home (dxgi.menuKey) while the game is in the
+foreground: the arrow keys choose a line and change it, Enter acts, Esc
+closes, and the game does not see those keys while the menu is open. The
+upscaler and its sharpness, frame generation, RCAS sharpening, the frame rate
+limit and the frame rate display change at once (frame generation and RCAS
+when they were on at the start); render resolution and anisotropic filtering
+at the next start. "Save" keeps the values in %LOCALAPPDATA%\DXUP\games.user.cfg,
+which DXUP reads after games.cfg and the DXUP Manager takes over into it.
 
 Direct3D 7-9 shaders are compiled by DXUP itself, straight from the game's
 shader code to DXBC, in a fraction of a millisecond when the game creates

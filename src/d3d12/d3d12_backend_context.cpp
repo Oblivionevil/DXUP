@@ -3912,7 +3912,7 @@ namespace dxup::d3d12 {
 
   void D3D12BackendContext::blitPixels(IBackendImage* dst, uint32_t dstX, uint32_t dstY,
                                         uint32_t width, uint32_t height,
-                                        const uint32_t* rgbaPixels) {
+                                        const uint32_t* rgbaPixels, uint32_t texelBytes) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
     if (perfStatsEnabled() && !m_copyOnly)
@@ -3925,7 +3925,7 @@ namespace dxup::d3d12 {
       return;
 
     // Row pitch must be aligned to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256)
-    const uint32_t rowPitch = (width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
+    const uint32_t rowPitch = (width * texelBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)
                             & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
     const uint64_t totalSize = uint64_t(rowPitch) * height;
 
@@ -3937,8 +3937,9 @@ namespace dxup::d3d12 {
     if (!allocateUploadScratch(totalSize, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &upload, &uploadOffset, &uploadPtr))
       return;
     auto* mapped = static_cast<uint8_t*>(uploadPtr);
+    const auto* source = reinterpret_cast<const uint8_t*>(rgbaPixels);
     for (uint32_t y = 0; y < height; y++)
-      memcpy(mapped + y * rowPitch, rgbaPixels + y * width, width * 4);
+      memcpy(mapped + size_t(y) * rowPitch, source + size_t(y) * width * texelBytes, size_t(width) * texelBytes);
 
     // Source: upload buffer with placed footprint
     D3D12_TEXTURE_COPY_LOCATION srcLoc = {};

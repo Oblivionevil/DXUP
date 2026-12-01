@@ -325,9 +325,10 @@ namespace dxup::d3d12 {
     // next to the DLL for the statistics alone).
     bool frameTimingEnabled() const { return m_frameTimer.enabled(); }
 
-    // FPS overlay blit — copies RGBA pixel data onto a target image (must be in COPY_DEST)
+    // Overlays (frame rate, menu): copies texels of the image's format
+    // (texelBytes each, rows without padding) onto it.
     void blitPixels(IBackendImage* dst, uint32_t dstX, uint32_t dstY,
-                    uint32_t width, uint32_t height, const uint32_t* rgbaPixels);
+                    uint32_t width, uint32_t height, const uint32_t* rgbaPixels, uint32_t texelBytes = 4);
 
     // Deferred context support
     void closeForSubmission() override;
@@ -1569,7 +1570,7 @@ namespace dxup::d3d12 {
     int64_t m_pacedGpuEnd = 0;
     FrameTimer m_frameTimer;
     LatencyPacer m_latencyPacer;
-    FrameLimiter m_frameLimiter{ latencyFrameRate(), 0.0 };
+    FrameLimiter m_frameLimiter{ latencyFrameRate, 0.0 };
     uint64_t m_pacedFrame = 0;
     int64_t m_pacingReturn = 0;
     HANDLE m_pacingTimer = nullptr;

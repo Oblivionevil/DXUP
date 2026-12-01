@@ -36,6 +36,8 @@ namespace Dxup.Shared
         public bool AlwaysOnTopFocus;    // with AlwaysOnTop: the game takes the keyboard focus back from other programs
         public bool DisableWinKey;       // the Windows key does nothing while the game is in the foreground
         public bool DisableAltTab;       // Alt+Tab does nothing while the game is in the foreground
+        public bool MenuOff;             // dxgi.menu = false: no in-game menu
+        public string MenuKey;           // dxgi.menuKey ("home" form); null = DXUP's Home
         public string Adapter;           // part of the GPU's name in lower case, "warp"; null = the game's choice
         public string SpoofVendor;       // nvidia, amd, intel: the GPU the game sees; null = the real one
         public float? SpatialSharpness;  // sharpening of DXUP's upscale at Present (0-1); null = DXUP's 0.2
@@ -177,6 +179,11 @@ namespace Dxup.Shared
                 case "dxgi.alwaysontopfocus": AlwaysOnTopFocus = ParseBool(value) ?? false; return true;
                 case "dxgi.disablewinkey": DisableWinKey = ParseBool(value) ?? false; return true;
                 case "dxgi.disablealttab": DisableAltTab = ParseBool(value) ?? false; return true;
+                case "dxgi.menu": MenuOff = ParseBool(value) == false; return true;
+                case "dxgi.menukey":
+                    string menuKey = NormalizeKeys(value);
+                    MenuKey = menuKey == DefaultMenuKey ? null : menuKey;
+                    return true;
                 case "dxgi.sdrgamma":
                     float? gamma = ParseFloat(value);
                     // As DXUP reads it: 1-3, anything else (srgb, off) is Windows' curve.
@@ -222,6 +229,8 @@ namespace Dxup.Shared
             if (AlwaysOnTopFocus) yield return Entry("dxgi.alwaysOnTopFocus", "true");
             if (DisableWinKey) yield return Entry("dxgi.disableWinKey", "true");
             if (DisableAltTab) yield return Entry("dxgi.disableAltTab", "true");
+            if (MenuOff) yield return Entry("dxgi.menu", "false");
+            if (MenuKey != null) yield return Entry("dxgi.menuKey", MenuKey);
             if (!string.IsNullOrEmpty(Adapter)) yield return Entry("dxgi.adapter", Adapter);
             if (!string.IsNullOrEmpty(SpoofVendor)) yield return Entry("dxgi.spoofVendor", SpoofVendor);
             if (SpatialSharpness.HasValue)
@@ -258,6 +267,17 @@ namespace Dxup.Shared
         // for a text DXUP would not understand.
         public static string NormalizeHotkey(string text)
         {
+            string result = NormalizeKeys(text);
+            return result == DefaultHotkey ? null : result;
+        }
+
+        // The key that opens DXUP's in-game menu (dxgi.menuKey).
+        public const string DefaultMenuKey = "home";
+
+        // A key with modifiers as DXUP reads it (see NormalizeHotkey); null
+        // for none and for a text DXUP would not understand.
+        public static string NormalizeKeys(string text)
+        {
             if (text == null)
                 return null;
             string trimmed = text.Trim().ToLowerInvariant();
@@ -277,8 +297,7 @@ namespace Dxup.Shared
             }
             if (key == null)
                 return null;
-            string result = (ctrl ? "ctrl+" : "") + (alt ? "alt+" : "") + (shift ? "shift+" : "") + (win ? "win+" : "") + key;
-            return result == DefaultHotkey ? null : result;
+            return (ctrl ? "ctrl+" : "") + (alt ? "alt+" : "") + (shift ? "shift+" : "") + (win ? "win+" : "") + key;
         }
 
         static bool IsHotkeyKey(string token)
@@ -305,6 +324,7 @@ namespace Dxup.Shared
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("d3d11.upscalerQuality", "native"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
             Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
             Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"),
+            Entry("dxgi.menu", "true"), Entry("dxgi.menuKey", DefaultMenuKey),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
             Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d11"), Entry("d3d8.backend", "d3d11"),
@@ -644,6 +664,66 @@ namespace Dxup.Shared
         }
 
         public static List<GameEntry> Load(string path) => LoadDocument(path).Games;
+
+        // What DXUP's in-game menu saved (%LOCALAPPDATA%\DXUP\games.user.cfg:
+        // [game] blocks with dir, exe and settings): taken over into the games
+        // of the same folder and executable. The number of games changed.
+        public static string UserSavesPath =>
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DXUP", "games.user.cfg");
+
+        public static int TakeOverUserSaves(string text, IEnumerable<GameEntry> games)
+        {
+            int changed = 0;
+            string dir = null, exe = null;
+            var settings = new List<KeyValuePair<string, string>>();
+            void Apply()
+            {
+                if (dir == null || settings.Count == 0)
+                    return;
+                foreach (var game in games)
+                {
+                    if (!string.Equals(game.Dir.TrimEnd('\\', '/'), dir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+                     || (exe != null && exe.Length != 0 && !string.Equals(game.Exe, exe, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    foreach (var setting in settings)
+                    {
+                        if (!game.Settings.Set(setting.Key, setting.Value))
+                        {
+                            game.Extra.RemoveAll(e => string.Equals(e.Key, setting.Key, StringComparison.OrdinalIgnoreCase));
+                            game.Extra.Add(setting);
+                        }
+                    }
+                    changed++;
+                }
+            }
+            foreach (string raw in text.Replace("\r\n", "\n").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line[0] == '#')
+                    continue;
+                if (line.StartsWith("["))
+                {
+                    Apply();
+                    dir = exe = null;
+                    settings.Clear();
+                    if (line.Equals("[game]", StringComparison.OrdinalIgnoreCase))
+                        dir = "";
+                    continue;
+                }
+                int equals = line.IndexOf('=');
+                if (dir == null || equals <= 0)
+                    continue;
+                string key = line.Substring(0, equals).Trim(), value = line.Substring(equals + 1).Trim();
+                if (key.Equals("dir", StringComparison.OrdinalIgnoreCase))
+                    dir = value;
+                else if (key.Equals("exe", StringComparison.OrdinalIgnoreCase))
+                    exe = value;
+                else
+                    settings.Add(new KeyValuePair<string, string>(key, value));
+            }
+            Apply();
+            return changed;
+        }
 
         public static GamesDocument LoadDocument(string path)
         {

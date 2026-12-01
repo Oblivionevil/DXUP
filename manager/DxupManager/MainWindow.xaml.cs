@@ -51,6 +51,7 @@ namespace Dxup.Manager
             var entries = m_document.Games;
             foreach (var entry in entries)
                 m_games.Add(new GameItem(entry));
+            TakeOverUserSaves();
             // The window shows at once; the folders are checked in the
             // background (a game's state reads its executable and DLLs).
             RefreshAll();
@@ -433,6 +434,8 @@ namespace Dxup.Manager
             DisableWinKeyBox.IsChecked = settings.DisableWinKey;
             DisableAltTabBox.IsChecked = settings.DisableAltTab;
             HotkeyBox.Text = settings.AlwaysOnTopHotkey ?? GameSettings.DefaultHotkey;
+            MenuBox.IsChecked = !settings.MenuOff;
+            MenuKeyBox.Text = settings.MenuKey ?? GameSettings.DefaultMenuKey;
             if (!string.IsNullOrEmpty(settings.Adapter) && !((List<Option>)AdapterBox.ItemsSource).Exists(o => Equals(o.Value, settings.Adapter)))
                 AdapterBox.ItemsSource = AdapterOptions(settings.Adapter);
             Select(AdapterBox, settings.Adapter);
@@ -819,6 +822,11 @@ namespace Dxup.Manager
             string hotkey = HotkeyBox.Text.Trim();
             if (hotkey.Length == 0 || GameSettings.NormalizeHotkey(hotkey) != null || hotkey.Equals(GameSettings.DefaultHotkey, StringComparison.OrdinalIgnoreCase))
                 settings.AlwaysOnTopHotkey = GameSettings.NormalizeHotkey(hotkey);
+            settings.MenuOff = MenuBox.IsChecked != true;
+            string menuKey = MenuKeyBox.Text.Trim();
+            string normalizedMenuKey = GameSettings.NormalizeKeys(menuKey);
+            if (menuKey.Length == 0 || normalizedMenuKey != null)
+                settings.MenuKey = normalizedMenuKey == null || normalizedMenuKey == GameSettings.DefaultMenuKey ? null : normalizedMenuKey;
             settings.Adapter = Value<string>(AdapterBox);
             settings.SpoofVendor = Value<string>(SpoofBox);
             // Ids DXUP cannot read are left out (the box shows what is kept).
@@ -863,6 +871,7 @@ namespace Dxup.Manager
             }
             m_loading = true;
             HotkeyBox.Text = settings.AlwaysOnTopHotkey ?? GameSettings.DefaultHotkey;
+            MenuKeyBox.Text = settings.MenuKey ?? GameSettings.DefaultMenuKey;
             VendorIdBox.Text = settings.CustomVendorId ?? "";
             DeviceIdBox.Text = settings.CustomDeviceId ?? "";
             DeviceDescBox.Text = settings.CustomDeviceDesc ?? "";
@@ -917,6 +926,25 @@ namespace Dxup.Manager
         {
             if (e.Key == Key.Enter)
                 OnNameChanged(sender, e);
+        }
+
+        // What DXUP's in-game menu saved comes into games.cfg (then the file
+        // goes: games.cfg has it).
+        void TakeOverUserSaves()
+        {
+            try
+            {
+                string path = GamesConfig.UserSavesPath;
+                if (!File.Exists(path))
+                    return;
+                if (GamesConfig.TakeOverUserSaves(File.ReadAllText(path), m_games.Select(item => item.Entry)) > 0 && !Save())
+                    return;
+                File.Delete(path);
+            }
+            catch (Exception)
+            {
+                // Next time; DXUP reads the file meanwhile.
+            }
         }
 
         bool Save()

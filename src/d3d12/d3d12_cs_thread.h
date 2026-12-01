@@ -496,7 +496,7 @@ namespace dxup {
     // frame with its statistics.
     uint64_t                m_presentIndices[kPresentHistory] = {};
     d3d12::LatencyPacer     m_latencyPacer;
-    d3d12::FrameLimiter     m_frameLimiter{ d3d12::latencyFrameRate(), 0.0 };
+    d3d12::FrameLimiter     m_frameLimiter{ d3d12::latencyFrameRate, 0.0 };
     d3d12::PacingDump       m_pacingDump;
     bool                    m_lowLatency = false;
     // dxup_latency_stats.txt (or lowLatency): how long from each frame's

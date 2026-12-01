@@ -1,4 +1,5 @@
 #include "util_config.h"
+#include "util_menu.h"
 #include "util_types.h"
 
 #include <algorithm>
@@ -318,20 +319,35 @@ namespace dxup {
         configSource() = narrow(envPath) + " (DXUP_CONFIG_FILE)";
         return text;
       }
+      // What DXUP's in-game menu saved for the game comes after the rest
+      // (until the DXUP Manager takes it over into games.cfg).
+      const std::wstring exeName = fileNameOf(moduleFileName(nullptr));
+      auto withMenuSaves = [&](std::string settings) {
+        std::string saved, matchedSave;
+        const std::wstring userFile = userGamesFile();
+        if (!userFile.empty() && readFile(userFile, saved)) {
+          const std::string extra = gameSettings(saved, dllFolder, exeName, matchedSave);
+          if (!extra.empty()) {
+            settings += "\n" + extra;
+            configSource() += (configSource().empty() ? "" : " + ") + narrow(userFile);
+          }
+        }
+        return settings;
+      };
       if (readFile(dllFolder + L"\\dxup.conf", text)) {
         configSource() = narrow(dllFolder) + "\\dxup.conf";
-        return text;
+        return withMenuSaves(text);
       }
       std::wstring install = installFolder();
       while (!install.empty() && (install.back() == L'\\' || install.back() == L'/'))
         install.pop_back();
       if (install.empty() || !readFile(install + L"\\games.cfg", text))
-        return {};
+        return withMenuSaves({});
       std::string matched;
-      std::string settings = gameSettings(text, dllFolder, fileNameOf(moduleFileName(nullptr)), matched);
+      std::string settings = gameSettings(text, dllFolder, exeName, matched);
       if (!matched.empty())
         configSource() = narrow(install) + "\\games.cfg (" + matched + ")";
-      return settings;
+      return withMenuSaves(settings);
 #else
       return {};
 #endif
@@ -523,6 +539,8 @@ namespace dxup {
     overrides.alwaysOnTopFocus = config.getBool("dxgi.alwaysOnTopFocus", false);
     overrides.disableWinKey = config.getBool("dxgi.disableWinKey", false);
     overrides.disableAltTab = config.getBool("dxgi.disableAltTab", false);
+    overrides.menu = config.getBool("dxgi.menu", true);
+    overrides.menuKey = config.getString("dxgi.menuKey", "home");
     const float maxFrameRate = config.getFloat("dxgi.maxFrameRate", 0.0f);
     overrides.maxFrameRate = maxFrameRate >= 1.0f ? (std::min)(maxFrameRate, 10000.0f) : 0.0f;
     overrides.frameLimiter = config.getString("dxgi.frameLimiter", "smooth") == "latency" ? FrameLimiterMode::Latency : FrameLimiterMode::Smooth;

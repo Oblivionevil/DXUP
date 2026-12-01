@@ -57,7 +57,9 @@ namespace dxup::framegen {
     virtual void setHudless(ID3D12Resource* hudless) = 0;
     // Right before the swap chain's Present: the frame's settings (frames
     // are generated when it was prepared), then the next frame.
-    virtual void beforePresent() = 0;
+    // enabled: frames are generated (DXUP's in-game menu turns it off and
+    // on again).
+    virtual void beforePresent(bool enabled = true) = 0;
     // Frames generated so far (the log, tests).
     virtual uint64_t generatedFrames() const = 0;
     // Before the swap chain goes: generated frames in flight finish and the

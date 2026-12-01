@@ -1,0 +1,85 @@
+#pragma once
+
+// Settings changed while the game runs (DXUP's in-game menu, util_menu.h).
+// One block per process in shared memory: every DXUP DLL compiles its own
+// copy of this code and its own UserOverrides (dxgi.dll presents, d3d11.dll
+// upscales), and all of them see the same values. A value not set in the
+// block is the configuration's.
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+
+namespace dxup {
+
+  enum class LiveSetting : uint32_t {
+    Upscaler = 0,          // d3d11.upscaler: 0 off, 1 DLSS, 2 FSR, 3 XeSS
+    UpscalerSharpness,     // d3d11.upscalerSharpness
+    UpscalerQuality,       // d3d11.upscalerQuality (at the next start)
+    FrameGeneration,       // dxgi.frameGeneration: 0 off, 1 fsr
+    Sharpen,               // dxgi.sharpen
+    MaxFrameRate,          // dxgi.maxFrameRate
+    FpsOverlay,            // the frame rate display
+    Anisotropy,            // d3d11.samplerAnisotropy (at the next start)
+    Count
+  };
+
+  struct LiveBlock {
+    std::atomic<uint32_t> version;     // counts every change (menu and values)
+    std::atomic<uint32_t> setMask;     // the settings the menu set
+    std::atomic<uint32_t> values[uint32_t(LiveSetting::Count)];   // int32 or float bits
+    // The menu: shown, the line chosen, a note ("saved") until a tick.
+    std::atomic<uint32_t> menuOpen;
+    std::atomic<int32_t>  cursor;
+    std::atomic<uint32_t> note;
+    std::atomic<uint64_t> noteUntil;
+    // Which thread of which DLL reads the keys (one per process).
+    std::atomic<uint32_t> inputOwner;
+    // What can change now: frame generation runs (a FidelityFX swap chain),
+    // Present has a picture to sharpen (not the game's own buffer).
+    std::atomic<uint32_t> frameGenerationLive;
+    std::atomic<uint32_t> sharpenLive;
+  };
+
+  // The process's block (zeroed by Windows: nothing set); null when shared
+  // memory is not available.
+  LiveBlock* liveBlock();
+
+  inline bool liveIsSet(LiveSetting setting) {
+    LiveBlock* block = liveBlock();
+    return block && (block->setMask.load(std::memory_order_acquire) & (1u << uint32_t(setting)));
+  }
+
+  inline int32_t liveInt(LiveSetting setting, int32_t configured) {
+    LiveBlock* block = liveBlock();
+    if (!block || !(block->setMask.load(std::memory_order_acquire) & (1u << uint32_t(setting))))
+      return configured;
+    return int32_t(block->values[uint32_t(setting)].load(std::memory_order_relaxed));
+  }
+
+  inline float liveFloat(LiveSetting setting, float configured) {
+    LiveBlock* block = liveBlock();
+    if (!block || !(block->setMask.load(std::memory_order_acquire) & (1u << uint32_t(setting))))
+      return configured;
+    const uint32_t bits = block->values[uint32_t(setting)].load(std::memory_order_relaxed);
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+  }
+
+  void liveSetInt(LiveSetting setting, int32_t value);
+  void liveSetFloat(LiveSetting setting, float value);
+  // Back to the configuration's values.
+  void liveReset();
+
+  // What Present can change now (see LiveBlock).
+  inline void liveNoteFrameGeneration(bool running) {
+    if (LiveBlock* block = liveBlock())
+      block->frameGenerationLive.store(running ? 1u : 0u, std::memory_order_relaxed);
+  }
+  inline void liveNoteSharpen(bool possible) {
+    if (LiveBlock* block = liveBlock())
+      block->sharpenLive.store(possible ? 1u : 0u, std::memory_order_relaxed);
+  }
+
+}

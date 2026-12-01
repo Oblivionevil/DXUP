@@ -33,15 +33,28 @@
 #include "../upscale/framegen.h"
 #include "../util/util_gpu_spoof.h"
 #include "../d3d12/d3d12_fps_overlay.h"
+#include "../d3d12/d3d12_menu_overlay.h"
+#include "../util/util_live.h"
+#include "../util/util_menu.h"
 #include "d3d11_glitch_detect.h"
 
 namespace dxup {
 
   // D3D11Device and D3D11Texture2D available via d3d11_device.h
 
+  // dxgi.sharpen, or what DXUP's in-game menu set.
+  inline float presentSharpness() {
+    return liveFloat(LiveSetting::Sharpen, UserOverrides::get().sharpen);
+  }
+
   inline bool dxupFpsOverlayEnabled() {
     static bool enabled = dxupSiblingExists("dxup_show_fps_overlay.txt");
     return enabled;
+  }
+
+  // The frame rate display: the marker file, or what the in-game menu set.
+  inline bool fpsOverlayShown() {
+    return liveInt(LiveSetting::FpsOverlay, dxupFpsOverlayEnabled() ? 1 : 0) != 0;
   }
 
 
@@ -1767,7 +1780,7 @@ namespace dxup {
 
     // dxgi.frameLimiter = smooth: the frame goes out at its step, whenever
     // the application got done with it.
-    d3d12::FrameLimiter m_presentLimiter{ d3d12::smoothFrameRate(), d3d12::kPresentLimiterShortestStep };
+    d3d12::FrameLimiter m_presentLimiter{ d3d12::smoothFrameRate, d3d12::kPresentLimiterShortestStep };
     void limitPresent() {
       m_presentLimiter.hold([](HANDLE timer, DWORD timeout) { WaitForSingleObject(timer, timeout); });
     }
@@ -1820,6 +1833,7 @@ namespace dxup {
     }
 
     FpsOverlay m_fpsOverlay;
+    MenuOverlay m_menuOverlay;
 
     // Hitch trace: how long the real Present takes on the worker, every
     // 1000 presents.
@@ -1897,7 +1911,7 @@ namespace dxup {
       D3D11ContextMtGuard mtGuard(m_d3d11Device, false);
       noteFullscreenChange();
       const bool dxupTearing = overrideSyncInterval(syncInterval, flags);
-      if (dxupFpsOverlayEnabled())
+      if (fpsOverlayShown())
         m_fpsOverlay.count();
 
       // Copy the proxy and submit on the thread that records the commands,
@@ -2291,7 +2305,7 @@ namespace dxup {
         }
         if (scaled != presentImage)
           convertIntoBuffer(backendContext, presentImage, scaled);
-      } else if (m_proxyBackendImage && presentImage && (promotedBuffers() || UserOverrides::get().sharpen > 0.0f)) {
+      } else if (m_proxyBackendImage && presentImage && (promotedBuffers() || presentSharpness() > 0.0f)) {
         // dxgi.sharpen: RCAS draws the picture into the buffer (or, for
         // dxgi.sdrGamma, into a picture of the real size first); dxgi.sdrGamma:
         // the 8-bit picture into the 10-bit buffer.
@@ -2301,7 +2315,7 @@ namespace dxup {
           backendContext->resolveSubresource(m_resolveImage.get(), 0, m_proxyBackendImage, 0, proxyDesc.format);
           source = m_resolveImage.get();
         }
-        const float sharpness = UserOverrides::get().sharpen;
+        const float sharpness = presentSharpness();
         if (source->getDesc().sampleCount > 1) {
           // No picture to resolve into: resolved into the buffer, unsharpened.
           backendContext->resolveSubresource(presentImage, 0, source, 0, proxyDesc.format);
@@ -2336,14 +2350,21 @@ namespace dxup {
           backendContext->copyImage(presentImage, {}, m_proxyBackendImage, {});
         }
       }
-      if (dxupFpsOverlayEnabled() && m_proxyBackendImage && presentImage)
+      if (fpsOverlayShown() && m_proxyBackendImage && presentImage)
         m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backendContext), presentImage);
+      // DXUP's in-game menu, on top of everything (frame generation keeps
+      // it out of the generated frames' interpolation as interface).
+      if (presentImage)
+        m_menuOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backendContext), presentImage);
+      // What the menu can change now.
+      liveNoteFrameGeneration(m_frameGeneration != nullptr);
+      liveNoteSharpen(m_proxyBackendImage && !m_direct && !m_appWidth);
       // dxgi.frameGeneration: this frame's settings before its Present, with
       // its picture without the interface when DXUP took one.
       if (m_frameGeneration) {
         if (presentImage)
           m_frameGeneration->setHudless(static_cast<d3d12::D3D12BackendContext*>(backendContext)->takeFrameGenerationHudless(presentImage));
-        m_frameGeneration->beforePresent();
+        m_frameGeneration->beforePresent(liveInt(LiveSetting::FrameGeneration, 1) != 0);
       }
 
       backendContext->presentImage(presentImage);

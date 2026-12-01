@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../util/util_live.h"
 #include "../directx/directx_backend.h"
 #include "../util/util_types.h"
 #include "../util/util_paths.h"
@@ -1636,9 +1637,9 @@ namespace dxup {
       if (m_injectTaa)
         injectObserveDispatch();
       rebindComputeDispatchState();
-      if (m_overrides.upscaler && m_overrides.upscalerAuto && !m_isDeferred)
+      if (upscalerNow() && m_overrides.upscalerAuto && !m_isDeferred)
         observeAutoTaa();
-      if (m_overrides.upscaler && dispatchUpscaler(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
+      if (upscalerNow() && dispatchUpscaler(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
         return;
       m_backendCtx->dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
     }
@@ -1982,6 +1983,11 @@ namespace dxup {
     // d3d11.upscalerInject: a draw is seen before it is recorded. Scene
     // draws get the jittered viewport and hand the camera constants over
     // once a frame; other draws may be where the upscaler goes in.
+    // d3d11.upscaler, or what DXUP's in-game menu set (0 off).
+    uint32_t upscalerNow() const {
+      return uint32_t(liveInt(LiveSetting::Upscaler, int32_t(m_overrides.upscaler)));
+    }
+
     void injectObserveDraw() {
       if (!m_injectTaa) {
         m_injectTaa = std::make_unique<InjectTaa>();
@@ -2308,7 +2314,7 @@ namespace dxup {
         default: break;
       }
       d3d12::UpscaleRequest request;
-      request.kind = static_cast<upscale::Kind>(m_overrides.upscaler);
+      request.kind = static_cast<upscale::Kind>(upscalerNow());
       request.depth = depthImage;
       request.velocityMode = 2;
       request.directJitter = true;
@@ -2316,7 +2322,7 @@ namespace dxup {
       request.directClip = true;
       request.jitterScale[0] = m_overrides.upscalerJitterScale[0];
       request.jitterScale[1] = m_overrides.upscalerJitterScale[1];
-      request.sharpness = m_overrides.upscalerSharpness;
+      request.sharpness = liveFloat(LiveSetting::UpscalerSharpness, m_overrides.upscalerSharpness);
       request.hdr = colorFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || colorFormat == DXGI_FORMAT_R11G11B10_FLOAT
                  || colorFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
       request.depthInverted = m_injectTaa->depthInverted();
@@ -2487,7 +2493,7 @@ namespace dxup {
       };
 
       d3d12::UpscaleRequest request;
-      request.kind = static_cast<upscale::Kind>(m_overrides.upscaler);
+      request.kind = static_cast<upscale::Kind>(upscalerNow());
       request.color = image(srv(profile->colorSlot), nullptr);
       request.depth = image(srv(profile->depthSlot), &request.depthFormat);
       request.velocity = image(srv(profile->velocitySlot), &request.velocityFormat);
@@ -2499,7 +2505,7 @@ namespace dxup {
       request.clipToPrevClip = constant(profile->viewBuffer, profile->clipToPrevClipOffset);
       request.jitterScale[0] = m_overrides.upscalerJitterScale[0] * profile->jitterScale[0];
       request.jitterScale[1] = m_overrides.upscalerJitterScale[1] * profile->jitterScale[1];
-      request.sharpness = m_overrides.upscalerSharpness;
+      request.sharpness = liveFloat(LiveSetting::UpscalerSharpness, m_overrides.upscalerSharpness);
       request.velocityMode = velocityMode;
       request.velocityCandidate = velocityCandidate;
       if (calibrating) {
@@ -6628,7 +6634,11 @@ namespace dxup {
     }
 
     void rebindGraphicsDrawState() {
-      if (m_overrides.upscaler && !m_isDeferred) {
+      if (m_injectViewportJittered && !upscalerNow()) {
+        // DXUP's in-game menu turned the upscaler off: no more jitter.
+        setInjectJitter(false);
+      }
+      if (upscalerNow() && !m_isDeferred) {
         if (m_injectTaa && !m_overrides.upscalerInject && m_autoTaa && m_autoTaa->state() != AutoTaa::State::Searching) {
           // The game has a TAA pass after all (d3d11.upscalerAuto found it).
           if (m_injectViewportJittered)

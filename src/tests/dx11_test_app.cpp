@@ -533,6 +533,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
+        {"ingame_menu", &Dx11TestApp::testIngameMenu},
         {"async_shaders", &Dx11TestApp::testAsyncShaders},
         {"upscaler_replace", &Dx11TestApp::testUpscalerReplace},
         {"pipeline_precompile", &Dx11TestApp::testPipelinePrecompile},
@@ -10908,6 +10909,65 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
     // application keeps its buffers and their contents as before. On its
     // own, with dxgi.sdrGamma (the sharpened picture re-encoded) and with
     // forced multisampling (resolved first). See runSpatialChild.
+    // DXUP's in-game menu (its state set straight in the process's shared
+    // block, as the key thread would): Present draws it (the info log says
+    // so), a frame rate limit set there applies at once and goes again, and
+    // what the menu saved (games.user.cfg, here DXUP_USER_GAMES_FILE) comes
+    // after the configuration. See runMenuChild.
+    bool testIngameMenu(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string dir = path;
+      dir.resize(dir.find_last_of('\\') + 1);
+      const std::string marker = dir + "dxup_info_log.txt";
+      const bool ownMarker = GetFileAttributesA(marker.c_str()) == INVALID_FILE_ATTRIBUTES;
+      if (ownMarker) {
+        if (FILE* file = std::fopen(marker.c_str(), "w"))
+          std::fclose(file);
+      }
+      char temp[MAX_PATH] = {};
+      GetTempPathA(MAX_PATH, temp);
+      const std::string userFile = std::string(temp) + "dxup_menu_test_games.user.cfg";
+      DeleteFileA(userFile.c_str());
+      SetEnvironmentVariableA("DXUP_USER_GAMES_FILE", userFile.c_str());
+      bool passed = runChildWithConfig("", "--menu-child live", error);
+      if (passed) {
+        std::string log;
+        for (const char* name : { "logdxup_dxgi.log", "logdxup.log" }) {
+          if (FILE* file = _fsopen((dir + name).c_str(), "rb", _SH_DENYNO)) {
+            char chunk[4096];
+            for (size_t read; (read = std::fread(chunk, 1, sizeof(chunk), file)) > 0;)
+              log.append(chunk, read);
+            std::fclose(file);
+          }
+        }
+        if (log.find("menu: ") == std::string::npos) {
+          error = "the log does not say that Present drew the menu";
+          passed = false;
+        }
+      }
+      if (passed) {
+        std::string exeDir = dir.substr(0, dir.size() - 1);
+        if (FILE* file = std::fopen(userFile.c_str(), "wb")) {
+          std::fprintf(file, "[game]\r\ndir = %s\r\nexe = %s\r\ndxgi.maxFrameRate = 40\r\n", exeDir.c_str(),
+            std::string(path).substr(std::string(path).find_last_of('\\') + 1).c_str());
+          std::fclose(file);
+        }
+        passed = runChildWithConfig("", "--menu-child saved", error);
+        if (!passed)
+          error = "with the saved limit: " + error;
+      }
+      SetEnvironmentVariableA("DXUP_USER_GAMES_FILE", nullptr);
+      DeleteFileA(userFile.c_str());
+      if (ownMarker)
+        DeleteFileA(marker.c_str());
+      return passed;
+    }
+
     bool testSharpenPresent(std::string& error) {
       // The log line is an info line: dxup_info_log.txt next to the DLLs.
       char path[MAX_PATH] = {};
@@ -26421,6 +26481,103 @@ void main(uint2 id : SV_DispatchThreadID) {
     return 0;
   }
 
+  // The in-game menu's child: "live" opens the menu through the shared block
+  // and sets a limit of 40 fps there, then takes it away; "saved" has the
+  // limit from games.user.cfg. Average Present intervals checked.
+  int runMenuChild(const char* mode) {
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestMenu";
+    RegisterClassA(&windowClass);
+    HWND window = CreateWindowExA(0, windowClass.lpszClassName, "menu", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+      640, 480, nullptr, nullptr, windowClass.hInstance, nullptr);
+    if (!window)
+      return 2;
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = 960;
+    scDesc.BufferDesc.Height = 720;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGISwapChain> swapChain;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 3;
+    ComPtr<ID3D11Texture2D> buffer;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf())))
+     || FAILED(device->CreateRenderTargetView(buffer.Get(), nullptr, rtv.GetAddressOf())))
+      return 4;
+    // The block DXUP's DLLs share (util_live.h): mask, then values, then the menu.
+    struct Block {
+      std::atomic<uint32_t> version, setMask, values[8], menuOpen;
+      std::atomic<int32_t> cursor;
+    };
+    char name[64];
+    std::snprintf(name, sizeof(name), "Local\\DXUP.Live.%lu", GetCurrentProcessId());
+    HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
+    Block* block = mapping ? static_cast<Block*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block))) : nullptr;
+    if (!block) {
+      std::printf("no shared block %s\n", name);
+      return 5;
+    }
+    // Milliseconds per Present over n frames.
+    auto interval = [&](int frames) {
+      LARGE_INTEGER frequency, start, end;
+      QueryPerformanceFrequency(&frequency);
+      const float color[4] = { 0.2f, 0.3f, 0.4f, 1.0f };
+      for (int i = 0; i < 5; i++) {
+        context->ClearRenderTargetView(rtv.Get(), color);
+        swapChain->Present(0, 0);
+      }
+      QueryPerformanceCounter(&start);
+      for (int i = 0; i < frames; i++) {
+        context->ClearRenderTargetView(rtv.Get(), color);
+        swapChain->Present(0, 0);
+      }
+      QueryPerformanceCounter(&end);
+      return double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart) / frames;
+    };
+    if (std::strcmp(mode, "saved") == 0) {
+      const double ms = interval(30);
+      std::printf("saved limit: %.2f ms a frame\n", ms);
+      return ms >= 22.0 ? 0 : 6;
+    }
+    block->menuOpen.store(1);
+    block->version.fetch_add(1);
+    const double open = interval(20);
+    // dxgi.maxFrameRate = 40 (LiveSetting::MaxFrameRate is 5).
+    const float limit = 40.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &limit, sizeof(bits));
+    block->values[5].store(bits);
+    block->setMask.fetch_or(1u << 5);
+    block->version.fetch_add(1);
+    const double limited = interval(30);
+    block->setMask.store(0);
+    block->menuOpen.store(0);
+    block->version.fetch_add(1);
+    const double free = interval(30);
+    std::printf("menu open %.2f ms, limited %.2f ms, free again %.2f ms a frame\n", open, limited, free);
+    UnmapViewOfFile(block);
+    CloseHandle(mapping);
+    swapChain.Reset();
+    DestroyWindow(window);
+    if (limited < 22.0)
+      return 7;
+    if (free > 18.0)
+      return 8;
+    return 0;
+  }
+
   int runSpatialChild(bool renderScale, bool gamma = false, bool sharpen = false) {
     // Under DXUP with dxgi.renderScale = 0.5, half the size asked for.
     const UINT divisor = renderScale && runsOnDxup() ? 2 : 1;
@@ -28112,6 +28269,8 @@ int main(int argc, char** argv) {
       argc > 2 && std::strcmp(argv[2], "sharpen") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--optiscaler-child") == 0)
     return runOptiScalerChild();
+  if (argc > 2 && std::strcmp(argv[1], "--menu-child") == 0)
+    return runMenuChild(argv[2]);
   if (argc > 1 && std::strcmp(argv[1], "--topmost-child") == 0)
     return runTopmostChild();
   if (argc > 1 && std::strcmp(argv[1], "--glitch-child") == 0)

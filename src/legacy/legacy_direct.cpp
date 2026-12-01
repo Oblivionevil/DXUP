@@ -8,6 +8,8 @@
 #include "../d3d12/d3d12_backend_device.h"
 #include "../d3d12/d3d12_backend_context.h"
 #include "../d3d12/d3d12_fps_overlay.h"
+#include "../d3d12/d3d12_menu_overlay.h"
+#include "../util/util_live.h"
 #include "../upscale/upscaler.h"
 #include "../util/util_exception_trace.h"
 #include "../util/util_paths.h"
@@ -3011,7 +3013,7 @@ namespace dxup::legacy {
         default: break;
       }
       d3d12::UpscaleRequest request;
-      request.kind = static_cast<upscale::Kind>(overrides.upscaler);
+      request.kind = static_cast<upscale::Kind>(liveInt(LiveSetting::Upscaler, int32_t(overrides.upscaler)));
       request.depth = depthImage;
       request.velocityMode = 2;
       request.directJitter = true;
@@ -3019,7 +3021,7 @@ namespace dxup::legacy {
       request.directClip = true;
       request.jitterScale[0] = overrides.upscalerJitterScale[0];
       request.jitterScale[1] = overrides.upscalerJitterScale[1];
-      request.sharpness = overrides.upscalerSharpness;
+      request.sharpness = liveFloat(LiveSetting::UpscalerSharpness, overrides.upscalerSharpness);
       request.hdr = colorFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || colorFormat == DXGI_FORMAT_R11G11B10_FLOAT
                  || colorFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
       request.depthInverted = m_injectTaa->depthInverted();
@@ -3537,7 +3539,7 @@ namespace dxup::legacy {
           noteWindow();
         if (!m_texture && !createBuffer())
           return E_FAIL;
-        if (m_showOverlay)
+        if (fpsShown())
           m_fpsOverlay.count();
         // With dxup_trace_go.txt next to the DLL (looked for every two
         // seconds), the calls of the two frames after it appears go into the
@@ -3601,7 +3603,7 @@ namespace dxup::legacy {
 
     private:
       // dxgi.frameLimiter = smooth: the frame goes out at its step.
-      d3d12::FrameLimiter m_presentLimiter{ d3d12::smoothFrameRate(), d3d12::kPresentLimiterShortestStep };
+      d3d12::FrameLimiter m_presentLimiter{ d3d12::smoothFrameRate, d3d12::kPresentLimiterShortestStep };
       void limitPresent() {
         m_presentLimiter.hold([](HANDLE timer, DWORD timeout) { WaitForSingleObject(timer, timeout); });
       }
@@ -3712,15 +3714,20 @@ namespace dxup::legacy {
             }
           } else if (target) {
             // dxgi.sharpen: drawn through RCAS (HDR buffers are copied).
-            const float sharpness = UserOverrides::get().sharpen;
+            const float sharpness = liveFloat(LiveSetting::Sharpen, UserOverrides::get().sharpen);
             if (sharpness <= 0.0f || !static_cast<d3d12::D3D12BackendContext*>(backend)->sharpenImage(target, m_proxy, sharpness))
               backend->copyImage(target, {}, m_proxy, {});
           }
         } else {
           retarget(backend);
         }
-        if (m_showOverlay && target)
+        if (fpsShown() && target)
           m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target);
+        // DXUP's in-game menu on top.
+        if (target)
+          m_menuOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target);
+        liveNoteFrameGeneration(false);
+        liveNoteSharpen(m_proxy != nullptr && !m_appWidth);
         backend->presentImage(target);
       }
 
@@ -3858,6 +3865,8 @@ namespace dxup::legacy {
       std::vector<std::shared_ptr<d3d12::D3D12BackendImage>> m_bufferImages;
       UINT                    m_appWidth = 0, m_appHeight = 0;
       FpsOverlay              m_fpsOverlay;
+      MenuOverlay             m_menuOverlay;
+      bool fpsShown() const { return liveInt(LiveSetting::FpsOverlay, m_showOverlay ? 1 : 0) != 0; }
       const bool              m_showOverlay = dxupSiblingExists("dxup_show_fps_overlay.txt");
       GlitchDetector          m_glitches;
       uint32_t                m_traceGoFrames = 0;

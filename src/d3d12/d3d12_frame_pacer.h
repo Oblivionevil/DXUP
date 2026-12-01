@@ -6,6 +6,7 @@
 #include "../util/com_ptr.h"
 #include "../util/util_config.h"
 #include "../util/util_paths.h"
+#include "../util/util_live.h"
 #endif
 
 #include <algorithm>
@@ -253,12 +254,15 @@ namespace dxup::d3d12 {
   public:
     // shortestStep: how close to the frame before one may follow while
     // catching up, in steps.
-    FrameLimiter(double framesPerSecond, double shortestStep) {
+    // rate: the frames a second asked for, read again each frame (DXUP's
+    // in-game menu changes it); 0 is no limit.
+    FrameLimiter(double (*rate)(), double shortestStep)
+      : m_rate(rate), m_shortestShare(shortestStep) {
       LARGE_INTEGER frequency;
       QueryPerformanceFrequency(&frequency);
-      m_msPerTick = 1000.0 / double(frequency.QuadPart);
-      m_step = framesPerSecond > 0.0 ? int64_t(double(frequency.QuadPart) / framesPerSecond) : 0;
-      m_shortestStep = int64_t(double(m_step) * shortestStep);
+      m_ticksPerSecond = double(frequency.QuadPart);
+      m_msPerTick = 1000.0 / m_ticksPerSecond;
+      refresh();
     }
     FrameLimiter(const FrameLimiter&) = delete;
     FrameLimiter& operator=(const FrameLimiter&) = delete;
@@ -272,6 +276,7 @@ namespace dxup::d3d12 {
     // How long this frame has to wait from `now` (QPC); the next is counted
     // from the moment it may go.
     double waitMs(int64_t now) {
+      refresh();
       if (!m_step)
         return 0.0;
       const int64_t due = (std::max)(m_next, m_released + m_shortestStep);
@@ -284,6 +289,7 @@ namespace dxup::d3d12 {
     // Waits for that moment. wait as for paceSleep.
     template<typename Wait>
     void hold(Wait&& wait) {
+      refresh();
       if (!m_step)
         return;
       LARGE_INTEGER now;
@@ -294,6 +300,22 @@ namespace dxup::d3d12 {
     }
 
   private:
+    // A new rate starts a new grid.
+    void refresh() {
+      const double rate = m_rate ? m_rate() : 0.0;
+      if (rate == m_framesPerSecond)
+        return;
+      m_framesPerSecond = rate;
+      m_step = rate > 0.0 ? int64_t(m_ticksPerSecond / rate) : 0;
+      m_shortestStep = int64_t(double(m_step) * m_shortestShare);
+      m_next = 0;
+      m_released = 0;
+    }
+
+    double (*m_rate)() = nullptr;
+    double  m_shortestShare = 0.0;
+    double  m_framesPerSecond = -1.0;
+    double  m_ticksPerSecond = 1.0;
     double  m_msPerTick = 0.0;
     int64_t m_step = 0;
     int64_t m_shortestStep = 0;
@@ -386,14 +408,17 @@ namespace dxup::d3d12 {
   constexpr double kPresentLimiterShortestStep = 0.9;
 
   // Before the real Present, on the thread that presents.
+  // (dxgi.maxFrameRate, or what DXUP's in-game menu set.)
   inline double smoothFrameRate() {
     const UserOverrides& overrides = UserOverrides::get();
-    return overrides.frameLimiter == FrameLimiterMode::Smooth ? double(overrides.maxFrameRate) : 0.0;
+    return overrides.frameLimiter == FrameLimiterMode::Smooth
+      ? double(liveFloat(LiveSetting::MaxFrameRate, overrides.maxFrameRate)) : 0.0;
   }
   // At the start of the application's next frame.
   inline double latencyFrameRate() {
     const UserOverrides& overrides = UserOverrides::get();
-    return overrides.frameLimiter == FrameLimiterMode::Latency ? double(overrides.maxFrameRate) : 0.0;
+    return overrides.frameLimiter == FrameLimiterMode::Latency
+      ? double(liveFloat(LiveSetting::MaxFrameRate, overrides.maxFrameRate)) : 0.0;
   }
 #endif
 

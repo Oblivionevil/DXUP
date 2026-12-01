@@ -1,3 +1,4 @@
+#include "util_menu.h"
 #include "util_topmost.h"
 
 #ifdef _WIN32
@@ -448,6 +449,8 @@ namespace dxup {
   }
 
   void noteGameWindow(HWND window, bool windowed) {
+    // DXUP's in-game menu reads its key from the first game window on.
+    startMenu(window);
     const UserOverrides& overrides = UserOverrides::get();
     if (!(overrides.alwaysOnTop || overrides.disableWinKey || overrides.disableAltTab) || !window)
       return;

@@ -289,6 +289,10 @@ namespace dxup {
     // DXUP swallows these keys while the game has the foreground.
     bool     disableWinKey    = false;
     bool     disableAltTab    = false;
+    // dxgi.menu / dxgi.menuKey: DXUP's in-game menu and the key that opens
+    // it while the game has the foreground (util_menu.h).
+    bool     menu             = true;
+    std::string menuKey       = "home";
     // The GPU DXUP renders on, whatever the application asks for: part of
     // its name in lower case ("intel", "uhd", "rtx 4070"), or "warp" for
     // Microsoft's software renderer (dxgi.adapter). Empty: the

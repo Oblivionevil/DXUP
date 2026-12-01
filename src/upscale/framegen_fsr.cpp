@@ -189,7 +189,7 @@ namespace dxup::framegen {
           m_preparedFrame = m_frameId;
       }
 
-      void beforePresent() override {
+      void beforePresent(bool enabled) override {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_context) {
           ffxConfigureDescFrameGeneration configure = {};
@@ -198,7 +198,7 @@ namespace dxup::framegen {
           configure.presentCallback = nullptr;
           configure.frameGenerationCallback = &FsrFrameGeneration::generate;
           configure.frameGenerationCallbackUserContext = this;
-          configure.frameGenerationEnabled = m_preparedFrame == m_frameId;
+          configure.frameGenerationEnabled = enabled && m_preparedFrame == m_frameId;
           configure.allowAsyncWorkloads = false;
           configure.HUDLessColor = m_hudless ? ffxApiGetResourceDX12(m_hudless, FFX_API_RESOURCE_STATE_COMPUTE_READ)
                                              : FfxApiResource {};

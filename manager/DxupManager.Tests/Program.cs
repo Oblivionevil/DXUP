@@ -47,6 +47,7 @@ namespace Dxup.Tests
             CrashReports();
             OptiScalerFiles();
             OptiScalerIniEdit();
+            MenuSettings();
             Console.WriteLine(s_failed == 0 ? "All passed" : s_failed + " failed");
             return s_failed == 0 ? 0 : 1;
         }
@@ -955,6 +956,27 @@ namespace Dxup.Tests
         // OptiScaler.ini edited in place: by section (keys of the same name in
         // several sections), comments and spacing kept, missing keys and
         // sections added, "auto" for keys not set.
+        // dxgi.menu / dxgi.menuKey in games.cfg, and what the in-game menu
+        // saved (games.user.cfg) taken over into the game of the same folder.
+        static void MenuSettings()
+        {
+            var game = new GameEntry { Name = "Game", Dir = @"C:\Games\Game", Exe = "game.exe" };
+            var other = new GameEntry { Name = "Other", Dir = @"C:\Games\Other", Exe = "other.exe" };
+            game.Settings.MenuOff = true;
+            game.Settings.MenuKey = GameSettings.NormalizeKeys("Strg + F10");
+            var lines = game.Settings.Entries().Select(e => e.Key + " = " + e.Value).ToList();
+            Check(lines.Contains("dxgi.menu = false") && lines.Contains("dxgi.menuKey = ctrl+f10"), "games.cfg keeps the in-game menu settings");
+            var back = new GameSettings();
+            back.Set("dxgi.menu", "false");
+            back.Set("dxgi.menuKey", "home");
+            Check(back.MenuOff && back.MenuKey == null, "the menu's default key is left out");
+            string saved = "# saved\r\n[game]\r\ndir = C:\\Games\\Game\\\r\nexe = GAME.exe\r\nd3d11.upscaler = xess\r\ndxgi.maxFrameRate = 90\r\nd3d11.unknownKey = 1\r\n";
+            int changed = GamesConfig.TakeOverUserSaves(saved, new[] { game, other });
+            Check(changed == 1 && game.Settings.Upscaler == "xess" && game.Settings.MaxFrameRate == 90
+               && game.Extra.Exists(e => e.Key == "d3d11.unknownKey") && other.Settings.Upscaler != "xess",
+                "the in-game menu's saves go to the game of the same folder");
+        }
+
         static void OptiScalerIniEdit()
         {
             string text = "[FrameGen]\r\n; Enabled\r\nEnabled = auto\r\nFGInput=auto ; comment\r\n\r\n[CAS]\r\nEnabled = false\r\n\r\n[Menu]\r\nShortcutKey = 0x2D\r\n";
