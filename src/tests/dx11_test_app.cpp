@@ -10691,7 +10691,14 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
     // hotkey window, nothing is pressed) takes it off and puts it back, and
     // a swap chain created while it is off leaves its window where it is.
     bool testAlwaysOnTop(std::string& error) {
-      return runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = ctrl+alt+shift+f12\n", "--topmost-child", error);
+      if (!runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = ctrl+alt+shift+f12\n", "--topmost-child", error))
+        return false;
+      // F12 alone, which Windows does not register (DXUP watches the key).
+      if (!runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = f12\n", "--topmost-child", error)) {
+        error = "with f12: " + error;
+        return false;
+      }
+      return true;
     }
 
     // dxup.conf dxgi.sdrGamma: the application keeps its 8-bit buffers

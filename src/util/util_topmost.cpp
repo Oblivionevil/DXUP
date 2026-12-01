@@ -23,6 +23,30 @@ namespace dxup {
     constexpr wchar_t kOffProp[] = L"DXUP.AlwaysOnTop.Off";
     constexpr wchar_t kClassName[] = L"DXUP.AlwaysOnTop";
     constexpr int kHotkeyId = 0x4458;
+    constexpr UINT_PTR kWatchTimer = 1;
+    // How often a key Windows does not register is looked at: a short tap
+    // lasts about 50 ms or more.
+    constexpr UINT kWatchMilliseconds = 25;
+
+    // The key the hotkey thread watches when RegisterHotKey refused it
+    // (written before the timer starts, read on that thread only).
+    UINT g_watchModifiers = 0;
+    UINT g_watchKey = 0;
+    bool g_watchDown = false;
+
+    bool modifierDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+    // The watched combination is down: its key, its modifiers and no other
+    // modifier (ctrl+f12 is not f12).
+    bool watchedKeyDown() {
+      if (!(GetAsyncKeyState(static_cast<int>(g_watchKey)) & 0x8000))
+        return false;
+      const bool win = modifierDown(VK_LWIN) || modifierDown(VK_RWIN);
+      return modifierDown(VK_CONTROL) == ((g_watchModifiers & MOD_CONTROL) != 0)
+          && modifierDown(VK_MENU) == ((g_watchModifiers & MOD_ALT) != 0)
+          && modifierDown(VK_SHIFT) == ((g_watchModifiers & MOD_SHIFT) != 0)
+          && win == ((g_watchModifiers & MOD_WIN) != 0);
+    }
 
     HMODULE thisModule(DWORD extraFlags) {
       HMODULE module = nullptr;
@@ -54,6 +78,16 @@ namespace dxup {
     }
 
     LRESULT CALLBACK hotkeyWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+      if (message == WM_TIMER && wParam == kWatchTimer) {
+        // Toggles once per press, when the combination goes down.
+        const bool down = watchedKeyDown();
+        const bool pressed = down && !g_watchDown;
+        g_watchDown = down;
+        if (!pressed)
+          return 0;
+        message = WM_HOTKEY;
+        wParam = kHotkeyId;
+      }
       if (message == WM_HOTKEY && wParam == kHotkeyId) {
         const bool onTop = GetPropW(window, kOffProp) != nullptr;
         if (onTop)
@@ -92,10 +126,18 @@ namespace dxup {
       SetEvent(info->ready);
       if (!window)
         return 1;
-      // The window stays without the key too (taken by another program): the
-      // setting still works, it just cannot be turned off.
-      if (key && !RegisterHotKey(window, kHotkeyId, modifiers | MOD_NOREPEAT, key))
-        logMessage(LogLevel::Warn, "always on top: the hotkey is taken by another program (error %lu)", GetLastError());
+      // A key Windows does not register (F12 is reserved for debuggers,
+      // other keys may be another program's hotkey) is watched instead: the
+      // hotkey thread looks at the key's state 40 times a second. The game
+      // and the other program see the key, too.
+      if (key && !RegisterHotKey(window, kHotkeyId, modifiers | MOD_NOREPEAT, key)) {
+        const DWORD error = GetLastError();
+        g_watchModifiers = modifiers;
+        g_watchKey = key;
+        const bool watched = SetTimer(window, kWatchTimer, kWatchMilliseconds, nullptr) != 0;
+        logMessage(LogLevel::Info, "always on top: Windows did not register the hotkey (error %lu)%s", error,
+          watched ? ", watching the key instead" : "");
+      }
       MSG message;
       while (GetMessageW(&message, nullptr, 0, 0) > 0)
         DispatchMessageW(&message);

@@ -17,6 +17,8 @@ namespace dxup {
   // owns a message-only window named "DXUP.AlwaysOnTop.<process id>" that
   // receives the hotkey. The game's windows carry the property
   // "DXUP.AlwaysOnTop", so the thread finds them all when the key is pressed.
+  // A key RegisterHotKey refuses (F12, which Windows keeps for debuggers, or
+  // another program's hotkey) is watched by its key state instead.
   void noteGameWindow(HWND window, bool windowed);
 
   // Parses "ctrl+alt+t" into RegisterHotKey's modifiers and virtual key.
