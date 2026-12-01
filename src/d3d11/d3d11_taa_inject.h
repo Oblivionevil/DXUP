@@ -264,6 +264,10 @@ namespace dxup {
     // A draw: whether it belongs to the scene (tests depth against the
     // scene's depth buffer). Observing counts what the scene uses.
     bool observeDraw(ID3D11Resource* dsv, ID3D11Resource* rt0, bool depthTest, bool greater) {
+      // The color target in use this frame (a deferred renderer's lit image
+      // is written by passes without the depth test).
+      if (rt0 && rt0 == m_color)
+        m_colorSeen = true;
       if (!dsv || !depthTest)
         return false;
       if (m_state == State::Observing && m_frame >= 2 && m_frame >= m_observeFrom) {
@@ -312,6 +316,15 @@ namespace dxup {
       m_firstRead = hash;
       m_readSet = true;
     }
+    // While the scene color is checked for a deferred renderer's G-buffer:
+    // what any pass reading it writes when that looks like its lighting (an
+    // 8-bit target read, a float one of the same size written), one vote a
+    // frame each.
+    bool wantsLitWrites() const { return m_state == State::Observing && m_depth && !m_litChecked; }
+    void noteLitWrite(ID3D11Resource* lit) {
+      if (lit && std::find(m_frameLit.begin(), m_frameLit.end(), lit) == m_frameLit.end())
+        m_frameLit.push_back(lit);
+    }
     // The vertex shader constant buffer slots still wanted this frame (each
     // from the first scene draw that binds it): all while the camera is
     // looked for, then the camera's.
@@ -351,6 +364,8 @@ namespace dxup {
         m_insertVotes[m_afterSceneSet ? m_afterScene : 0]++;
         if (m_readSet)
           m_readVotes[m_firstRead]++;
+        for (ID3D11Resource* lit : m_frameLit)
+          m_litVotes[lit]++;
       }
       switch (m_state) {
         case State::Observing:   endObserveFrame(); break;
@@ -373,9 +388,14 @@ namespace dxup {
       m_afterScene = 0;
       m_inserted = false;
       m_slotsTaken = 0;
+      m_frameLit.clear();
     }
 
   private:
+    std::vector<ID3D11Resource*> m_frameLit;
+    std::unordered_map<ID3D11Resource*, uint32_t> m_litVotes;
+    bool m_litChecked = false;
+
     struct Stats {
       uint32_t draws = 0, greater = 0;
       std::unordered_map<ID3D11Resource*, uint32_t> colors;
@@ -433,10 +453,39 @@ namespace dxup {
         m_stats.clear();
         m_insertVotes.clear();
         m_readVotes.clear();
+        m_litVotes.clear();
+        m_litChecked = false;
         m_observeFrames = 0;
         return;
       }
       // 30 more frames: what follows the scene.
+      if (m_depth && m_observeFrames >= 30 && !m_litChecked) {
+        // A deferred renderer: the scene's draws fill a G-buffer (the color
+        // target most of them write is its 8-bit albedo) and a lighting pass
+        // reads it into a float image of the same size, which the frame
+        // goes on with. That lit image is the scene color (upscaling the
+        // albedo left the lit frame jittered and unsmoothed: Trine 4); the
+        // place is looked for again after it.
+        m_litChecked = true;
+        ID3D11Resource* lit = nullptr;
+        uint32_t litVotes = 0;
+        for (const auto& vote : m_litVotes) {
+          if (vote.second > litVotes) {
+            litVotes = vote.second;
+            lit = vote.first;
+          }
+        }
+        if (lit && litVotes >= 15) {
+          logMessage(LogLevel::Warn, "upscalerInject: deferred renderer - the lit image %p (written from %p in %u of 30 frames) is the scene color",
+            static_cast<void*>(lit), static_cast<void*>(m_color), litVotes);
+          m_color = lit;
+          m_insertVotes.clear();
+          m_readVotes.clear();
+          m_litVotes.clear();
+          m_observeFrames = 0;
+          return;
+        }
+      }
       if (m_depth && m_observeFrames >= 30) {
         uint32_t votes = 0;
         for (const auto& vote : m_readVotes) {

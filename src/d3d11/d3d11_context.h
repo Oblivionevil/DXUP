@@ -2041,8 +2041,38 @@ namespace dxup {
         hash = vs->GetBackendShader() ? vs->GetBackendShader()->getBytecodeHash() : 0;
       if (m_injectTaa->wantsColorReads() && readsResource(m_state.ps, m_injectTaa->color()))
         m_injectTaa->noteColorRead(hash);
+      if (m_injectTaa->wantsLitWrites() && rtv && !isSwapChainView(rtv) && readsResource(m_state.ps, m_injectTaa->color()))
+        m_injectTaa->noteLitWrite(injectLitTarget(rtv->GetResourceRaw(), m_injectTaa->color()));
       if (m_injectTaa->beforeOtherEvent(hash))
         runInjectedPass();
+    }
+
+    // The target a pass reading the scene color writes (its render target
+    // or, for a compute pass, its first UAV), when that looks like a deferred
+    // renderer's lighting: an 8-bit color read, a float target of the same
+    // size written (Trine 4 lights its G-buffer with compute passes).
+    static ID3D11Resource* injectLitTarget(ID3D11Resource* target, ID3D11Resource* color) {
+      if (!target || !color)
+        return nullptr;
+      ComPtr<ID3D11Texture2D> colorTexture, targetTexture;
+      if (!target || target == color || FAILED(color->QueryInterface(IID_PPV_ARGS(&colorTexture)))
+       || FAILED(target->QueryInterface(IID_PPV_ARGS(&targetTexture))))
+        return nullptr;
+      D3D11_TEXTURE2D_DESC colorDesc = {}, targetDesc = {};
+      colorTexture->GetDesc(&colorDesc);
+      targetTexture->GetDesc(&targetDesc);
+      auto eightBit = [](DXGI_FORMAT f) {
+        return f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_R8G8B8A8_TYPELESS
+            || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS
+            || f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+      };
+      auto isFloat = [](DXGI_FORMAT f) {
+        return f == DXGI_FORMAT_R11G11B10_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS
+            || f == DXGI_FORMAT_R32G32B32A32_FLOAT || f == DXGI_FORMAT_R32G32B32A32_TYPELESS;
+      };
+      return eightBit(colorDesc.Format) && isFloat(targetDesc.Format) && colorDesc.Width == targetDesc.Width
+          && colorDesc.Height == targetDesc.Height && targetDesc.SampleDesc.Count == colorDesc.SampleDesc.Count
+          ? target : nullptr;
     }
 
     template<typename Stage>   // ShaderStageState, declared further down
@@ -2063,6 +2093,11 @@ namespace dxup {
       const uint64_t hash = cs && cs->GetBackendShader() ? cs->GetBackendShader()->getBytecodeHash() : 0;
       if (m_injectTaa->wantsColorReads() && readsResource(m_state.cs, m_injectTaa->color()))
         m_injectTaa->noteColorRead(hash);
+      if (m_injectTaa->wantsLitWrites() && m_state.cs.uavs[0] && readsResource(m_state.cs, m_injectTaa->color())) {
+        ComPtr<ID3D11Resource> uavResource;
+        m_state.cs.uavs[0]->GetResource(uavResource.GetAddressOf());
+        m_injectTaa->noteLitWrite(injectLitTarget(uavResource.Get(), m_injectTaa->color()));
+      }
       if (m_injectTaa->beforeOtherEvent(hash))
         runInjectedPass();
     }
@@ -2398,6 +2433,10 @@ namespace dxup {
         recordCall(RecordOp::Dispatch, 0, 0, AlignedByteOffsetForArgs, 0, !computePrepared);
       if (!computePrepared) return;
       flushPendingBufferUpdates();
+      // d3d11.upscalerInject: indirect dispatches read the scene too (Trine 4
+      // lights its G-buffer with them) and may be the upscaler's place.
+      if (m_injectTaa)
+        injectObserveDispatch();
       rebindComputeDispatchState();
       IBackendBuffer* backendBuf = getBackendBuffer(pBufferForArgs);
       if (backendBuf)
