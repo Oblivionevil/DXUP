@@ -44,9 +44,14 @@ namespace dxup {
   //                                  shows for half a minute
   //   dxgi.upscale = spatial         a back buffer smaller than the window is
   //                                  scaled up at Present by DXUP (Catmull-Rom
-  //                                  and contrast-adaptive sharpening) instead
-  //                                  of by the system's bilinear stretch
+  //                                  and AMD's RCAS sharpening) instead of by
+  //                                  the system's bilinear stretch
   //   dxgi.upscaleSharpness = 0.2    its sharpening (0 turns it off)
+  //   dxgi.sharpen = 0.5             AMD FidelityFX RCAS sharpening of every
+  //                                  frame at Present, at the game's own size
+  //                                  (0-1, 0 off: default); not for HDR
+  //                                  buffers; with dxgi.upscale its
+  //                                  upscaleSharpness applies instead
   //   dxgi.renderScale = 0.75        the application gets back buffers of this
   //                                  share of the size it asks for (0.33-1)
   //                                  and renders at that size; DXUP scales
@@ -194,6 +199,8 @@ namespace dxup {
     float    spatialSharpness = 0.2f;
     // The share of the asked size the application's back buffers get (1: all).
     float    renderScale      = 1.0f;
+    // dxgi.sharpen: RCAS at Present at the game's size (0: off).
+    float    sharpen          = 0.0f;
     // dxgi.sdrGamma: the gamma an SDR game's picture is shown with while the
     // monitor runs in HDR (0: the sRGB curve, as Windows maps it).
     float    sdrGamma         = 0.0f;

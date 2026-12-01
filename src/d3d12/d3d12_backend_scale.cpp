@@ -2,9 +2,11 @@
 // smaller than the window is scaled up into the swap chain's buffer by
 // DXUP rather than stretched bilinearly by the system. A Catmull-Rom filter
 // (five bilinear taps) clamped to the four nearest texels against ringing,
-// then contrast-adaptive sharpening at the output resolution.
+// then AMD's robust contrast-adaptive sharpening (RCAS) at the output
+// resolution. dxgi.sharpen sharpens with RCAS alone, at the game's size.
 
 #include "d3d12_backend_context.h"
+#include "d3d12_rcas_shader.h"
 
 #include <cstring>
 
@@ -52,29 +54,9 @@ namespace dxup::d3d12 {
       "  return clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));\n"
       "}\n";
 
-    // Contrast-adaptive sharpening (after AMD FidelityFX CAS, MIT license):
-    // a negative cross lobe, weaker where the neighbourhood is close to the
-    // ends of [0, 1], so that it never clips.
-    const char kSharpenShader[] =
-      "Texture2D<float4> src : register(t0);\n"
-      "cbuffer Constants : register(b0) { float sharpness; };\n"
-      "float4 main(float4 pos : SV_Position) : SV_Target {\n"
-      "  uint width, height;\n"
-      "  src.GetDimensions(width, height);\n"
-      "  const int2 last = int2(width, height) - 1;\n"
-      "  const int2 p = int2(pos.xy);\n"
-      "  const float4 c = src.Load(int3(p, 0));\n"
-      "  const float3 n = src.Load(int3(clamp(p + int2(0, -1), 0, last), 0)).rgb;\n"
-      "  const float3 s = src.Load(int3(clamp(p + int2(0, 1), 0, last), 0)).rgb;\n"
-      "  const float3 w = src.Load(int3(clamp(p + int2(-1, 0), 0, last), 0)).rgb;\n"
-      "  const float3 e = src.Load(int3(clamp(p + int2(1, 0), 0, last), 0)).rgb;\n"
-      "  const float3 mn = min(c.rgb, min(min(n, s), min(w, e)));\n"
-      "  const float3 mx = max(c.rgb, max(max(n, s), max(w, e)));\n"
-      "  const float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, 1.0f / 65536.0f)));\n"
-      "  const float3 lobe = amp * (-1.0f / lerp(8.0f, 5.0f, sharpness));\n"
-      "  const float3 result = (c.rgb + (n + s + w + e) * lobe) / (1.0f + 4.0f * lobe);\n"
-      "  return float4(saturate(result), c.a);\n"
-      "}\n";
+    // AMD FidelityFX RCAS (robust contrast-adaptive sharpening, FSR 1's
+    // second pass; MIT license) as in d3d12_rcas_shader.h.
+    const char* const kSharpenShader = kRcasShader;
 
     // dxgi.sdrGamma: Windows shows an SDR picture on an HDR monitor through
     // the piecewise sRGB curve; an SDR monitor (and what games are made on)
@@ -221,8 +203,9 @@ namespace dxup::d3d12 {
       return false;
     const DXGI_FORMAT dstFormat = unormOf(dst->getDesc().format);
     const DXGI_FORMAT srcFormat = unormOf(src->getDesc().format);
-    // Sharpening clamps to [0, 1]: not for HDR buffers.
-    const bool sharpen = sharpness > 0.0f && !isFloatFormat(dstFormat);
+    // Sharpening keeps to [0, 1]: not for HDR buffers (the scaled picture
+    // of an 8-bit one may sit in a float image, see dxgi.sdrGamma).
+    const bool sharpen = sharpness > 0.0f && !isFloatFormat(srcFormat);
     ID3D12PipelineState* scalePso = getOrCreateScalePso(0, dstFormat);
     ID3D12PipelineState* sharpenPso = sharpen ? getOrCreateScalePso(1, dstFormat) : nullptr;
     if (!scalePso || (sharpen && !sharpenPso))
@@ -259,8 +242,9 @@ namespace dxup::d3d12 {
       m_gpuProfiler.onInternal(m_cmdList.raw(), "spatial upscale", dst->getResource(), dstFormat);
     drawScalePass(scalePso, scaled, dstFormat, src, srcFormat, 0);
     if (sharpen) {
+      const float con = rcasConstant(sharpness);
       uint32_t bits;
-      std::memcpy(&bits, &sharpness, sizeof(bits));
+      std::memcpy(&bits, &con, sizeof(bits));
       drawScalePass(sharpenPso, dst, dstFormat, scaled, dstFormat, bits);
     }
     // What comes next (the FPS overlay, Present) copies into the buffer or
@@ -270,6 +254,42 @@ namespace dxup::d3d12 {
     transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
 
     // Give the application its state back.
+    restoreAfterInternalPass();
+    m_copyOpsSinceFlush++;
+    return true;
+#else
+    (void)dstImage; (void)srcImage; (void)sharpness;
+    return false;
+#endif
+  }
+
+  bool D3D12BackendContext::sharpenImage(IBackendImage* dstImage, IBackendImage* srcImage, float sharpness) {
+#ifdef _WIN32
+    ContextLock ctxLock(*this);
+    auto* dst = static_cast<D3D12BackendImage*>(dstImage);
+    auto* src = static_cast<D3D12BackendImage*>(srcImage);
+    if (!dst || !src || m_deviceRemoved || src->getDesc().sampleCount > 1 || sharpness <= 0.0f)
+      return false;
+    const DXGI_FORMAT dstFormat = unormOf(dst->getDesc().format);
+    const DXGI_FORMAT srcFormat = unormOf(src->getDesc().format);
+    // RCAS keeps to [0, 1]: HDR buffers stay as they are.
+    if (isFloatFormat(srcFormat))
+      return false;
+    initMipGenResources();
+    if (!m_mipGenRootSignature)
+      return false;
+    ID3D12PipelineState* pso = getOrCreateScalePso(1, dstFormat);
+    if (!pso)
+      return false;
+    ensureDescriptorHeapSpace();
+    if (m_gpuProfiler.capturing())
+      m_gpuProfiler.onInternal(m_cmdList.raw(), "rcas", dst->getResource(), dstFormat);
+    const float con = rcasConstant(sharpness);
+    uint32_t bits;
+    std::memcpy(&bits, &con, sizeof(bits));
+    drawScalePass(pso, dst, dstFormat, src, srcFormat, bits);
+    // Pending, as after scaleImage.
+    transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
     restoreAfterInternalPass();
     m_copyOpsSinceFlush++;
     return true;

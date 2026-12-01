@@ -431,6 +431,8 @@ namespace Dxup.Manager
             Select(SpoofBox, settings.SpoofVendor);
             SharpnessSlider.Value = settings.SpatialSharpness ?? DefaultSharpness;
             UpdateSharpnessText();
+            SharpenSlider.Value = settings.Sharpen ?? 0.0;
+            UpdateSharpenText();
             VendorIdBox.Text = settings.CustomVendorId ?? "";
             DeviceIdBox.Text = settings.CustomDeviceId ?? "";
             DeviceDescBox.Text = settings.CustomDeviceDesc ?? "";
@@ -754,6 +756,25 @@ namespace Dxup.Manager
         void UpdateSharpnessText()
         {
             SharpnessText.Text = SharpnessSlider.Value == 0.0 ? Loc.T("OptOff") : SharpnessSlider.Value.ToString("0.00", CultureInfo.CurrentCulture);
+        }
+
+        void UpdateSharpenText()
+        {
+            SharpenText.Text = SharpenSlider.Value == 0.0 ? Loc.T("OptOff") : SharpenSlider.Value.ToString("0.00", CultureInfo.CurrentCulture);
+        }
+
+        // dxgi.sharpen: AMD RCAS at Present (0 off).
+        void OnSharpenChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (SharpenText == null)
+                return;
+            UpdateSharpenText();
+            if (m_loading || Current == null)
+                return;
+            var before = m_global ? Current.Clone() : null;
+            Current.Sharpen = SharpenSlider.Value < 0.001 ? (float?)null : (float)SharpenSlider.Value;
+            FollowGlobal(before);
+            Save();
         }
 
         // ---- Editing ----

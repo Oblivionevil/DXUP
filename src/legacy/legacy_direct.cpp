@@ -3619,10 +3619,11 @@ namespace dxup::legacy {
           m_buffers.push_back(std::move(buffer));
         }
         const D3D12_RESOURCE_DESC real = m_buffers[0]->GetDesc();
-        // Drawn into a texture of its own and copied or scaled at Present
-        // (dxgi.directBackBuffer = false, dxgi.upscale, dxgi.renderScale), or
-        // into the real buffer Present shows next.
-        if (m_appWidth || !UserOverrides::get().directBackBuffer)
+        // Drawn into a texture of its own and copied, scaled or sharpened at
+        // Present (dxgi.directBackBuffer = false, dxgi.upscale,
+        // dxgi.renderScale, dxgi.sharpen), or into the real buffer Present
+        // shows next.
+        if (m_appWidth || !UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f)
           return createProxy(real);
         D3D11_TEXTURE2D_DESC texture = {};
         texture.Width = UINT(real.Width);
@@ -3706,7 +3707,10 @@ namespace dxup::legacy {
               warned = true;
             }
           } else if (target) {
-            backend->copyImage(target, {}, m_proxy, {});
+            // dxgi.sharpen: drawn through RCAS (HDR buffers are copied).
+            const float sharpness = UserOverrides::get().sharpen;
+            if (sharpness <= 0.0f || !static_cast<d3d12::D3D12BackendContext*>(backend)->sharpenImage(target, m_proxy, sharpness))
+              backend->copyImage(target, {}, m_proxy, {});
           }
         } else {
           retarget(backend);

@@ -553,6 +553,7 @@ namespace dxup {
     overrides.spatialUpscale = config.getString("dxgi.upscale", "off") == "spatial";
     overrides.spatialSharpness = (std::min)((std::max)(config.getFloat("dxgi.upscaleSharpness", 0.2f), 0.0f), 1.0f);
     overrides.renderScale = (std::min)((std::max)(config.getFloat("dxgi.renderScale", 1.0f), 0.33f), 1.0f);
+    overrides.sharpen = (std::min)((std::max)(config.getFloat("dxgi.sharpen", 0.0f), 0.0f), 1.0f);
     {
       // "srgb" or "off" (or nothing): Windows' own mapping.
       const float gamma = config.getFloat("dxgi.sdrGamma", 0.0f);
@@ -595,14 +596,14 @@ namespace dxup {
       UserOverrides result = fromConfig(Config::get());
       logMessage(LogLevel::Info, "dxup.conf: settings from %s", configSource().c_str());
       logMessage(LogLevel::Info,
-        "dxup.conf: samplerAnisotropy %d, samplerLodBias %.2f, msaaSamples %d, msaaForce %d, msaaScope %s, sgssaa %s, syncInterval %d, maxFrameLatency %d, lowLatency %d, maxFrameRate %.1f (%s), asyncShaders %d, shaderPrecompile %d, upscaler %u (sharpness %.2f, shader %016llx, auto %d), spatial upscale %d (sharpness %.2f, render scale %.2f), sdrGamma %.2f, relaxedUavBarriers %d, recordThread %d, submitThread %d, d3d9 workerThread %d",
+        "dxup.conf: samplerAnisotropy %d, samplerLodBias %.2f, msaaSamples %d, msaaForce %d, msaaScope %s, sgssaa %s, syncInterval %d, maxFrameLatency %d, lowLatency %d, maxFrameRate %.1f (%s), asyncShaders %d, shaderPrecompile %d, upscaler %u (sharpness %.2f, shader %016llx, auto %d), spatial upscale %d (sharpness %.2f, render scale %.2f), sharpen %.2f, sdrGamma %.2f, relaxedUavBarriers %d, recordThread %d, submitThread %d, d3d9 workerThread %d",
         result.samplerAnisotropy, result.samplerLodBias, result.msaaSamples, result.msaaForce ? 1 : 0,
         result.msaaScope == MsaaScope::All ? "all" : "geometry",
         result.sgssaa == SgssaaMode::Full ? "full" : result.sgssaa == SgssaaMode::Alpha ? "alpha" : "off",
         result.syncInterval, result.maxFrameLatency, result.lowLatency ? 1 : 0, double(result.maxFrameRate),
         result.frameLimiter == FrameLimiterMode::Latency ? "latency" : "smooth", result.asyncShaders ? 1 : 0, result.shaderPrecompile ? 1 : 0,
         result.upscaler, result.upscalerSharpness, static_cast<unsigned long long>(result.upscalerShader),
-        result.upscalerAuto ? 1 : 0, result.spatialUpscale ? 1 : 0, result.spatialSharpness, result.renderScale, result.sdrGamma,
+        result.upscalerAuto ? 1 : 0, result.spatialUpscale ? 1 : 0, result.spatialSharpness, result.renderScale, result.sharpen, result.sdrGamma,
         result.relaxedUavBarriers ? 1 : 0, result.recordThread ? 1 : 0, result.submitThread ? 1 : 0,
         result.d3d9WorkerThread ? 1 : 0);
 #ifdef _WIN32

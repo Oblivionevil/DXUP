@@ -1578,7 +1578,7 @@ namespace dxup {
     uint32_t                     m_windowSizePresents = 0;
     IBackendImage*               m_proxyBackendImage = nullptr;
     Rc<IBackendImage>            m_resolveImage;
-    // dxgi.sdrGamma with dxgi.upscale: the scaled picture before its gamma
+    // dxgi.sdrGamma with dxgi.upscale or sharpen: the picture before its gamma
     // re-encoding into the real buffer.
     Rc<IBackendImage>            m_gammaImage;
     // The gamma Present re-encodes with (0: none, the monitor runs in SDR),
@@ -1996,14 +1996,15 @@ namespace dxup {
     // the texture's resource changes at every Present. Flip model
     // applications with single-sampled buffers in the real buffers' format,
     // without unordered access; sRGB buffers, multisampling (also forced),
-    // dxgi.upscale and renderScale keep the proxy, as do bitblt model
+    // dxgi.upscale, renderScale and sharpen (RCAS draws the proxy into the
+    // real buffer instead of the copy) keep the proxy, as do bitblt model
     // applications, which may count on the buffer keeping its contents.
     // (Bitblt discard ones may not, but on an AMD Radeon RX 9070 XT Heroes
     // of the Storm drew 0.11 ms a frame slower into the real buffers than
     // into the proxy with its copy at Present.)
     bool createDirectBackBuffer(UINT bufferCount) {
-      if (!UserOverrides::get().directBackBuffer || !m_appFlipModel || m_appUnorderedAccess || m_appWidth
-       || m_appSampleDesc.Count > 1 || bufferCount < 2 || !fetchDirectBuffers(bufferCount))
+      if (!UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f || !m_appFlipModel
+       || m_appUnorderedAccess || m_appWidth || m_appSampleDesc.Count > 1 || bufferCount < 2 || !fetchDirectBuffers(bufferCount))
         return false;
       const D3D12_RESOURCE_DESC real = m_directBuffers[0]->GetDesc();
       const DXGI_FORMAT format = m_appFormat != DXGI_FORMAT_UNKNOWN ? m_appFormat : real.Format;
@@ -2121,6 +2122,27 @@ namespace dxup {
       m_presentGamma.store(m_hdrOutput ? gamma : 0.0f, std::memory_order_relaxed);
     }
 
+    // dxgi.sdrGamma: a float picture of the real buffer's size, for what is
+    // drawn before the re-encoding (scaled or sharpened); presentImage when
+    // it cannot be made.
+    IBackendImage* gammaImageFor(IBackendImage* presentImage) {
+      const auto& realDesc = presentImage->getDesc();
+      if (!m_gammaImage || m_gammaImage->getDesc().width != realDesc.width || m_gammaImage->getDesc().height != realDesc.height) {
+        ImageDesc desc = {};
+        desc.type = ImageType::Tex2D;
+        desc.width = realDesc.width;
+        desc.height = realDesc.height;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.arraySize = 1;
+        desc.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.sampleCount = 1;
+        desc.bindFlags = BindFlags::RenderTarget | BindFlags::ShaderResource;
+        m_gammaImage = m_d3d11Device->GetBackend()->createImage(desc);
+      }
+      return m_gammaImage ? m_gammaImage.get() : presentImage;
+    }
+
     // The proxy (single-sampled now) drawn into the real buffer of another
     // format, gamma re-encoded while the monitor runs in HDR.
     void convertIntoBuffer(IBackendContext* backendContext, IBackendImage* presentImage, IBackendImage* source) {
@@ -2166,25 +2188,7 @@ namespace dxup {
         }
         auto* d3d12Context = static_cast<d3d12::D3D12BackendContext*>(backendContext);
         // dxgi.sdrGamma: scaled into a picture of the real size first.
-        IBackendImage* scaled = presentImage;
-        if (promotedBuffers()) {
-          const auto& realDesc = presentImage->getDesc();
-          if (!m_gammaImage || m_gammaImage->getDesc().width != realDesc.width || m_gammaImage->getDesc().height != realDesc.height) {
-            ImageDesc desc = {};
-            desc.type = ImageType::Tex2D;
-            desc.width = realDesc.width;
-            desc.height = realDesc.height;
-            desc.depth = 1;
-            desc.mipLevels = 1;
-            desc.arraySize = 1;
-            desc.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            desc.sampleCount = 1;
-            desc.bindFlags = BindFlags::RenderTarget | BindFlags::ShaderResource;
-            m_gammaImage = m_d3d11Device->GetBackend()->createImage(desc);
-          }
-          if (m_gammaImage)
-            scaled = m_gammaImage.get();
-        }
+        IBackendImage* scaled = promotedBuffers() ? gammaImageFor(presentImage) : presentImage;
         if (!d3d12Context->scaleImage(scaled, source, UserOverrides::get().spatialSharpness)) {
           static bool warned = false;
           if (!warned)
@@ -2193,15 +2197,38 @@ namespace dxup {
         }
         if (scaled != presentImage)
           convertIntoBuffer(backendContext, presentImage, scaled);
-      } else if (m_proxyBackendImage && presentImage && promotedBuffers()) {
-        // dxgi.sdrGamma: the 8-bit picture into the 10-bit buffer.
+      } else if (m_proxyBackendImage && presentImage && (promotedBuffers() || UserOverrides::get().sharpen > 0.0f)) {
+        // dxgi.sharpen: RCAS draws the picture into the buffer (or, for
+        // dxgi.sdrGamma, into a picture of the real size first); dxgi.sdrGamma:
+        // the 8-bit picture into the 10-bit buffer.
         const auto& proxyDesc = m_proxyBackendImage->getDesc();
         IBackendImage* source = m_proxyBackendImage;
         if (proxyDesc.sampleCount > 1 && m_resolveImage) {
           backendContext->resolveSubresource(m_resolveImage.get(), 0, m_proxyBackendImage, 0, proxyDesc.format);
           source = m_resolveImage.get();
         }
-        convertIntoBuffer(backendContext, presentImage, source);
+        const float sharpness = UserOverrides::get().sharpen;
+        if (source->getDesc().sampleCount > 1) {
+          // No picture to resolve into: resolved into the buffer, unsharpened.
+          backendContext->resolveSubresource(presentImage, 0, source, 0, proxyDesc.format);
+          source = presentImage;
+        } else if (sharpness > 0.0f) {
+          IBackendImage* sharpened = promotedBuffers() ? gammaImageFor(presentImage) : presentImage;
+          const bool done = static_cast<d3d12::D3D12BackendContext*>(backendContext)->sharpenImage(sharpened, source, sharpness);
+          static std::atomic<bool> logged{ false };
+          if (!logged.exchange(true)) {
+            const auto& desc = source->getDesc();
+            logMessage(done ? LogLevel::Info : LogLevel::Warn, "dxgi.sharpen %.2f: %s %ux%u fmt=%u", double(sharpness),
+              done ? "RCAS at Present," : "not for this buffer (HDR), copied:", desc.width, desc.height,
+              static_cast<uint32_t>(desc.format));
+          }
+          if (done)
+            source = sharpened;
+        }
+        if (promotedBuffers())
+          convertIntoBuffer(backendContext, presentImage, source);
+        else if (source != presentImage)
+          backendContext->copyImage(presentImage, {}, source, {});
       } else if (m_proxyBackendImage && presentImage) {
         const auto& proxyDesc = m_proxyBackendImage->getDesc();
         if (proxyDesc.sampleCount > 1) {
@@ -2333,8 +2360,9 @@ namespace dxup {
           auto proxyImage = backend->createImage(proxyDesc);
 
           // A multisampled sRGB proxy resolves in its own format, which the
-          // UNORM swap chain buffer cannot take directly.
-          if (proxyImage && multisampled && (proxyFormat != resDesc.Format || m_appWidth)) {
+          // UNORM swap chain buffer cannot take directly; scaling and
+          // dxgi.sharpen read the resolved picture.
+          if (proxyImage && multisampled && (proxyFormat != resDesc.Format || m_appWidth || UserOverrides::get().sharpen > 0.0f)) {
             ImageDesc resolveDesc = proxyDesc;
             resolveDesc.sampleCount = 1;
             resolveDesc.sampleQuality = 0;

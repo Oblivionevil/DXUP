@@ -138,6 +138,8 @@ Add it anyway?</sys:String>
 
 Is the game still running?</sys:String>
   <sys:String x:Key="Sharpness">Upscaling sharpness</sys:String>
+  <sys:String x:Key="Sharpen">Sharpening (AMD RCAS)</sys:String>
+  <sys:String x:Key="SharpenHint">Sharpens every frame at display with AMD's RCAS (FidelityFX), at the game's own resolution: edges and textures look clearer, without halos. Not for HDR games. When upscaling, the sharpness above applies.</sys:String>
   <sys:String x:Key="CustomGpu">Custom GPU identity</sys:String>
   <sys:String x:Key="CustomVendor">Vendor ID</sys:String>
   <sys:String x:Key="CustomDevice">Device ID</sys:String>

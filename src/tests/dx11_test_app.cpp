@@ -13,6 +13,8 @@
 #include <d3dcompiler.h>
 #include <d3d10_1.h>
 
+#include "../d3d12/d3d12_rcas_shader.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -522,6 +524,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"spatial_upscale", &Dx11TestApp::testSpatialUpscale},
         {"render_scale", &Dx11TestApp::testRenderScale},
         {"sdr_gamma", &Dx11TestApp::testSdrGamma},
+        {"rcas_reference", &Dx11TestApp::testRcasReference},
+        {"sharpen_present", &Dx11TestApp::testSharpenPresent},
         {"always_on_top", &Dx11TestApp::testAlwaysOnTop},
         {"glitch_report", &Dx11TestApp::testGlitchReport},
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
@@ -10716,6 +10720,217 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
         passed = false;
       }
       SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr);
+      return passed;
+    }
+
+    // DXUP's RCAS shader (d3d12_rcas_shader.h, dxgi.sharpen and the
+    // sharpening after dxgi.upscale) against AMD's RCAS on the CPU: edges,
+    // noise, flat areas and values near 0 and 1, at two strengths. Every
+    // pixel within one step of the reference, and the edges sharper.
+    bool testRcasReference(std::string& error) {
+      const UINT size = 32;
+      std::vector<uint8_t> input(size * size * 4);
+      uint32_t seed = 12345;
+      auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 24; };
+      for (UINT y = 0; y < size; y++) {
+        for (UINT x = 0; x < size; x++) {
+          for (UINT c = 0; c < 4; c++) {
+            int value = x < size / 2 ? 60 : 190;      // an edge
+            if (y >= 8 && y < 16)
+              value += int(next() & 31) - 16;         // noise
+            else if (y >= 16 && y < 20)
+              value = 245 + int(next() % 11);         // near 1
+            else if (y >= 20 && y < 24)
+              value = int(next() % 11);               // near 0
+            else if (y >= 24 && x % 4 == 0)
+              value = c == 1 ? 255 : 0;               // thin green lines
+            input[(y * size + x) * 4 + c] = uint8_t(value < 0 ? 0 : value > 255 ? 255 : value);
+          }
+        }
+      }
+      auto reference = [&](float con, UINT x, UINT y, float out[4]) {
+        auto at = [&](int px, int py, int c) {
+          px = px < 0 ? 0 : px >= int(size) ? int(size) - 1 : px;
+          py = py < 0 ? 0 : py >= int(size) ? int(size) - 1 : py;
+          return float(input[(size_t(py) * size + size_t(px)) * 4 + c]) / 255.0f;
+        };
+        float b[3], d[3], e[3], f[3], h[3];
+        for (int c = 0; c < 3; c++) {
+          b[c] = at(int(x), int(y) - 1, c); d[c] = at(int(x) - 1, int(y), c); e[c] = at(int(x), int(y), c);
+          f[c] = at(int(x) + 1, int(y), c); h[c] = at(int(x), int(y) + 1, c);
+        }
+        auto luma = [](const float* v) { return v[2] * 0.5f + (v[0] * 0.5f + v[1]); };
+        const float bL = luma(b), dL = luma(d), eL = luma(e), fL = luma(f), hL = luma(h);
+        const float range = (std::max)({ bL, dL, eL, fL, hL }) - (std::min)({ bL, dL, eL, fL, hL });
+        float nz = std::fabs(0.25f * (bL + dL + fL + hL) - eL) / (std::max)(range, 1.0f / 65536.0f);
+        nz = -0.5f * (std::min)(nz, 1.0f) + 1.0f;
+        float lobeMax = -1e30f;
+        for (int c = 0; c < 3; c++) {
+          const float mn4 = (std::min)({ b[c], d[c], f[c], h[c] });
+          const float mx4 = (std::max)({ b[c], d[c], f[c], h[c] });
+          const float hitMin = (std::min)(mn4, e[c]) / (std::max)(4.0f * mx4, 1.0f / 65536.0f);
+          const float hitMax = (1.0f - (std::max)(mx4, e[c])) / (std::min)(4.0f * mn4 - 4.0f, -1.0f / 65536.0f);
+          lobeMax = (std::max)(lobeMax, (std::max)(-hitMin, hitMax));
+        }
+        const float lobe = (std::max)(-0.1875f, (std::min)(lobeMax, 0.0f)) * con * nz;
+        for (int c = 0; c < 3; c++) {
+          const float v = (lobe * (b[c] + d[c] + f[c] + h[c]) + e[c]) / (4.0f * lobe + 1.0f);
+          out[c] = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+        }
+        out[3] = at(int(x), int(y), 3);
+      };
+
+      static const char* kVs = R"(
+float4 main(uint vertexId : SV_VertexID) : SV_Position {
+  float2 position = float2((vertexId << 1) & 2, vertexId & 2);
+  return float4(position * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+)";
+      ShaderCompiler compiler;
+      ComPtr<ID3DBlob> vsBlob, psBlob;
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      if (!compiler.compile(kVs, "main", "vs_5_0", vsBlob, error)
+       || !compiler.compile(dxup::d3d12::kRcasShader, "main", "ps_5_0", psBlob, error))
+        return false;
+      if (FAILED(m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, vs.GetAddressOf()))
+       || FAILED(m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps.GetAddressOf()))) {
+        error = "shader creation failed";
+        return false;
+      }
+      D3D11_TEXTURE2D_DESC texDesc = {};
+      texDesc.Width = size;
+      texDesc.Height = size;
+      texDesc.MipLevels = 1;
+      texDesc.ArraySize = 1;
+      texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      texDesc.SampleDesc.Count = 1;
+      texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      D3D11_SUBRESOURCE_DATA initial = { input.data(), size * 4, 0 };
+      ComPtr<ID3D11Texture2D> source, target, staging;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      if (FAILED(m_device->CreateTexture2D(&texDesc, &initial, source.GetAddressOf()))
+       || FAILED(m_device->CreateShaderResourceView(source.Get(), nullptr, srv.GetAddressOf()))) {
+        error = "source creation failed";
+        return false;
+      }
+      texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      if (FAILED(m_device->CreateTexture2D(&texDesc, nullptr, target.GetAddressOf()))
+       || FAILED(m_device->CreateRenderTargetView(target.Get(), nullptr, rtv.GetAddressOf()))) {
+        error = "target creation failed";
+        return false;
+      }
+      texDesc.BindFlags = 0;
+      texDesc.Usage = D3D11_USAGE_STAGING;
+      texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(m_device->CreateTexture2D(&texDesc, nullptr, staging.GetAddressOf()))) {
+        error = "staging creation failed";
+        return false;
+      }
+      for (float sharpness : { 1.0f, 0.5f }) {
+        const float con = dxup::d3d12::rcasConstant(sharpness);
+        const float constants[4] = { con, 0.0f, 0.0f, 0.0f };
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(constants);
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA cbData = { constants };
+        ComPtr<ID3D11Buffer> cb;
+        if (FAILED(m_device->CreateBuffer(&cbDesc, &cbData, cb.GetAddressOf()))) {
+          error = "constant buffer creation failed";
+          return false;
+        }
+        m_context->ClearState();
+        const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+        m_context->RSSetViewports(1, &viewport);
+        m_context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(vs.Get(), nullptr, 0);
+        m_context->PSSetShader(ps.Get(), nullptr, 0);
+        m_context->PSSetShaderResources(0, 1, srv.GetAddressOf());
+        m_context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        m_context->Draw(3, 0);
+        m_context->CopyResource(staging.Get(), target.Get());
+        m_context->ClearState();
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+          error = "map failed";
+          return false;
+        }
+        int worst = 0, worstX = 0, worstY = 0, changed = 0;
+        bool edgeSharper = true;
+        for (UINT y = 0; y < size; y++) {
+          const auto* row = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+          for (UINT x = 0; x < size; x++) {
+            float expected[4];
+            reference(con, x, y, expected);
+            for (UINT c = 0; c < 4; c++) {
+              const int got = row[x * 4 + c];
+              const int want = int(expected[c] * 255.0f + 0.5f);
+              const int diff = std::abs(got - want);
+              if (diff > worst) {
+                worst = diff;
+                worstX = int(x);
+                worstY = int(y);
+              }
+              if (got != input[(y * size + x) * 4 + c])
+                changed++;
+            }
+          }
+          // Either side of the edge (no noise in rows 0-7): darker on the dark
+          // side, brighter on the bright one.
+          if (y < 8 && (row[(size / 2 - 1) * 4] >= 60 || row[(size / 2) * 4] <= 190))
+            edgeSharper = false;
+        }
+        m_context->Unmap(staging.Get(), 0);
+        char text[160];
+        if (worst > 1) {
+          std::snprintf(text, sizeof(text), "sharpness %.1f: pixel %d,%d differs from the reference by %d steps",
+            double(sharpness), worstX, worstY, worst);
+          error = text;
+          return false;
+        }
+        if (!edgeSharper || changed < int(size * 4)) {
+          std::snprintf(text, sizeof(text), "sharpness %.1f: not sharpened (edge %d, %d values changed)",
+            double(sharpness), edgeSharper ? 1 : 0, changed);
+          error = text;
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // dxup.conf dxgi.sharpen: every Present draws the back buffer through
+    // RCAS into the swap chain's buffer (the log says so once); the
+    // application keeps its buffers and their contents as before. On its
+    // own, with dxgi.sdrGamma (the sharpened picture re-encoded) and with
+    // forced multisampling (resolved first). See runSpatialChild.
+    bool testSharpenPresent(std::string& error) {
+      // The log line is an info line: dxup_info_log.txt next to the DLLs.
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string marker = path;
+      marker.resize(marker.find_last_of('\\') + 1);
+      marker += "dxup_info_log.txt";
+      const bool ownMarker = GetFileAttributesA(marker.c_str()) == INVALID_FILE_ATTRIBUTES;
+      if (ownMarker) {
+        if (FILE* file = std::fopen(marker.c_str(), "w"))
+          std::fclose(file);
+      }
+      bool passed = runChildWithConfig("dxgi.sharpen = 0.8\n", "--spatial-child sharpen", error);
+      if (passed) {
+        SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", "1");
+        passed = runChildWithConfig("dxgi.sharpen = 0.8\ndxgi.sdrGamma = 2.2\n", "--spatial-child sharpen", error);
+        SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr);
+        if (!passed)
+          error = "with dxgi.sdrGamma: " + error;
+      }
+      if (passed && !runChildWithConfig("dxgi.sharpen = 0.8\nd3d11.msaaSamples = 4\nd3d11.msaaForce = true\n", "--spatial-child sharpen", error)) {
+        error = "with forced MSAA: " + error;
+        passed = false;
+      }
+      if (ownMarker)
+        DeleteFileA(marker.c_str());
       return passed;
     }
 
@@ -26072,7 +26287,7 @@ void main(uint2 id : SV_DispatchThreadID) {
     return 0;
   }
 
-  int runSpatialChild(bool renderScale, bool gamma = false) {
+  int runSpatialChild(bool renderScale, bool gamma = false, bool sharpen = false) {
     // Under DXUP with dxgi.renderScale = 0.5, half the size asked for.
     const UINT divisor = renderScale && runsOnDxup() ? 2 : 1;
     WNDCLASSA windowClass = {};
@@ -26220,6 +26435,26 @@ float4 main() : SV_Target { return color; }
       result = checkSize(160 / divisor, 120 / divisor, 70);
     swapChain.Reset();
     DestroyWindow(window);
+    // dxgi.sharpen: the log names the RCAS pass at Present.
+    if (!result && sharpen && runsOnDxup()) {
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string dir = path;
+      dir.resize(dir.find_last_of('\\') + 1);
+      std::string log;
+      for (const char* name : { "logdxup_dxgi.log", "logdxup.log" }) {
+        if (FILE* file = _fsopen((dir + name).c_str(), "rb", _SH_DENYNO)) {
+          char chunk[4096];
+          for (size_t read; (read = std::fread(chunk, 1, sizeof(chunk), file)) > 0;)
+            log.append(chunk, read);
+          std::fclose(file);
+        }
+      }
+      if (log.find("dxgi.sharpen 0.80: RCAS at Present, 120x90") == std::string::npos) {
+        std::printf("no RCAS pass at Present in the log\n");
+        result = 80;
+      }
+    }
     return result;
   }
 
@@ -27729,7 +27964,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)
     return runUpscalerAutoChild();
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)
-    return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0, argc > 2 && std::strcmp(argv[2], "gamma") == 0);
+    return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0, argc > 2 && std::strcmp(argv[2], "gamma") == 0,
+      argc > 2 && std::strcmp(argv[2], "sharpen") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--topmost-child") == 0)
     return runTopmostChild();
   if (argc > 1 && std::strcmp(argv[1], "--glitch-child") == 0)

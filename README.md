@@ -68,6 +68,7 @@ dxgi.lowLatency = false        # default true: less input lag, the next frame wa
 dxgi.maxFrameRate = 225        # frames per second at most (a limit of DXUP's own, no RTSS needed)
 dxgi.frameLimiter = smooth     # smooth: even frame times, a frame more latency; latency: least input lag
 dxgi.renderScale = 0.75        # render at this share of the resolution, scaled up by DXUP
+dxgi.sharpen = 0.5             # AMD FidelityFX RCAS sharpening of every frame (0-1, 0 off)
 dxgi.sdrGamma = 2.2            # with Windows HDR on, SDR games show with this gamma instead of the sRGB curve
 dxgi.alwaysOnTop = true        # the game window stays above other windows
 dxgi.alwaysOnTopHotkey = ctrl+alt+t  # global key that turns it off and on ("off": none)
@@ -176,4 +177,5 @@ Direct3D and on DXUP when DXUP's DLLs lie next to it.
 
 ## License
 
-DXUP is released under the [MIT License](LICENSE).
+DXUP is released under the [MIT License](LICENSE). Its sharpening follows RCAS from AMD FidelityFX
+Super Resolution 1 (MIT License, Copyright (c) 2021 Advanced Micro Devices, Inc.; notice in [LICENSE](LICENSE)).

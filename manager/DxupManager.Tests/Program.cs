@@ -84,6 +84,7 @@ namespace Dxup.Tests
             game.Settings.Adapter = "intel(r) uhd graphics 770";
             game.Settings.SpoofVendor = "amd";
             game.Settings.SpatialSharpness = 0.5f;
+            game.Settings.Sharpen = 0.65f;
             game.Settings.CustomVendorId = GameSettings.ParseHex(" 0x10DE ");
             game.Settings.CustomDeviceId = "2684";
             game.Settings.CustomDeviceDesc = "NVIDIA GeForce RTX 4090";
@@ -117,6 +118,8 @@ namespace Dxup.Tests
                && back.Settings.SpoofVendor == "amd" && !back.Settings.SyncInterval.HasValue && !back.Settings.MsaaScopeAll,
                 "games.cfg keeps the settings");
             var more = back.Settings;
+            Check(more.Sharpen == 0.65f && text.Contains("dxgi.sharpen = 0.65"), "games.cfg keeps the RCAS sharpening");
+            Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sharpen = 0\n")[0].Settings.Sharpen == null, "dxgi.sharpen 0 is off");
             Check(more.SpatialSharpness == 0.5f && more.CustomVendorId == "10de" && more.CustomDeviceId == "2684"
                && more.CustomDeviceDesc == "NVIDIA GeForce RTX 4090" && !more.DirectBackBuffer && more.FloatEmulation == "strict"
                && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread && more.D3d9Direct && more.D3d8Direct && more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks

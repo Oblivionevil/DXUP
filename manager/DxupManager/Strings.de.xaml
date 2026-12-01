@@ -138,6 +138,8 @@ Trotzdem hinzufügen?</sys:String>
 
 Läuft das Spiel noch?</sys:String>
   <sys:String x:Key="Sharpness">Schärfe beim Hochskalieren</sys:String>
+  <sys:String x:Key="Sharpen">Nachschärfen (AMD RCAS)</sys:String>
+  <sys:String x:Key="SharpenHint">Schärft jedes Bild beim Anzeigen mit AMDs RCAS (FidelityFX), in der Auflösung des Spiels: Kanten und Texturen wirken klarer, ohne Überzeichnen. Nicht für HDR-Spiele. Beim Hochskalieren gilt die Schärfe darüber.</sys:String>
   <sys:String x:Key="CustomGpu">Eigene GPU-Kennung</sys:String>
   <sys:String x:Key="CustomVendor">Hersteller-ID</sys:String>
   <sys:String x:Key="CustomDevice">Geräte-ID</sys:String>

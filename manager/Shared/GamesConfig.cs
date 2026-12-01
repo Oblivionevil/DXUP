@@ -37,6 +37,7 @@ namespace Dxup.Shared
         public string Adapter;           // part of the GPU's name in lower case, "warp"; null = the game's choice
         public string SpoofVendor;       // nvidia, amd, intel: the GPU the game sees; null = the real one
         public float? SpatialSharpness;  // sharpening of DXUP's upscale at Present (0-1); null = DXUP's 0.2
+        public float? Sharpen;           // AMD RCAS sharpening of every frame at Present (0-1); null = off
         public string CustomVendorId;    // hex ids and name the game sees, over SpoofVendor's; null = none
         public string CustomDeviceId;
         public string CustomDeviceDesc;
@@ -118,6 +119,10 @@ namespace Dxup.Shared
                     // DXUP's own 0.2 reads as not set, as the manager writes it.
                     SpatialSharpness = sharpness.HasValue && Math.Abs(sharpness.Value - 0.2f) > 0.0005f
                         ? (float?)Math.Min(Math.Max(sharpness.Value, 0.0f), 1.0f) : null;
+                    return true;
+                case "dxgi.sharpen":
+                    float? sharpen = ParseFloat(value);
+                    Sharpen = sharpen.HasValue && sharpen.Value > 0.0005f ? (float?)Math.Min(sharpen.Value, 1.0f) : null;
                     return true;
                 case "dxgi.customvendorid": CustomVendorId = ParseHex(value); return true;
                 case "dxgi.customdeviceid": CustomDeviceId = ParseHex(value); return true;
@@ -212,6 +217,8 @@ namespace Dxup.Shared
             if (!string.IsNullOrEmpty(SpoofVendor)) yield return Entry("dxgi.spoofVendor", SpoofVendor);
             if (SpatialSharpness.HasValue)
                 yield return Entry("dxgi.upscaleSharpness", SpatialSharpness.Value.ToString("0.#####", CultureInfo.InvariantCulture));
+            if (Sharpen.HasValue)
+                yield return Entry("dxgi.sharpen", Sharpen.Value.ToString("0.#####", CultureInfo.InvariantCulture));
             if (!string.IsNullOrEmpty(CustomVendorId)) yield return Entry("dxgi.customVendorId", CustomVendorId);
             if (!string.IsNullOrEmpty(CustomDeviceId)) yield return Entry("dxgi.customDeviceId", CustomDeviceId);
             if (!string.IsNullOrEmpty(CustomDeviceDesc)) yield return Entry("dxgi.customDeviceDesc", CustomDeviceDesc);
@@ -289,7 +296,7 @@ namespace Dxup.Shared
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
             Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
             Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"),
-            Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.directBackBuffer", "true"),
+            Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
             Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d11"), Entry("d3d8.backend", "d3d11"),
             Entry("ddraw.backend", "d3d11"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),
