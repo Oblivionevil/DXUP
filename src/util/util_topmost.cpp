@@ -37,6 +37,8 @@ namespace dxup {
     // Hotkey window and raise counter: the hotkey thread's only.
     HWND g_hotkeyWindow = nullptr;
     int g_raisesLeft = 0;
+    // dxgi.alwaysOnTopFocus (set before the thread starts).
+    bool g_takeFocus = false;
 
     // The key the hotkey thread watches when RegisterHotKey refused it
     // (written before the timer starts, read on that thread only).
@@ -89,9 +91,44 @@ namespace dxup {
       return TRUE;
     }
 
+    BOOL CALLBACK findFocusWindow(HWND window, LPARAM result) {
+      DWORD process = 0;
+      GetWindowThreadProcessId(window, &process);
+      if (process == GetCurrentProcessId() && GetPropW(window, kWindowProp) && IsWindowVisible(window) && !IsIconic(window)) {
+        *reinterpret_cast<HWND*>(result) = window;
+        return FALSE;
+      }
+      return TRUE;
+    }
+
+    // dxgi.alwaysOnTopFocus: the game's window (the top one that shows, not
+    // a minimized one: the user put it away) takes the foreground back.
+    // Windows lets only the foreground's own input take it, so this thread
+    // joins the foreground thread's input for the call. Never for a game
+    // that hangs (its window would hold the focus without answering) nor
+    // with a hung foreground program.
+    void takeFocus() {
+      HWND window = nullptr;
+      EnumWindows(findFocusWindow, reinterpret_cast<LPARAM>(&window));
+      const HWND foreground = GetForegroundWindow();
+      DWORD foregroundProcess = 0;
+      const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, &foregroundProcess) : 0;
+      if (!window || foregroundProcess == GetCurrentProcessId() || IsHungAppWindow(window)
+       || (foreground && IsHungAppWindow(foreground)))
+        return;
+      const DWORD self = GetCurrentThreadId();
+      const bool attached = foregroundThread && foregroundThread != self && AttachThreadInput(self, foregroundThread, TRUE);
+      SetForegroundWindow(window);
+      if (attached)
+        AttachThreadInput(self, foregroundThread, FALSE);
+    }
+
     void raiseWindows() {
-      if (g_hotkeyWindow && !GetPropW(g_hotkeyWindow, kOffProp))
-        EnumWindows(placeProcessWindow, 2);
+      if (!g_hotkeyWindow || GetPropW(g_hotkeyWindow, kOffProp))
+        return;
+      EnumWindows(placeProcessWindow, 2);
+      if (g_takeFocus)
+        takeFocus();
     }
 
     // Another process's window came to the front (the game lost the focus).
@@ -127,6 +164,8 @@ namespace dxup {
         else
           SetPropW(window, kOffProp, reinterpret_cast<HANDLE>(1));
         EnumWindows(placeProcessWindow, onTop ? 1 : 0);
+        if (onTop && g_takeFocus)
+          takeFocus();
         logMessage(LogLevel::Info, "always on top: %s by the hotkey", onTop ? "on" : "off");
         return 0;
       }
@@ -198,6 +237,7 @@ namespace dxup {
       if (!window) {
         StartInfo info;
         std::memcpy(info.name, name, sizeof(name));
+        g_takeFocus = UserOverrides::get().alwaysOnTopFocus;
         if (!parseHotkey(hotkey.c_str(), info.modifiers, info.key) && hotkey != "off" && !hotkey.empty())
           logMessage(LogLevel::Warn, "always on top: hotkey \"%s\" not understood", hotkey.c_str());
         info.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -211,7 +251,8 @@ namespace dxup {
         }
         if (info.ready)
           CloseHandle(info.ready);
-        logMessage(LogLevel::Info, "always on top: hotkey \"%s\"%s", hotkey.c_str(), window ? "" : " (no window: no hotkey)");
+        logMessage(LogLevel::Info, "always on top: hotkey \"%s\"%s%s", hotkey.c_str(), g_takeFocus ? ", keeps the focus" : "",
+          window ? "" : " (no window: no hotkey)");
       }
       if (mutex) {
         ReleaseMutex(mutex);

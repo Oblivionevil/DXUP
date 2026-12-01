@@ -31,6 +31,7 @@ namespace Dxup.Shared
         public float? SdrGamma;          // gamma of an SDR picture while Windows runs the monitor in HDR; null = Windows' sRGB curve
         public bool AlwaysOnTop;         // the game's window stays above other windows
         public string AlwaysOnTopHotkey; // the global key that turns it off and on ("ctrl+alt+t" form); null = DXUP's ctrl+alt+t
+        public bool AlwaysOnTopFocus;    // with AlwaysOnTop: the game takes the keyboard focus back from other programs
         public string Adapter;           // part of the GPU's name in lower case, "warp"; null = the game's choice
         public string SpoofVendor;       // nvidia, amd, intel: the GPU the game sees; null = the real one
         public float? SpatialSharpness;  // sharpening of DXUP's upscale at Present (0-1); null = DXUP's 0.2
@@ -159,6 +160,7 @@ namespace Dxup.Shared
                     return true;
                 case "dxgi.alwaysontop": AlwaysOnTop = ParseBool(value) ?? false; return true;
                 case "dxgi.alwaysontophotkey": AlwaysOnTopHotkey = NormalizeHotkey(value); return true;
+                case "dxgi.alwaysontopfocus": AlwaysOnTopFocus = ParseBool(value) ?? false; return true;
                 case "dxgi.sdrgamma":
                     float? gamma = ParseFloat(value);
                     // As DXUP reads it: 1-3, anything else (srgb, off) is Windows' curve.
@@ -199,6 +201,7 @@ namespace Dxup.Shared
             if (SdrGamma.HasValue) yield return Entry("dxgi.sdrGamma", SdrGamma.Value.ToString("0.0#", CultureInfo.InvariantCulture));
             if (AlwaysOnTop) yield return Entry("dxgi.alwaysOnTop", "true");
             if (AlwaysOnTopHotkey != null) yield return Entry("dxgi.alwaysOnTopHotkey", AlwaysOnTopHotkey);
+            if (AlwaysOnTopFocus) yield return Entry("dxgi.alwaysOnTopFocus", "true");
             if (!string.IsNullOrEmpty(Adapter)) yield return Entry("dxgi.adapter", Adapter);
             if (!string.IsNullOrEmpty(SpoofVendor)) yield return Entry("dxgi.spoofVendor", SpoofVendor);
             if (SpatialSharpness.HasValue)
@@ -278,7 +281,7 @@ namespace Dxup.Shared
             Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "smooth"), Entry("d3d11.asyncShaders", "false"),
             Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "false"),
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
-            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey),
+            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
             Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d11"), Entry("d3d8.backend", "d3d11"),

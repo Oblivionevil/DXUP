@@ -520,6 +520,7 @@ namespace dxup {
     overrides.lowLatency = config.getBool("dxgi.lowLatency", true);
     overrides.alwaysOnTop = config.getBool("dxgi.alwaysOnTop", false);
     overrides.alwaysOnTopHotkey = config.getString("dxgi.alwaysOnTopHotkey", "ctrl+alt+t");
+    overrides.alwaysOnTopFocus = config.getBool("dxgi.alwaysOnTopFocus", false);
     const float maxFrameRate = config.getFloat("dxgi.maxFrameRate", 0.0f);
     overrides.maxFrameRate = maxFrameRate >= 1.0f ? (std::min)(maxFrameRate, 10000.0f) : 0.0f;
     overrides.frameLimiter = config.getString("dxgi.frameLimiter", "smooth") == "latency" ? FrameLimiterMode::Latency : FrameLimiterMode::Smooth;

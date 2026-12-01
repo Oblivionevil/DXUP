@@ -21,7 +21,8 @@ namespace dxup {
   // another program's hotkey) is watched by its key state instead.
   // When another program's window comes to the front, the game's windows go
   // on top again (Explorer raises the taskbar over a full screen window that
-  // lost the focus).
+  // lost the focus); with dxgi.alwaysOnTopFocus the game's window also takes
+  // the focus back.
   void noteGameWindow(HWND window, bool windowed);
 
   // Parses "ctrl+alt+t" into RegisterHotKey's modifiers and virtual key.

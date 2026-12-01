@@ -244,6 +244,10 @@
                   <CheckBox x:Name="AlwaysOnTopBox" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
                     <TextBlock Text="{DynamicResource AlwaysOnTop}" TextWrapping="Wrap" />
                   </CheckBox>
+                  <CheckBox x:Name="AlwaysOnTopFocusBox" Margin="0,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                            IsEnabled="{Binding IsChecked, ElementName=AlwaysOnTopBox}">
+                    <TextBlock Text="{DynamicResource AlwaysOnTopFocus}" TextWrapping="Wrap" />
+                  </CheckBox>
                   <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                     <TextBlock Text="{DynamicResource AlwaysOnTopHotkey}" VerticalAlignment="Center" Margin="0,0,6,0" />
                     <TextBox x:Name="HotkeyBox" Width="140" MaxLength="40" VerticalContentAlignment="Center" LostFocus="OnSettingChanged" KeyDown="OnSettingKeyDown"

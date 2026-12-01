@@ -78,6 +78,7 @@
   <sys:String x:Key="OptSdrGammaWindows">Windows (sRGB)</sys:String>
   <sys:String x:Key="AlwaysOnTopCaption">Window</sys:String>
   <sys:String x:Key="AlwaysOnTop">Always on top</sys:String>
+  <sys:String x:Key="AlwaysOnTopFocus">Keep the focus: the game takes the keyboard back as soon as another program gets it</sys:String>
   <sys:String x:Key="AlwaysOnTopHotkey">Hotkey to toggle:</sys:String>
   <sys:String x:Key="AlwaysOnTopHint">The game window stays above all other windows (windowed and borderless). The hotkey turns that off and on again, also while another program has the focus. Ctrl, Alt, Shift, Win and one key, e.g. ctrl+alt+t; &quot;off&quot; for none.</sys:String>
   <sys:String x:Key="RenderScale">Render resolution</sys:String>
