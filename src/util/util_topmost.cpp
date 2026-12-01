@@ -129,23 +129,71 @@ namespace dxup {
     // joins the foreground thread's input for the call. Never for a game
     // that hangs (its window would hold the focus without answering) nor
     // with a hung foreground program.
+    // The game's thread has the window active and the keyboard focus in it,
+    // as after a click: games decide by that (and by WM_ACTIVATEAPP) whether
+    // they run in the background (Heroes of the Storm then caps at 30 fps).
+    bool gameThreadActive(HWND window) {
+      GUITHREADINFO info = {};
+      info.cbSize = sizeof(info);
+      if (!GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &info))
+        return true;
+      return info.hwndActive == window && info.hwndFocus && (info.hwndFocus == window || IsChild(window, info.hwndFocus));
+    }
+
+    // After the foreground came back, how long the guard makes sure the game
+    // thread took the activation too (GetTickCount64 time).
+    ULONGLONG g_checkActiveUntil = 0;
+
+    // Brings the game's window to the foreground the way a click does: this
+    // thread joins the input of the foreground thread (Windows lets only the
+    // foreground's input move the foreground) and of the game's thread, so
+    // that the window also becomes the game thread's active window with the
+    // keyboard focus. The game thread answers the activation messages from
+    // its message loop, like after a click.
+    void activateGameWindow(HWND window, HWND foreground) {
+      const DWORD self = GetCurrentThreadId();
+      const DWORD gameThread = GetWindowThreadProcessId(window, nullptr);
+      const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+      const bool attachedForeground = foregroundThread && foregroundThread != self && foregroundThread != gameThread
+                                   && AttachThreadInput(self, foregroundThread, TRUE);
+      const bool attachedGame = gameThread != self && AttachThreadInput(self, gameThread, TRUE);
+      SetForegroundWindow(window);
+      if (attachedGame) {
+        SetActiveWindow(window);
+        const HWND focus = GetFocus();
+        if (!focus || (focus != window && !IsChild(window, focus)))
+          SetFocus(window);
+        AttachThreadInput(self, gameThread, FALSE);
+      }
+      if (attachedForeground)
+        AttachThreadInput(self, foregroundThread, FALSE);
+    }
+
     void takeFocus() {
       HWND window = nullptr;
       EnumWindows(findFocusWindow, reinterpret_cast<LPARAM>(&window));
       const HWND foreground = GetForegroundWindow();
       DWORD foregroundProcess = 0;
-      const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, &foregroundProcess) : 0;
-      if (foregroundProcess == GetCurrentProcessId()) {
+      if (foreground)
+        GetWindowThreadProcessId(foreground, &foregroundProcess);
+      if (!window || IsHungAppWindow(window)) {
         lockForeground();
         return;
       }
-      if (!window || IsHungAppWindow(window) || (foreground && IsHungAppWindow(foreground)))
+      if (foregroundProcess == GetCurrentProcessId()) {
+        // The foreground is back, but the game thread may not have taken the
+        // activation (focus nowhere): finish it as a click would.
+        if (GetTickCount64() < g_checkActiveUntil && !gameThreadActive(window))
+          activateGameWindow(window, nullptr);
+        lockForeground();
         return;
-      const DWORD self = GetCurrentThreadId();
-      const bool attached = foregroundThread && foregroundThread != self && AttachThreadInput(self, foregroundThread, TRUE);
-      SetForegroundWindow(window);
-      if (attached)
-        AttachThreadInput(self, foregroundThread, FALSE);
+      }
+      if (foreground && IsHungAppWindow(foreground))
+        return;
+      activateGameWindow(window, foreground);
+      g_checkActiveUntil = GetTickCount64() + 1000;
+      logMessage(LogLevel::Info, "always on top: took the focus back from process %lu (foreground %d, game thread active %d)",
+        static_cast<unsigned long>(foregroundProcess), gameIsForeground() ? 1 : 0, gameThreadActive(window) ? 1 : 0);
       lockForeground();
     }
 
@@ -169,7 +217,7 @@ namespace dxup {
     LRESULT CALLBACK hotkeyWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
       if (message == WM_TIMER && wParam == kGuardTimer) {
         if (!GetPropW(window, kOffProp)) {
-          if (gameIsForeground())
+          if (gameIsForeground() && GetTickCount64() >= g_checkActiveUntil)
             lockForeground();
           else
             raiseWindows();
