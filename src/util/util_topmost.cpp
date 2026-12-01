@@ -39,6 +39,28 @@ namespace dxup {
     int g_raisesLeft = 0;
     // dxgi.alwaysOnTopFocus (set before the thread starts).
     bool g_takeFocus = false;
+    // With it, the hotkey thread also checks the foreground 20 times a second:
+    // a switch it was not told about (or one Windows let through before the
+    // lock below took hold) is undone within 50 ms.
+    constexpr UINT_PTR kGuardTimer = 3;
+    constexpr UINT kGuardMilliseconds = 50;
+
+    bool gameIsForeground() {
+      DWORD process = 0;
+      const HWND foreground = GetForegroundWindow();
+      if (foreground)
+        GetWindowThreadProcessId(foreground, &process);
+      return process == GetCurrentProcessId();
+    }
+
+    // While the game is in the foreground, other programs cannot take it
+    // (SetForegroundWindow fails for them, a new window opens behind). Windows
+    // lifts the lock itself when the user presses Alt or clicks another
+    // window, so it is set again each time the game has the foreground.
+    void lockForeground() {
+      if (gameIsForeground())
+        LockSetForegroundWindow(LSFW_LOCK);
+    }
 
     // The key the hotkey thread watches when RegisterHotKey refused it
     // (written before the timer starts, read on that thread only).
@@ -113,14 +135,18 @@ namespace dxup {
       const HWND foreground = GetForegroundWindow();
       DWORD foregroundProcess = 0;
       const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, &foregroundProcess) : 0;
-      if (!window || foregroundProcess == GetCurrentProcessId() || IsHungAppWindow(window)
-       || (foreground && IsHungAppWindow(foreground)))
+      if (foregroundProcess == GetCurrentProcessId()) {
+        lockForeground();
+        return;
+      }
+      if (!window || IsHungAppWindow(window) || (foreground && IsHungAppWindow(foreground)))
         return;
       const DWORD self = GetCurrentThreadId();
       const bool attached = foregroundThread && foregroundThread != self && AttachThreadInput(self, foregroundThread, TRUE);
       SetForegroundWindow(window);
       if (attached)
         AttachThreadInput(self, foregroundThread, FALSE);
+      lockForeground();
     }
 
     void raiseWindows() {
@@ -141,6 +167,15 @@ namespace dxup {
     }
 
     LRESULT CALLBACK hotkeyWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+      if (message == WM_TIMER && wParam == kGuardTimer) {
+        if (!GetPropW(window, kOffProp)) {
+          if (gameIsForeground())
+            lockForeground();
+          else
+            raiseWindows();
+        }
+        return 0;
+      }
       if (message == WM_TIMER && wParam == kRaiseTimer) {
         raiseWindows();
         if (--g_raisesLeft <= 0)
@@ -166,6 +201,8 @@ namespace dxup {
         EnumWindows(placeProcessWindow, onTop ? 1 : 0);
         if (onTop && g_takeFocus)
           takeFocus();
+        else if (!onTop && g_takeFocus)
+          LockSetForegroundWindow(LSFW_UNLOCK);
         logMessage(LogLevel::Info, "always on top: %s by the hotkey", onTop ? "on" : "off");
         return 0;
       }
@@ -204,6 +241,10 @@ namespace dxup {
       if (!SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, foregroundChanged, 0, 0,
                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
         logMessage(LogLevel::Warn, "always on top: no foreground notifications (error %lu)", GetLastError());
+      if (g_takeFocus) {
+        SetTimer(window, kGuardTimer, kGuardMilliseconds, nullptr);
+        lockForeground();
+      }
       // A key Windows does not register (F12 is reserved for debuggers,
       // other keys may be another program's hotkey) is watched instead: the
       // hotkey thread looks at the key's state 40 times a second. The game

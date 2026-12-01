@@ -22,7 +22,8 @@ namespace dxup {
   // When another program's window comes to the front, the game's windows go
   // on top again (Explorer raises the taskbar over a full screen window that
   // lost the focus); with dxgi.alwaysOnTopFocus the game's window also takes
-  // the focus back.
+  // the focus back, other programs cannot take it while the game has it
+  // (LockSetForegroundWindow), and the foreground is checked every 50 ms.
   void noteGameWindow(HWND window, bool windowed);
 
   // Parses "ctrl+alt+t" into RegisterHotKey's modifiers and virtual key.
