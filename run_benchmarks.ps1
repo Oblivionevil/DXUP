@@ -47,12 +47,35 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# The variables the runs are given. Started as .\run_benchmarks.ps1 the script
+# shares the caller's session, so they are put back however it ends: a game
+# started from the same terminal afterwards would otherwise get DXUP's 500 ms
+# trim interval and the benchmark's adapter choice.
+$runEnvironmentNames = @('DXUP_BENCH_IMPL', 'DXUP_BENCH_COMMIT', 'DXUP_BENCH_BUILD', 'DXUP_TRIM_INTERVAL_MS',
+  'DXUP_ADAPTER')
+$savedEnvironment = @{}
+foreach ($name in $runEnvironmentNames) {
+  $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+
+function Restore-RunEnvironment {
+  foreach ($name in $runEnvironmentNames) {
+    [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process')
+  }
+}
+
+function Exit-Script {
+  param([int]$Code)
+  Restore-RunEnvironment
+  exit $Code
+}
+
 # An abort has to be distinguishable from a failed verdict: 2 means the run
 # never produced numbers worth judging, 1 means it did and they are worse.
 trap {
   Write-Host ''
   Write-Host "run_benchmarks.ps1 stopped: $($_.Exception.Message)"
-  exit 2
+  Exit-Script 2
 }
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -177,6 +200,11 @@ function Get-BuildType {
 
 function Get-Commit {
   Push-Location $repoRoot
+  # Windows PowerShell turns a native program's redirected stderr into a
+  # terminating error under 'Stop': outside a repository that would abort the
+  # run instead of warning.
+  $previousPreference = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
   try {
     $commit = & git rev-parse --short HEAD 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -186,6 +214,7 @@ function Get-Commit {
     return ([string]$commit).Trim()
   }
   finally {
+    $ErrorActionPreference = $previousPreference
     Pop-Location
   }
 }
@@ -535,10 +564,13 @@ if ([string]::IsNullOrEmpty($Label)) {
 }
 Assert-CleanLabel -Name $Label -MakeBaseline:$UpdateBaseline
 $labelDirectory = Join-Path $runRoot $Label
-# -Label baseline -UpdateBaseline makes the run directory the baseline itself:
-# there is nothing to copy, and copying it onto itself would delete it first.
-$labelIsBaseline = $UpdateBaseline -and -not [string]::IsNullOrEmpty($baselineDirectory) -and
-  [System.IO.Path]::GetFullPath($baselineDirectory) -eq [System.IO.Path]::GetFullPath($labelDirectory)
+# -Label baseline -UpdateBaseline names the baseline as the run directory:
+# staging there would delete the old baseline before the run could fail, so the
+# run goes to a directory of its own and is copied over only once it passed.
+if ($UpdateBaseline -and -not [string]::IsNullOrEmpty($baselineDirectory) -and
+    [System.IO.Path]::GetFullPath($baselineDirectory) -eq [System.IO.Path]::GetFullPath($labelDirectory)) {
+  $labelDirectory = Join-Path $runRoot ('baseline-run-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+}
 
 if ($Build) {
   Invoke-Build
@@ -694,17 +726,25 @@ elseif ($narrowed) {
 }
 
 $comparisonVerdict = 'not run (no -Baseline)'
+$comparisonExitCode = 0
 $comparisonFailed = $false
 $comparisonRan = $false
 $topWorst = @()
+$baselineRefused = $false
 if ($UpdateBaseline) {
-  if (-not [string]::IsNullOrEmpty($baselineDirectory)) {
+  if ($coverageExit -ne 0) {
+    # A run with a gap - a dead suite, or one narrowed by -Group/-Suite - is not
+    # a baseline: the ids it lacks would come back as "new" instead of
+    # "missing" in the next comparison, and the regression would be hidden.
+    $baselineRefused = $true
+    $comparisonVerdict = 'baseline NOT updated: the coverage check did not pass (see the gaps above)'
+    Write-Host "    baseline: not updated, the run stays in $labelDirectory"
+  }
+  elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
     $resolvedBaseline = [System.IO.Path]::GetFullPath($baselineDirectory)
-    if ($labelIsBaseline) {
-      # -Label baseline -UpdateBaseline: the run directory already is the
-      # baseline, so the only thing left is to say so.
-      $comparisonVerdict = "this run is the baseline at $resolvedBaseline"
-      Write-Host "    baseline: $resolvedBaseline (this run is the baseline)"
+    $resolvedLabel = [System.IO.Path]::GetFullPath($labelDirectory)
+    if ($resolvedLabel.StartsWith($resolvedBaseline.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      throw "The baseline directory $resolvedBaseline holds this run's directory; choose another -Baseline or -Label."
     }
     else {
       if (Test-Path $resolvedBaseline) {
@@ -756,6 +796,7 @@ elseif (-not [string]::IsNullOrEmpty($baselineDirectory)) {
   }
   & python @compareArguments
   $compareExit = $LASTEXITCODE
+  $comparisonExitCode = $compareExit
   $comparisonFailed = $compareExit -ne 0
   # 0 a verdict, 1 a regression, 2 data that support none, 3 too many metrics
   # ungateable to gate as a set. Only 1, 2 and 3 are verdicts; anything else is
@@ -849,7 +890,13 @@ if ($null -ne $medianSpread) {
   Write-Host ("noise:       median spread {0}%, worst {1}% across metric lines (distribution width; the gates read the repeatability of the statistic they compare)" -f $medianText, $worstText)
 }
 
-if ($coverageFailed -or $comparisonFailed) {
-  exit 1
+# 1 a failed verdict (a regression, a missing metric, a coverage gap, a run too
+# noisy to gate as a set, a refused baseline update); 2 data that support no
+# verdict at all (bench_compare.py's UNUSABLE) when nothing failed outright.
+if ($coverageFailed -or $baselineRefused -or $comparisonExitCode -eq 1 -or $comparisonExitCode -eq 3) {
+  Exit-Script 1
 }
-exit 0
+if ($comparisonExitCode -eq 2) {
+  Exit-Script 2
+}
+Exit-Script 0

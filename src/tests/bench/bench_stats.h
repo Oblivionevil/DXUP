@@ -57,6 +57,10 @@ namespace bench {
   inline Summary summarize(std::vector<double> samples, double hitchFactor = 2.0) {
     Summary summary;
     summary.count = samples.size();
+    // A factor of 1 or less would count half the samples as hitches: 2 then,
+    // and the summary says which factor the count used.
+    if (!(hitchFactor > 1.0))
+      hitchFactor = 2.0;
     summary.hitchFactor = hitchFactor;
     if (samples.empty())
       return summary;
@@ -85,7 +89,7 @@ namespace bench {
       slowTotal += samples[i];
     summary.worst1Pct = slowTotal / double(slowest);
 
-    const double limit = summary.median * (hitchFactor > 1.0 ? hitchFactor : 2.0);
+    const double limit = summary.median * hitchFactor;
     for (double sample : samples) {
       if (sample > limit)
         summary.hitches++;

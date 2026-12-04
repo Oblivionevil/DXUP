@@ -20,9 +20,11 @@
 // present that failed ends the suite: otherwise a device removed mid-run turns
 // every later frame into a cheap one and the suite passes on work that stopped.
 //
-// A present that waits for the display only waits when the desktop composes the
-// window, so the present-mode suite shows it (setPresentVisible) and skips when
-// the desktop ignored it anyway.
+// A present only does its work when the desktop composes the window - Windows'
+// Direct3D 11 answers DXGI_STATUS_OCCLUDED at once for a hidden one, and the
+// present-mode suite's VSync wait needs it too - so every series shows the
+// window without activating it (VisibleWindow) and skips when the desktop
+// ignored it anyway.
 //
 // DXUP's present path walks the allocator on every present and gates its
 // sub-trims on DXUP_TRIM_INTERVAL_MS, which DXUP reads through its C runtime's
@@ -725,6 +727,16 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
           suite, series.presentFailures, series.ms.size(), formatHResult(series.firstFailure).c_str());
         return false;
       }
+      // An occluded present did no present work (Windows' Direct3D 11 answers
+      // DXGI_STATUS_OCCLUDED for a window the desktop does not compose), so its
+      // frame time would describe the submit alone - and differently on each
+      // implementation. Every series runs with the window shown (VisibleWindow);
+      // a fifth occluded all the same is a skip, not a frame time.
+      if (series.allOccluded() || series.occluded * 5 > series.ms.size()) {
+        error = formatString("SKIP: %s: %u of %zu presents were occluded, so the desktop did not compose the window "
+          "and the frames were not presented", suite, series.occluded, series.ms.size());
+        return false;
+      }
       return true;
     }
 
@@ -996,6 +1008,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
+    VisibleWindow visible(context);
     const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.game_frame", 300), 40, 0, 0,
       [&](unsigned) { drawGameFrame(context, frame); });
     if (!checkSeries(series, "hitch.game_frame", error))
@@ -1020,6 +1033,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
     GameFrame frame;
     if (!createGameFrame(context, frame, error))
       return false;
+    VisibleWindow visible(context);
     const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.game_frame_gpu", 300), 30, 1,
       0, [&](unsigned) { drawGameFrame(context, frame); });
     if (!checkSeries(series, "hitch.game_frame_gpu", error))
@@ -1073,6 +1087,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
     std::vector<ComPtr<ID3D11PixelShader>> variants;
     unsigned long long variant = 0;
     bool compileFailed = false;
+    VisibleWindow visible(context);
     const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.shader_compile", 300), 8, 0,
       0, [&](unsigned) {
       if (compileFailed)
@@ -1132,6 +1147,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
     std::vector<ComPtr<ID3D11Buffer>> buffers(kBuffersPerFrame * kRingFrames);
     unsigned long long frameIndex = 0;
     bool churnFailed = false;
+    VisibleWindow visible(context);
     const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.streaming", 300), 40, 0, 0,
       [&](unsigned) {
       if (churnFailed)
@@ -1220,6 +1236,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
 
     unsigned long long frameIndex = 0;
     bool trimFailed = false;
+    VisibleWindow visible(context);
     const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.residency_trim", 300), 30, 0,
       0, [&](unsigned) {
       if (trimFailed)
@@ -1292,6 +1309,7 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
       return false;
 
     FramePacer pacer;
+    VisibleWindow visible(context);
     const Context::FrameSeries series = context.frameSeriesMs(frameCount(context, "hitch.frame_limiter", 300), 30, 0,
       0, [&](unsigned) {
       // Wait first: the sample then spans the whole slot from the previous

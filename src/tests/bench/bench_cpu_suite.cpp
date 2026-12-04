@@ -259,24 +259,21 @@ void main(uint3 id : SV_DispatchThreadID) { counter[0] = id.x; }
     bindDrawState(context, setup);
     ID3D11DeviceContext* immediate = context.context();
     constexpr unsigned kIterations = 20000;
-    std::vector<double> blend, raster, depth;
-    // Each sample measures all three kinds over the same iteration count.
-    blend = context.cpuMsPerIteration(kIterations, context.options().samples, [&](unsigned i) {
+    // One iteration binds all three kinds, so every sample times the same
+    // calls over the same iteration count (three separately timed series could
+    // only be combined sample by sample by pairing unrelated noise). The unit
+    // is one bind: a change may not win one kind by making another worse, and
+    // each kind's own share is noted beside it.
+    const std::vector<double> samples = context.cpuMsPerIteration(kIterations, context.options().samples, [&](unsigned i) {
       immediate->OMSetBlendState(setup.blendStates[i & 3].Get(), nullptr, 0xFFFFFFFF);
-    });
-    raster = context.cpuMsPerIteration(kIterations, context.options().samples, [&](unsigned i) {
       immediate->RSSetState(setup.rasterizerStates[i & 1].Get());
-    });
-    depth = context.cpuMsPerIteration(kIterations, context.options().samples, [&](unsigned i) {
       immediate->OMSetDepthStencilState(setup.depthStates[i & 1].Get(), 0);
     });
-    // The headline is the most expensive bind kind: a change may not win one
-    // kind by making another worse.
-    std::vector<double> combined;
-    combined.reserve(blend.size());
-    for (size_t i = 0; i < blend.size(); i++)
-      combined.push_back((std::max)(blend[i], (std::max)(raster[i], depth[i])));
-    record(context.recorder(), "cpu", "cpu.state_bind.ms_per_draw", "ms", combined, MetricPolicy{ true, 12.0, 0.000001 });
+    std::vector<double> perBind;
+    perBind.reserve(samples.size());
+    for (double sample : samples)
+      perBind.push_back(sample / 3.0);
+    record(context.recorder(), "cpu", "cpu.state_bind.ms_per_draw", "ms", perBind, MetricPolicy{ true, 12.0, 0.000001 });
     return true;
   }
 

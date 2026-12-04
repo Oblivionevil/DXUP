@@ -445,12 +445,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     const Summary with = summarize(withTimes);
     const Summary without = summarize(withoutTimes);
     const Summary batch = summarize(batches);
-    const double rejectedShare = double(rejected) / double(rejected + kPairsPerSample * samples);
+    // Every attempted pair, the rejected ones among them.
+    const unsigned attempted = kPairsPerSample * samples;
+    const double rejectedShare = double(rejected) / double(attempted);
     if (rejectedShare > kMaxRejectedShare) {
       error = formatString(
         "SKIP: %u of %u pairs reported no GPU time for both halves (%.1f%%): the timestamp queries on this "
         "driver do not describe every pass, so a difference between two of them is not a measurement",
-        rejected, rejected + kPairsPerSample * samples, rejectedShare * 100.0);
+        rejected, attempted, rejectedShare * 100.0);
       return false;
     }
 
