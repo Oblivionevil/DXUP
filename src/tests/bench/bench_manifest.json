@@ -1,0 +1,456 @@
+{
+  "schema": "dxup-bench-manifest/1",
+  "comment": [
+    "The coverage contract of DXUP's performance benchmarks: every entry names a",
+    "risk that a performance change can introduce, and the metric ids that prove",
+    "the risk was measured. bench_coverage.py fails when a run is missing one, so",
+    "a benchmark that silently stopped running (or was never written) cannot pass",
+    "as 'no regression'.",
+    "",
+    "Ids are stable: bench_compare.py keys baselines on them, so renaming one",
+    "invalidates every stored baseline for it. Add ids, do not rename them.",
+    "An entry with \"requires\" names what a session must provide for the id to be measurable. \"composited-window\" means the desktop must compose a presented window: on a headless or remote session a present does no work, so those ids are reported as skipped with a reason and the coverage gate relaxes exactly them, by name.",
+    "\"hardware-adapter\" means the id needs a real GPU: a software adapter streams the same bytes through WARP, which is minutes rather than milliseconds, so those ids skip there instead of taking the run hostage.",
+    "\"d3d9-hardware-device\" means the id needs a Direct3D 9 device that can allocate vertex memory: under a remote or headless desktop the HAL device is created and then refuses every vertex buffer with D3DERR_INVALIDCALL, with Windows own d3d9.dll as readily as with DXUP, so the whole group reports a declared gap there.",
+    "An entry may also state \"noisePct\": the budget, in percent, within which the statistic a comparison gates must repeat between repetitions. Entries that do not state one are held to 10%. The gate reads the median of a per-call metric and the 1% low and hitch rate of a frame series, never the width of the distribution, so a budget here is a measurement of how variable the metric legitimately is - set it from a re-measurement on the reference machine, never to make a run pass, and leave it out until the numbers say otherwise."
+  ],
+  "platforms": [
+    "native",
+    "dxup"
+  ],
+  "groups": [
+    {
+      "group": "cpu",
+      "source": "src/tests/bench/bench_cpu_suite.cpp",
+      "areas": [
+        {
+          "id": "cpu.draw_batch",
+          "why": "The per-Draw floor of the front end. Any change that adds work to every draw (state re-derivation, hazard rescans, a command list per draw) shows here first, and it is the largest CPU cost in a D3D11 game running on D3D12.",
+          "metrics": [
+            "cpu.draw_batch.ms_per_draw"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.state_bind",
+          "why": "Render state, rasterizer and depth-stencil binds. A change that elides redundant binds must not make distinct binds more expensive, and vice versa.",
+          "metrics": [
+            "cpu.state_bind.ms_per_draw"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.constant_update",
+          "why": "A constant buffer written and bound per draw: the most common per-draw CPU cost, and where D3D12's upload path and DXUP's renaming meet.",
+          "metrics": [
+            "cpu.constant_update.ms_per_draw"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.dynamic_vb",
+          "why": "A 64 KB dynamic vertex buffer mapped with DISCARD per draw. Slow D3D11-to-D3D12 translations stall here; a hitch in a streaming game.",
+          "metrics": [
+            "cpu.dynamic_vb.ms_per_draw"
+          ]
+        },
+        {
+          "id": "cpu.descriptor_churn",
+          "why": "Eight views rebound per draw. D3D12 descriptor heaps are the usual translation bottleneck, and per-vendor drivers differ in what a table update costs.",
+          "metrics": [
+            "cpu.descriptor_churn.ms_per_draw"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.rt_switch",
+          "why": "Render target switches with hazard scans. D3D9 and D3D11 games switch targets far more often than D3D12 wants to; barrier batching and folding heuristics are judged here.",
+          "metrics": [
+            "cpu.rt_switch.ms_per_switch"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.pso_switch",
+          "why": "Sixteen pipelines alternated: the lookup, hash and creation path of D3D12 pipeline state that D3D11's state model leaves to the runtime.",
+          "metrics": [
+            "cpu.pso_switch.ms_per_switch"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.query_readback",
+          "why": "An occlusion query waited for. Part of the cost is the driver's, so this is also the metric that tells whether a driver change (not a DXUP change) moved the result.",
+          "metrics": [
+            "cpu.query_readback.ms_per_query"
+          ],
+          "tolPct": 13
+        },
+        {
+          "id": "cpu.resource_churn",
+          "why": "A texture created and destroyed. DXUP's deferred release and allocation bookkeeping, the source of hitches in games that stream resources.",
+          "metrics": [
+            "cpu.resource_churn.ms_per_pair"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.deferred_context",
+          "why": "Sixty-four draws recorded on a deferred context and executed: the multithreaded path, where D3D11 command lists become D3D12 command lists.",
+          "metrics": [
+            "cpu.deferred_context.ms_per_draw"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.clear_state",
+          "why": "ClearState with live bindings: the per-pass teardown, and the trap where an optimization caches state that ClearState must invalidate.",
+          "metrics": [
+            "cpu.clear_state.ms_per_call"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "cpu.map_discard",
+          "why": "A 4 MB buffer mapped with DISCARD: the renaming path. An implementation that allocates or waits per map is a hitch.",
+          "metrics": [
+            "cpu.map_discard.ms_per_map"
+          ],
+          "tolPct": 15
+        }
+      ],
+      "executable": "dxup_bench"
+    },
+    {
+      "group": "gpu",
+      "source": "src/tests/bench/bench_gpu_suite.cpp",
+      "areas": [
+        {
+          "id": "gpu.bandwidth",
+          "why": "Full-screen passes at 4K writing and reading real formats: the bandwidth ceiling every other GPU metric is relative to.",
+          "metrics": [
+            "gpu.bandwidth.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
+          ]
+        },
+        {
+          "id": "gpu.barrier_chain",
+          "why": "A chain of dependent passes. Barriers and render-pass overhead cost GPU time here that no CPU metric sees, and legacy barriers differ from enhanced ones per driver.",
+          "metrics": [
+            "gpu.barrier_chain.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
+          ]
+        },
+        {
+          "id": "gpu.rt_alternate",
+          "why": "Alternating render targets without a dependency: the case barrier folding and hoisting is supposed to make free.",
+          "metrics": [
+            "gpu.rt_alternate.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
+          ]
+        },
+        {
+          "id": "gpu.msaa_resolve",
+          "why": "Multisampled target and its resolve, including DXUP's forced-MSAA path: passes per frame a game pays for once MSAA is forced on.",
+          "metrics": [
+            "gpu.msaa_resolve.ms_per_pass"
+          ]
+        },
+        {
+          "id": "gpu.mip_gen",
+          "why": "GenerateMips over a full chain: DXUP's own compute pass, on the GPU, where a bad dispatch size or barrier shows up.",
+          "metrics": [
+            "gpu.mip_gen.ms_per_call"
+          ]
+        },
+        {
+          "id": "gpu.clear",
+          "why": "Clears at scale, including the clear-skip optimization: a skipped clear must save GPU time without changing pixels.",
+          "metrics": [
+            "gpu.clear.ms_per_clear"
+          ],
+          "requires": [
+            "hardware-adapter"
+          ],
+          "tolPct": 13
+        },
+        {
+          "id": "gpu.depth_readback",
+          "why": "Depth copied out for a shader read: the transition, copy and re-transition chain D3D11 hides, and where a missing barrier costs a full flush.",
+          "metrics": [
+            "gpu.depth_readback.ms_per_readback"
+          ]
+        },
+        {
+          "id": "gpu.blend_overdraw",
+          "why": "Heavy blended overdraw: pixel-fill cost, where a driver-side render pass merge or split changes the number.",
+          "metrics": [
+            "gpu.blend_overdraw.ms_per_pass"
+          ]
+        },
+        {
+          "id": "gpu.sampling",
+          "why": "Anisotropic texture sampling at 4K: the filter is the GPU's, the sampler and view DXUP's. Also the metric a forced-anisotropy setting moves.",
+          "metrics": [
+            "gpu.sampling.ms_per_pass"
+          ],
+          "requires": [
+            "hardware-adapter"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "gpu.tessellation",
+          "why": "A tessellation pipeline: D3D11 hull/domain stages on D3D12, with patch constants and a pipeline DXUP builds by hand.",
+          "metrics": [
+            "gpu.tessellation.ms_per_pass"
+          ]
+        },
+        {
+          "id": "gpu.indirect_draw",
+          "why": "DrawInstancedIndirect and its argument buffer: the path where DXUP must keep the GPU's own copy of arguments in sync.",
+          "metrics": [
+            "gpu.indirect_draw.ms_per_draw"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "gpu.present",
+          "why": "Present itself, with the frame paced to the GPU: the cost a translation layer adds outside the draw stream, and where flip-model versus blt-model shows.",
+          "metrics": [
+            "gpu.present.ms_per_frame"
+          ],
+          "requires": [
+            "composited-window"
+          ]
+        }
+      ],
+      "executable": "dxup_bench"
+    },
+    {
+      "group": "hitch",
+      "source": "src/tests/bench/bench_hitch_suite.cpp",
+      "areas": [
+        {
+          "id": "hitch.game_frame",
+          "why": "A game-like frame loop with the GPU pipelined behind it, reported as a distribution: average, 1% low, worst frame and hitch count. The acceptance rule of this whole effort lives here: no change may make any of them worse.",
+          "metrics": [
+            "hitch.game_frame.frame_ms"
+          ]
+        },
+        {
+          "id": "hitch.game_frame_gpu",
+          "why": "The same frame with the GPU drained every frame: the pure GPU cost, so a CPU-side win that shifts work onto the GPU is visible.",
+          "metrics": [
+            "hitch.game_frame_gpu.frame_ms"
+          ]
+        },
+        {
+          "id": "hitch.shader_compile",
+          "why": "First-use pipeline compilation inside the frame loop: the classic source of a multi-hundred-millisecond hitch, and what d3d11.asyncShaders is for.",
+          "metrics": [
+            "hitch.shader_compile.frame_ms"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "hitch.streaming",
+          "why": "Textures and buffers created inside the frame loop while the GPU is busy: resource management as the source of stutter.",
+          "metrics": [
+            "hitch.streaming.frame_ms"
+          ]
+        },
+        {
+          "id": "hitch.residency_trim",
+          "why": "Residency eviction and DXUP's idle memory trim against a running frame loop, including the trim interval: a trim that lands inside a frame is a hitch.",
+          "metrics": [
+            "hitch.residency_trim.frame_ms"
+          ]
+        },
+        {
+          "id": "hitch.frame_limiter",
+          "why": "DXUP's frame limiter and low-latency pacing: evenly spaced frames or not, measured as frame-interval jitter and hitch count, not as average FPS.",
+          "metrics": [
+            "hitch.frame_limiter.frame_ms"
+          ]
+        },
+        {
+          "id": "hitch.present_mode",
+          "why": "The same frame with sync and flip-model present, so a change that improves the immediate path by breaking the VSync path is caught.",
+          "metrics": [
+            "hitch.present_mode.frame_ms"
+          ],
+          "requires": [
+            "composited-window"
+          ]
+        }
+      ],
+      "executable": "dxup_bench"
+    },
+    {
+      "group": "translate",
+      "source": "src/tests/bench/bench_d3d9_suite.cpp",
+      "areas": [
+        {
+          "id": "translate.d3d9_fvf",
+          "why": "Direct3D 9 fixed-function vertex processing (FVF, no vertex shader): a path D3D12 has no equivalent for, so DXUP generates shaders and a pipeline per FVF. The most expensive thing a D3D9 game does per state change.",
+          "metrics": [
+            "translate.d3d9_fvf.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ]
+        },
+        {
+          "id": "translate.d3d9_stateblock",
+          "why": "State blocks applied, the Direct3D 9 idiom for switching draw state: DXUP must replay every captured state without re-validating the world. Only Apply() is timed - a game captures once at load and applies per object, so a D3DSBT_ALL Capture in the timed region would measure work no frame does.",
+          "metrics": [
+            "translate.d3d9_stateblock.ms_per_apply"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ]
+        },
+        {
+          "id": "translate.d3d9_texture_stage",
+          "why": "Texture stage state churn: D3D9's fixed-function sampler model, translated into D3D12 samplers and blend state.",
+          "metrics": [
+            "translate.d3d9_texture_stage.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ],
+          "tolPct": 9
+        },
+        {
+          "id": "translate.d3d9_constants",
+          "why": "Vertex and pixel shader constants set per draw, D3D9 style: hundreds of registers per draw is normal in D3D9, and DXUP must pack them into D3D12 constant buffers.",
+          "metrics": [
+            "translate.d3d9_constants.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "translate.d3d9_lock_unlock",
+          "why": "Lock/Unlock of a managed or dynamic resource: D3D9's buffer update model, with no D3D12 equivalent and a rename path that can allocate.",
+          "metrics": [
+            "translate.d3d9_lock_unlock.ms_per_lock"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "translate.d3d9_swapchain",
+          "why": "The D3D9 present path: a back buffer copy DXUP may or may not need, per frame.",
+          "metrics": [
+            "translate.d3d9_swapchain.ms_per_frame"
+          ],
+          "requires": [
+            "d3d9-hardware-device",
+            "composited-window"
+          ]
+        },
+        {
+          "id": "translate.d3d9_shader_compile",
+          "why": "A D3D9 shader (shader model 2/3) compiled and its D3D12 pipeline created: DXUP's own compiler or Microsoft's, per shader, at load and at first use.",
+          "metrics": [
+            "translate.d3d9_shader_compile.ms_per_shader"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ],
+          "tolPct": 15
+        },
+        {
+          "id": "translate.d3d9_mipchain",
+          "why": "A texture created with a full mip chain and its levels translated: D3D9's managed pool does this implicitly, D3D12 needs it explicitly.",
+          "metrics": [
+            "translate.d3d9_mipchain.ms_per_texture"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ]
+        },
+        {
+          "id": "translate.d3d9_queries",
+          "why": "Occlusion queries and their readback: what D3D9 games use to cull, and a place where a translation layer can silently stall.",
+          "metrics": [
+            "translate.d3d9_queries.ms_per_query"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ]
+        },
+        {
+          "id": "translate.d3d8_fvf",
+          "why": "Direct3D 8's fixed-function path through d3d8.dll onto D3D11, which then reaches D3D12: two translations deep, and it has its own costs and its own regressions.",
+          "metrics": [
+            "translate.d3d8_fvf.ms_per_draw"
+          ],
+          "requires": [
+            "d3d9-hardware-device"
+          ],
+          "tolPct": 15
+        }
+      ],
+      "executable": "dxup_bench_d3d9"
+    },
+    {
+      "group": "vendor",
+      "source": "src/tests/bench/bench_vendor_suite.cpp",
+      "areas": [
+        {
+          "id": "vendor.barrier_cost",
+          "why": "What a barrier batch costs on this driver. NVIDIA and AMD differ by several microseconds per batch on legacy barriers, which is exactly the cost DXUP's folding heuristics try to avoid, and the number that decides whether a heuristic pays on a given GPU.",
+          "metrics": [
+            "vendor.barrier_cost.ms_per_batch"
+          ]
+        },
+        {
+          "id": "vendor.descriptor_growth",
+          "why": "Growing a descriptor table one view at a time versus in one step: descriptor heaps behave differently between vendors and between drivers, and a growth strategy that is free on one can be expensive on the other.",
+          "metrics": [
+            "vendor.descriptor_growth.ms_per_table"
+          ]
+        },
+        {
+          "id": "vendor.present_model",
+          "why": "Present on this driver with the modes DXUP offers (immediate, VSync, frame-limited): which mode a given driver makes cheap is not the same on NVIDIA and AMD.",
+          "metrics": [
+            "vendor.present_model.ms_per_present"
+          ],
+          "requires": [
+            "composited-window"
+          ]
+        },
+        {
+          "id": "vendor.spoof",
+          "why": "The cost of dxgi.spoofVendor: a game must not pay for being shown a different GPU, and a spoofed vendor id must not change performance (only the game's settings).",
+          "metrics": [
+            "vendor.spoof.ms_per_draw"
+          ]
+        },
+        {
+          "id": "vendor.residency",
+          "why": "Eviction and re-upload of a texture set: memory pressure behaviour differs per vendor (heap sizing, residency priorities), and it is a stutter source on 8 GB cards in particular.",
+          "metrics": [
+            "vendor.residency.ms_per_evict"
+          ],
+          "tolPct": 15
+        }
+      ],
+      "executable": "dxup_bench"
+    }
+  ]
+}

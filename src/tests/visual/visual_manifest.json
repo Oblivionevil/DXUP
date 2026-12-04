@@ -1,0 +1,906 @@
+{
+  "schema": "dxup-visual-manifest/1",
+  "source_root": "src/tests",
+  "summary": "What the automated suites can and cannot see of wrong pixels. Evidence is listed only where an assertion is about that risk; the Direct3D 9 scene matrix is one whole-frame comparison and is therefore listed once, as v20. Each citation carries the definition line this audit read: visual_coverage.py treats that line as a contract and reports a moved or renamed symbol as stale. prose line numbers inside a note are illustrative.",
+  "entries": [
+    {
+      "id": "v1.geometry_raster",
+      "looks_like": "Triangles, instanced or strip-cut geometry land in the wrong place, come out missing, or cover the wrong part of the frame.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTriangleRaster",
+          "line": 2178
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testIndexedInstancing",
+          "line": 2269
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testIndexedStripCut",
+          "line": 2410
+        }
+      ],
+      "strength": "sampled",
+      "note": "One centre texel of a 128x128 target with tolerance 12 (dx11_test_app.cpp:2205 draws, :2266 asserts), two texels of 64x64 for instancing (:2402-2404) and four texels around a strip cut (:2536-2539). A triangle that moves outside those points, or geometry lost anywhere else in the frame, passes."
+    },
+    {
+      "id": "v2.texture_sampling",
+      "looks_like": "A texture is read from the wrong place, at the wrong mip, flipped vertically, or in the wrong format, so surfaces look scrambled, blurred or inverted.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTextureSampling",
+          "line": 2551
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTextureArraySampling",
+          "line": 17769
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBc1TextureArrayMips",
+          "line": 17870
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTexture3dSampling",
+          "line": 23055
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTypelessTextureViews",
+          "line": 23145
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "expectTexturePixel",
+          "line": 1541
+        }
+      ],
+      "strength": "sampled",
+      "note": "Each test reads a single texel: testTextureSampling probes one texel of a 128x64 target with tolerance 12 (dx11_test_app.cpp:2455 draws, :2656 asserts), and testTypelessTextureViews one texel of 64x64 (:23145). Filtering across the surface, the mip the sampler actually picked and the uv origin are never swept, so a flipped or wrongly filtered texture can still hit its one expected texel."
+    },
+    {
+      "id": "v3.blend_mrt",
+      "looks_like": "Blend modes blend the wrong way, a second render target gets the first target's colour, or a per-target write mask drops or keeps the wrong channel.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBlendStateAndMultipleRenderTargets",
+          "line": 2659
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testRasterizerBlendRules",
+          "line": 5471
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testOutputMergerLogicOp",
+          "line": 22586
+        }
+      ],
+      "strength": "sampled",
+      "note": "Two texels, one per target of a 64x64 MRT pair (dx11_test_app.cpp:2724-2726), two more for rasterizer blend rules (:5546, :5583) and one texel of a 4x4 target for logic op (:22650). A wrong blend factor still hits the same texel whenever the source covers the whole target, and nothing sweeps a gradient where a blend error would show."
+    },
+    {
+      "id": "v4.depth_stencil",
+      "looks_like": "Depth test or write, stencil operations or a depth clear value go wrong, so surfaces punch through each other, z-fight wrongly, or a mask stops working.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDepthAndScissor",
+          "line": 7301
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDepthOnlyPrepass",
+          "line": 23262
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testStencilMasking",
+          "line": 17607
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testReadOnlyDepthShaderRead",
+          "line": 23398
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDepthStencilStaging",
+          "line": 16680
+        }
+      ],
+      "strength": "sampled",
+      "note": "No depth readback helper exists at all (grep finds no expectDepthPixel in any .cpp under src/tests); depth is inferred from one or two colour texels that win a depth test (dx11_test_app.cpp:7454-7456, :17761, :23391). Only the cleared value of a depth-stencil surface is read back, one texel of 32x16 (:16680-16733), so a broken depth test that happens to keep the expected texel is invisible."
+    },
+    {
+      "id": "v5.clear_regions",
+      "looks_like": "A partial or scissored clear paints the wrong region, leaves a rectangle uncleared, or a clear is skipped so the previous frame's pixels stay.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testClearViewRects",
+          "line": 22844
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testClearSkip",
+          "line": 19711
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testCopyClearQueryRules",
+          "line": 5596
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testClearUavUint",
+          "line": 18072
+        }
+      ],
+      "strength": "sampled",
+      "note": "ClearView with two rects is probed at three texels of 64x64 (dx11_test_app.cpp:22868-22870, :22875) and neither rect edge, x=32 or y=48, is ever read, so a rect off by one texel passes. testClearSkip does compare one texel exactly after each clear step, which is enough to catch a clear that was skipped entirely."
+    },
+    {
+      "id": "v6.copy_and_update",
+      "looks_like": "A region copy or an UpdateSubresource writes the wrong offset, the wrong row pitch or the wrong texels, so a patch of a texture holds stale or shifted data.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testCopyRegionAndUpdateSubresource",
+          "line": 2732
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testPartialUpdateSubresource",
+          "line": 18135
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBlockCompressedMipCopies",
+          "line": 9940
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBlockCompressedAtlasUpdates",
+          "line": 10046
+        }
+      ],
+      "strength": "sampled",
+      "note": "A 2x2 UpdateSubresource into a 4x4 texture is checked at four of its sixteen texels (dx11_test_app.cpp:18212-18230) and a region copy at two texels of a small target (:2764-2766). The diagonal samples do catch a one-texel shift, but a wrong pitch that corrupts only the texels nobody reads passes."
+    },
+    {
+      "id": "v7.generate_mips",
+      "looks_like": "The generated mip chain holds the wrong level, the wrong average or data from a neighbour, so textures shimmer or fade to the wrong colour in the distance.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testGenerateMips",
+          "line": 3044
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testGenerateMipsArraysAndState",
+          "line": 2774
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testGenerateMipsLargeArray",
+          "line": 2870
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testGenerateMips1D3D",
+          "line": 2925
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testInitialFullMipChain",
+          "line": 3130
+        }
+      ],
+      "strength": "sampled",
+      "note": "testGenerateMips checks the centre texel of one level with tolerance 12 (dx11_test_app.cpp:3127) and testInitialFullMipChain one texel of one level (:3231). A chain whose levels are swapped but whose centre averages happen to be close, or a chain that is right at the centre and wrong at the edges, passes."
+    },
+    {
+      "id": "v8.compute_uav",
+      "looks_like": "A compute write lands in the wrong texel or the wrong resource, an append or consume counter is wrong, or a structure count is stale.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTextureUavCompute",
+          "line": 3346
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testAppendBufferAndStructureCount",
+          "line": 5176
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBoundUavIndirectAndCounter",
+          "line": 5387
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDispatchIndirect",
+          "line": 5289
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testRawBufferSrvCompute",
+          "line": 3234
+        }
+      ],
+      "strength": "sampled",
+      "note": "The strongest area in the suite: the append counter and the appended values are compared one by one with no tolerance (dx11_test_app.cpp:5264-5280), and the indirect dispatch arguments likewise (:5368-5373, :5457). The compute write into a texture is still one texel of an 8x8 target with tolerance 16 (:3373), so wrong pixels around it pass."
+    },
+    {
+      "id": "v9.geometry_streamout",
+      "looks_like": "A geometry shader emits the wrong primitive, or the stream-output buffer holds the wrong vertices, so a particle or shadow effect draws garbage or nothing.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testStreamOutputPerBufferSize",
+          "line": 7465
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testGeometryStreamOutputDrawAuto",
+          "line": 7612
+        }
+      ],
+      "strength": "sampled",
+      "note": "Stream output is verified through vertex counts read from a pipeline-statistics query (dx11_test_app.cpp:7578-7598) and one centre texel of 64x64 drawn from the streamed buffer (:7799). The bytes of the stream-output buffer are never read back, so a vertex whose position is right but whose attributes are wrong is caught only if it changes that one texel."
+    },
+    {
+      "id": "v10.tessellation",
+      "looks_like": "Hull and domain shading produce the wrong patch density or the wrong displacement, so terrain is blocky, faceted or missing.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testTessellationPipeline",
+          "line": 7802
+        }
+      ],
+      "strength": "sampled",
+      "note": "One centre texel of 64x64 with tolerance 16 (dx11_test_app.cpp:7953) is the whole of the tessellation evidence. A tessellator that produces the right colour at the centre and the wrong geometry everywhere else is invisible."
+    },
+    {
+      "id": "v11.msaa_resolve",
+      "looks_like": "A multisampled target resolves to the wrong average or to one sample, so edges are jagged, doubled or smeared.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testMultisampleResolve",
+          "line": 14428
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testResolveSingleSampled",
+          "line": 14504
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "runMsaaChild",
+          "line": 23914
+        }
+      ],
+      "strength": "sampled",
+      "note": "The resolve result is read at one centre texel with tolerance 12 (dx11_test_app.cpp:14497), where a resolved edge is by definition not visible. runMsaaChild does scan all 4096 texels of a resolved 64x64 target (:24035-24045) but only counts how many hold an intermediate level, so it catches a missing resolve, not a wrong edge."
+    },
+    {
+      "id": "v12.srgb_gamma",
+      "looks_like": "The image looks washed out or crushed, black turns grey, or a bright scene blows out because gamma is applied twice or not at all.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testSdrGamma",
+          "line": 10693
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "runSpatialChild",
+          "line": 25969
+        }
+      ],
+      "strength": "unverified",
+      "note": "testSdrGamma turns on dxgi.sdrGamma, and its child only asserts that the swap chain still describes 8-bit buffers (dx11_test_app.cpp:26012-26014) and that the buffer before Present holds a green texel (:26082). The re-encoded 10-bit output that reaches the display is never read, so double-encoded or missing gamma on the Present path is invisible."
+    },
+    {
+      "id": "v13.renderscale_upscale",
+      "looks_like": "dxgi.renderScale or dxgi.upscale uses the wrong filter, shifts or flips the picture, or shows a soft or aliased image instead of a sharp one.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testRenderScale",
+          "line": 10684
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testSpatialUpscale",
+          "line": 10674
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "runSpatialChild",
+          "line": 25969
+        }
+      ],
+      "strength": "sampled",
+      "note": "The scaled size bookkeeping is exact: GetDesc and the buffer description are compared against the expected scaled size (dx11_test_app.cpp:26002-26014), which is real evidence. The filter itself is only checked through the centre texel of a solid green triangle drawn over the whole target (:26082), which every filter, shift or flip reproduces, so the spatial filter's output quality is not verified at all."
+    },
+    {
+      "id": "v14.forced_msaa_sgssaa",
+      "looks_like": "Forced anti-aliasing silently does nothing, or turns a clean image soft, so a user sees either jaggies or a blur where they expect smoother edges.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testForcedMsaaSamples",
+          "line": 10651
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testForcedSgssaa",
+          "line": 10658
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testForcedSgssaaAlpha",
+          "line": 10664
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testForcedMsaaNanSamples",
+          "line": 10751
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "runMsaaChild",
+          "line": 23914
+        }
+      ],
+      "strength": "sampled",
+      "note": "runMsaaChild scans all 4096 texels of a resolved 64x64 target and requires the forced path to produce intermediate levels where the native path produces none (dx11_test_app.cpp:24035-24045), a property a black or magenta frame fails, and it also proves the pixel shader ran once per pixel (:24091). It runs only in a child with dxup.conf enabling the forcing, and never compares the edge against what MSAA or SGSSAA should look like."
+    },
+    {
+      "id": "v15.pixel_output_mask",
+      "looks_like": "A write mask drops a channel that should be written, or alpha to coverage punches holes or fills them, so transparency and decals come out wrong.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testPixelOutputMasks",
+          "line": 18984
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testPixelOutputMasksLater",
+          "line": 19280
+        }
+      ],
+      "strength": "sampled",
+      "note": "Each write-mask case is read at one texel of a 4x4 target with tolerance 1 (dx11_test_app.cpp:19098-19140), which does catch a mask that drops the wrong channel there. No .cpp under src/tests sets ALPHA_TO_COVERAGE at all, so the second half of this id has no coverage of any kind."
+    },
+    {
+      "id": "v16.indirect_arguments",
+      "looks_like": "Indirect draw or dispatch arguments are read from the wrong offset or the wrong field, so an object draws with another object's vertex count or not at all.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testIndirectDraw",
+          "line": 7956
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDispatchIndirect",
+          "line": 5289
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBoundUavIndirectAndCounter",
+          "line": 5387
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDepthOnlyIndirectDraw",
+          "line": 23517
+        }
+      ],
+      "strength": "sampled",
+      "note": "The dispatch argument buffer is compared value by value with no tolerance (dx11_test_app.cpp:5368-5373), which is exact evidence for the argument fetch. What an indirect draw puts on screen is one centre texel of 64x64 (:8043), so an argument set that draws the right texel with the wrong extent passes."
+    },
+    {
+      "id": "v17.staging_roundtrip",
+      "looks_like": "A readback through a staging texture returns the wrong texels, a stale copy or a shifted subresource, so a game's own readback logic computes on garbage.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testStagingResourceSemantics",
+          "line": 16183
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testStagingReadbackLatency",
+          "line": 12467
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDepthStencilStaging",
+          "line": 16680
+        }
+      ],
+      "strength": "pixel-exact",
+      "note": "The one place in the suite that compares a whole subresource: every texel of every mip and slice of a procedurally generated texture, with no tolerance, plus a box copy checked to leave the rest at zero (dx11_test_app.cpp:16255-16273). Depth-stencil staging compares one texel of 32x16 including the stencil plane (:16680-16733)."
+    },
+    {
+      "id": "v18.present_path",
+      "looks_like": "The frame the user sees is the previous frame, the wrong buffer, or black, because Present, the flip model or the back-buffer rotation is wrong.",
+      "apis": [
+        "d3d11",
+        "d3d9"
+      ],
+      "per_api": {
+        "d3d11": "sampled",
+        "d3d9": "sampled"
+      },
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testBackBufferAcrossPresents",
+          "line": 22022
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testDeviceAndPresent",
+          "line": 1805
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "presentChild",
+          "line": 5168
+        }
+      ],
+      "strength": "sampled",
+      "note": "The Direct3D 11 side reads the bottom-right texel of the back buffer before each Present, over 3 swap effects and 7 frames whose colour changes per frame (dx11_test_app.cpp:22114-22183, and one centre texel at :1828), which does catch a stale or rotated buffer at that corner. What the display actually receives is never read on Direct3D 11; only Direct3D 9 captures the composited window with PrintWindow and requires a 60% hue share, where a black window fails (d3d9_test_app.cpp:5208-5231)."
+    },
+    {
+      "id": "v19.sampler_overrides",
+      "looks_like": "Forced anisotropy or a LOD bias does nothing, or is applied twice, so a user's fix for shimmering either has no effect or makes the image blurry.",
+      "apis": [
+        "d3d11"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "testUserOverrides",
+          "line": 10430
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "runOverridesChild",
+          "line": 23731
+        }
+      ],
+      "strength": "unverified",
+      "note": "The only test that sets d3d11.samplerAnisotropy is testUserOverrides (dx11_test_app.cpp:10441), and its child asserts only that GetDesc still reports the application's own sampler and that every call succeeds (:23759-23766). Nothing measures whether anisotropy and the LOD bias reached the image, which is the visible effect those settings promise."
+    },
+    {
+      "id": "v20.d3d9_scene_ab",
+      "looks_like": "A Direct3D 9 game draws the wrong picture: missing geometry, wrong blending, wrong fog, wrong sRGB, a corrupt resolve.",
+      "apis": [
+        "d3d9"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "kScenes",
+          "line": 3878
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "run",
+          "line": 3959
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "writeImage",
+          "line": 4036
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "nvidiaModelled",
+          "line": 4975
+        }
+      ],
+      "strength": "image-diff",
+      "note": "The strongest visual evidence in the repository: 76 scenes, each drawn on Windows' Direct3D 9 and on DXUP in one process, both back buffers read back at 64x48 and compared per pixel, failing above 3072/200 = 15 differing pixels (d3d9_test_app.cpp:3878 table, :3959 readback, :5689-5698 comparison). The reference is a live runtime, so it only means anything on a machine with a display and Windows' Direct3D 9, and neither CI nor run_dx11_tests.ps1 ever runs it."
+    },
+    {
+      "id": "v21.d3d9_fvf_stateblock",
+      "looks_like": "Fixed-function draws or a state-block replay restore the wrong render state, so a Direct3D 9 game changes colour or loses a blend after a scene transition.",
+      "apis": [
+        "d3d9"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneStateBlock",
+          "line": 1449
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneStateBlockContents",
+          "line": 3702
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneFixedFunctionExtras",
+          "line": 2961
+        }
+      ],
+      "strength": "image-diff",
+      "note": "Compared as whole 64x48 frames against Windows inside the v20 matrix; sceneStateBlockContents additionally encodes hundreds of captured state values as 4x4 white and grey squares (d3d9_test_app.cpp:3687-3699), which the 15-pixel budget is deliberately tight against. State that Windows and DXUP both get wrong the same way is invisible by construction."
+    },
+    {
+      "id": "v22.d3d9_texture_stage",
+      "looks_like": "Texture stage operations combine or ignore the wrong texture or the wrong argument, so baked-in lighting, detail maps or colour keying look wrong.",
+      "apis": [
+        "d3d9"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneTextured",
+          "line": 191
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneMipFilter",
+          "line": 1547
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneSamplerFilters",
+          "line": 1577
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneBlendAlphaTest",
+          "line": 340
+        }
+      ],
+      "strength": "image-diff",
+      "note": "Whole-frame comparison inside the v20 matrix, with mip_filter and sampler_filters given tolerance 6 (d3d9_test_app.cpp:3923-3924). Both of those scenes are also in the nvidiaModelled list, so on a GPU that is not NVIDIA a difference is reported and skipped instead of failing (:4976-4977)."
+    },
+    {
+      "id": "v23.d3d9_shaders",
+      "looks_like": "Shader model 2 and 3 output differs, or float emulation changes a calculation, so a game's lighting, post-process or particles come out wrong.",
+      "apis": [
+        "d3d9"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneShaders",
+          "line": 280
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneSm3Loops",
+          "line": 1474
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneFloatSpecials",
+          "line": 1854
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneFiniteSwitch",
+          "line": 1898
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "sceneCubeVolumeShader",
+          "line": 3030
+        }
+      ],
+      "strength": "image-diff",
+      "note": "Shader output is compared as whole frames inside the v20 matrix. Float emulation is covered properly: d3d9.floatEmulation = strict re-runs the float_specials scene in a child and compares exact DWORDs against Windows with the same 15-pixel budget (d3d9_test_app.cpp:5571-5586), which is stricter per pixel than the matrix itself and burns its budget on any nondeterministic noise."
+    },
+    {
+      "id": "v24.d3d9_backend_direct",
+      "looks_like": "A Direct3D 9 game on the D3D12 backend with no d3d11.dll in the way draws differently from the path through the wrappers.",
+      "apis": [
+        "d3d9"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "kScenes",
+          "line": 3878
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "run",
+          "line": 3959
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "runWith",
+          "line": 5725
+        }
+      ],
+      "strength": "image-diff",
+      "note": "The parent writes d3d9.backend = d3d12only into dxup.conf and runs a child that compares every scene against Windows (d3d9_test_app.cpp:5737-5757 calling the comparison at :5606-5633), then reads only the child's exit code. Corruption fails here, but no image is left behind to look at, and a child that could not create a device fails the same way as a wrong picture."
+    },
+    {
+      "id": "v25.d3d9_worker_thread",
+      "looks_like": "Frames recorded on DXUP's worker thread differ from the immediate path, so a game's picture changes the moment d3d9.workerThread is turned on.",
+      "apis": [
+        "d3d9"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "kScenes",
+          "line": 3878
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "run",
+          "line": 3959
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "nvidiaModelled",
+          "line": 4975
+        }
+      ],
+      "strength": "image-diff",
+      "note": "With d3d9.workerThread = true a child renders every scene and compares it against Windows per pixel, and the parent requires exit 0 (d3d9_test_app.cpp:5606-5633, driven from :5751-5752 and :5951-5962). It compares against Windows rather than against the immediate path, so it inherits the same 15-pixel budget and the same nvidiaModelled skips."
+    },
+    {
+      "id": "v26.d3d8_scene_ab",
+      "looks_like": "A Direct3D 8 game draws the wrong picture: wrong FVF state, wrong texture stages, wrong shader output, a corrupt copy rectangle.",
+      "apis": [
+        "d3d8"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "kScenes",
+          "line": 298
+        },
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "run",
+          "line": 375
+        },
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "readReference",
+          "line": 441
+        },
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "writeReference",
+          "line": 432
+        },
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "sceneShaders",
+          "line": 128
+        },
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "sceneStateBlocks",
+          "line": 197
+        }
+      ],
+      "strength": "image-diff",
+      "note": "Six scenes compared at 64x48 with tolerance 2 and the same 15-pixel budget (d3d8_test_app.cpp:298-305, :541-548). Windows has no 64-bit d3d8.dll, so the reference is either Windows' 32-bit runtime in the same process or a raw 12288-byte .ref file written by --save-reference and read by --reference (:432-452); readReference accepts a file longer than that without complaint."
+    },
+    {
+      "id": "v27.ddraw_dx7_scene",
+      "looks_like": "A DirectDraw or Direct3D 7 game draws the wrong picture: a clear in the wrong place, a missing textured quad, wrong fog, wrong palette, a broken Blt.",
+      "apis": [
+        "ddraw",
+        "d3d7"
+      ],
+      "per_api": {
+        "ddraw": "sampled",
+        "d3d7": "sampled"
+      },
+      "verified_by": [
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "expectPixel",
+          "line": 126
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "readPixel",
+          "line": 107
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "closeTo",
+          "line": 117
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "transformAndLight",
+          "line": 310
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "depthTest",
+          "line": 294
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "texturedQuad",
+          "line": 179
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "fogTable",
+          "line": 516
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "stateBlockTypes",
+          "line": 674
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "forcedMsaa",
+          "line": 1342
+        },
+        {
+          "file": "src/tests/dx7_test_app.cpp",
+          "symbol": "windowedPrimary",
+          "line": 1187
+        }
+      ],
+      "strength": "sampled",
+      "note": "24 tests, each reading one to four texels of a 64x64 DirectDraw surface with tolerance 3-6 (dx7_test_app.cpp:46, :126-135). There is no reference runtime: the program asserts the same expected colours under whichever ddraw.dll is loaded (:1372), so it cannot tell a DXUP bug from a Windows difference and fails on DXUP when Windows' own driver differs."
+    },
+    {
+      "id": "v28.vendor_skip_holes",
+      "looks_like": "On an AMD or Intel machine the scenes where DXUP follows NVIDIA's Direct3D 9 driver behaviour are not checked at all, so a regression there ships.",
+      "apis": [
+        "d3d9"
+      ],
+      "vendors": [
+        "nvidia"
+      ],
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "nvidiaModelled",
+          "line": 4975
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "kScenes",
+          "line": 3878
+        }
+      ],
+      "strength": "image-diff",
+      "note": "Seven scenes (srgb_targets, fog, yuv_surfaces, yuv_stretch, ps1_projected, sampler_filters, ffp_no_texture) are modelled on NVIDIA's driver, and on a GPU that is not NVIDIA a difference is printed as skip and counted as skipped instead of failed (d3d9_test_app.cpp:4975-4983, :5699, :5623). Scoped to the NVIDIA fleet on purpose: the evidence is real and it proves nothing on AMD or Intel, which is exactly where those seven scenes sit, so --strict fails this id unless --allow-scoped names it."
+    },
+    {
+      "id": "v29.capture_determinism",
+      "looks_like": "The same scene renders differently from one run to the next, so a bug shows as a flicker or a glitch and disappears before anyone can reproduce it.",
+      "apis": [
+        "d3d11",
+        "d3d9"
+      ],
+      "per_api": {
+        "d3d11": "unverified",
+        "d3d9": "unverified"
+      },
+      "verified_by": [],
+      "strength": "unverified",
+      "note": "No test renders the same scene twice and compares the two DXUP images. The nearest thing is the Direct3D 9 matrix being compared twice, once immediate and once on the worker thread (d3d9_test_app.cpp:5606-5633), which bounds run-to-run drift only transitively and only when Windows' runtime disagrees; the variant child (:4734-4786) draws twice but reads no pixel."
+    },
+    {
+      "id": "v30.full_frame_coverage",
+      "looks_like": "A break confined to part of the frame, such as a corrupted border, a band or one corner, is never looked at.",
+      "apis": [
+        "d3d11",
+        "d3d9",
+        "d3d8"
+      ],
+      "per_api": {
+        "d3d11": "sampled",
+        "d3d9": "image-diff",
+        "d3d8": "image-diff"
+      },
+      "verified_by": [
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "run",
+          "line": 3959
+        },
+        {
+          "file": "src/tests/d3d8_test_app.cpp",
+          "symbol": "run",
+          "line": 375
+        },
+        {
+          "file": "src/tests/dx11_test_app.cpp",
+          "symbol": "runMsaaChild",
+          "line": 23914
+        },
+        {
+          "file": "src/tests/d3d9_test_app.cpp",
+          "symbol": "presentChild",
+          "line": 5168
+        }
+      ],
+      "strength": "sampled",
+      "note": "Direct3D 9 and 8 really do look at every one of the 3072 frame pixels (d3d9_test_app.cpp:5690-5694, d3d8_test_app.cpp:541-546), and the forced-MSAA child at all 4096 of its target. The Direct3D 11 suite does not: 68 of its 224 registered tests assert a colour pixel at all (see assertion_census.py), so the entry is scored at its weakest api, sampled, and only the legacy halves are a frame comparison."
+    }
+  ]
+}
