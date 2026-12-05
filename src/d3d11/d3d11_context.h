@@ -1880,11 +1880,11 @@ namespace dxup {
         if (m_injectTaa->atPresent())
           runInjectedPass();
         m_injectTaa->endFrame();
-        m_injectHudlessTaken = false;
         m_injectOpaqueTaken = false;
         m_injectOpaqueCaptures = 0;
         m_injectSceneTargets.clear();
       }
+      m_injectHudlessTaken = false;
       if (m_injectCaptureUsed)
         m_backendCtx->executeOnBackend([](IBackendContext* backend) {
           static_cast<d3d12::D3D12BackendContext*>(backend)->noteMotionFramePresented();
@@ -2098,21 +2098,8 @@ namespace dxup {
       // blended draw into it after the upscaler's place (post-processing
       // writes it opaque, the interface blends). For d3d11.upscalerQuality
       // and frame generation.
-      if ((m_overrides.upscalerQuality != 0 || m_overrides.frameGeneration) && !m_injectHudlessTaken && m_injectTaa->inserted() && rtv && isSwapChainView(rtv)) {
-        D3D11_BLEND_DESC blend = {};
-        if (m_state.om.blendState)
-          m_state.om.blendState->GetDesc(&blend);
-        if (blend.RenderTarget[0].BlendEnable) {
-          m_injectHudlessTaken = true;
-          ComPtr<ID3D11Resource> resource;
-          rtv->GetResource(resource.GetAddressOf());
-          readForcedMsaa(resource.Get());
-          if (IBackendImage* image = getBackendImage(resource.Get()))
-            m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
-              static_cast<d3d12::D3D12BackendContext*>(backend)->captureHudless(image);
-            });
-        }
-      }
+      if ((m_overrides.upscalerQuality != 0 || m_overrides.frameGeneration) && m_injectTaa->inserted())
+        watchHudless(rtv);
       // The default state: depth test LESS, depth writes on.
       D3D11_DEPTH_STENCIL_DESC ds = {};
       ds.DepthEnable = TRUE;
@@ -2218,6 +2205,28 @@ namespace dxup {
       }
       if (m_injectTaa->beforeOtherEvent(hash))
         runInjectedPass();
+    }
+
+    // The frame without its interface for frame generation (and the
+    // injected upscaler's upscalerQuality): the back buffer as it is before
+    // the first blended draw into it after the upscaler ran (post-processing
+    // writes it opaque, the interface blends), once a frame.
+    void watchHudless(D3D11RenderTargetView* rtv) {
+      if (m_injectHudlessTaken || !rtv || !isSwapChainView(rtv))
+        return;
+      D3D11_BLEND_DESC blend = {};
+      if (m_state.om.blendState)
+        m_state.om.blendState->GetDesc(&blend);
+      if (!blend.RenderTarget[0].BlendEnable)
+        return;
+      m_injectHudlessTaken = true;
+      ComPtr<ID3D11Resource> resource;
+      rtv->GetResource(resource.GetAddressOf());
+      readForcedMsaa(resource.Get());
+      if (IBackendImage* image = getBackendImage(resource.Get()))
+        m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
+          static_cast<d3d12::D3D12BackendContext*>(backend)->captureHudless(image);
+        });
     }
 
     // The reactive mask of transparencies (D3D12BackendContext::
@@ -6872,6 +6881,10 @@ namespace dxup {
     }
 
     void rebindGraphicsDrawState() {
+      // The game's TAA pass replaced this frame: frame generation's picture
+      // without the interface, as with DXUP's own TAA.
+      if (m_gameTaaReplaced && m_overrides.frameGeneration && !m_injectHudlessTaken)
+        watchHudless(static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[0]));
       if (m_injectViewportJittered && !upscalerNow()) {
         // DXUP's in-game menu turned the upscaler off: no more jitter.
         setInjectJitter(false);
