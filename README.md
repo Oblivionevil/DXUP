@@ -159,6 +159,16 @@ as it does after DLSS and XeSS, which no longer sharpen themselves. With
 empty) DXUP writes that upscaled frame's motion vectors and depth to
 `dxup_upscaler_dump.bin`.
 
+In games without their own TAA (`d3d11.upscalerInject`) DXUP makes the motion
+vectors itself, for every upscaler: the camera's motion from the depth, and
+for objects that move on their own (characters, vehicles, the weapon in front
+of the camera) by drawing the scene's draws once more at the upscaler with a
+copy of their vertex shader that also computes last frame's position from last
+frame's constants. This needs nothing from the game; draws whose constants were
+overwritten in place, or whose vertex shaders read textures, keep the camera's
+motion. The environment variable `DXUP_MOTION_REPLAY=0` turns it off for
+comparisons.
+
 With `d3d11.upscalerInject`, `d3d11.upscalerQuality = quality|balanced|
 performance|ultra` makes the game render smaller (FidelityFX's size for the
 mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at

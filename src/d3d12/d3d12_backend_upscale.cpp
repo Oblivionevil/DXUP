@@ -1543,7 +1543,10 @@ namespace dxup::d3d12 {
     // Moving objects: the scene's draws found again from the frame before,
     // drawn into the motion with last frame's constants as well
     // (d3d12_backend_motion.cpp).
+    LARGE_INTEGER replayStart = {}, replayPrepared = {}, replayEnd = {};
+    QueryPerformanceCounter(&replayStart);
     const uint32_t replayDraws = prepareMotionReplay();
+    QueryPerformanceCounter(&replayPrepared);
     D3D12_RESOURCE_BARRIER barriers[3] = {};
     for (uint32_t i = 0; i < 2; i++) {
       barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1558,6 +1561,19 @@ namespace dxup::d3d12 {
       D3D12_GPU_DESCRIPTOR_HANDLE depthTable = table;
       depthTable.ptr += uint64_t(4) * m_cbvSrvUavDescSize;
       recordMotionReplay(depthTable, depthFormat);
+      // The worker's time for it, once after a while (diagnostics).
+      QueryPerformanceCounter(&replayEnd);
+      static uint32_t timed = 0;
+      static double prepareUs = 0.0, recordUs = 0.0;
+      LARGE_INTEGER frequency = {};
+      QueryPerformanceFrequency(&frequency);
+      if (timed < 30) {
+        prepareUs += double(replayPrepared.QuadPart - replayStart.QuadPart) * 1e6 / double(frequency.QuadPart);
+        recordUs += double(replayEnd.QuadPart - replayPrepared.QuadPart) * 1e6 / double(frequency.QuadPart);
+        if (++timed == 30)
+          logMessage(LogLevel::Warn, "upscaler motion: %u draws drawn again, worker %.0f us pairing + %.0f us recording a frame",
+            replayDraws, prepareUs / 30.0, recordUs / 30.0);
+      }
       for (uint32_t i = 0; i < 2; i++) {
         barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
         barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

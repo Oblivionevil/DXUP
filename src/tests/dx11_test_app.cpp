@@ -534,6 +534,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
         {"upscaler_motion_objects", &Dx11TestApp::testUpscalerMotionObjects},
+        {"upscaler_motion_stress", &Dx11TestApp::testUpscalerMotionStress},
         {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
@@ -11377,12 +11378,28 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       return passed;
     }
 
+    // DXUP's own upscaler on a camera turning in place with a weapon fixed
+    // to the camera: the motion the upscaler gets (dxup_upscaler_dump.bin)
+    // against the real one. The weapon's own motion (none) comes from the
+    // vertex shader replay (d3d12_backend_motion.cpp).
     bool testUpscalerMotionObjects(std::string& error) {
       if (!runsOnDxup()) {
         error = "SKIP: needs DXUP";
         return false;
       }
       return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child", error);
+    }
+
+    // The same with 4096 camera-fixed segments more, all drawn through one
+    // constant buffer renamed for every draw (the draws pair by their order),
+    // every 16th through a buffer made for the draw and destroyed (it pairs
+    // with nothing: camera motion there).
+    bool testUpscalerMotionStress(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child stress", error);
     }
 
     // dxup.conf dxgi.frameGeneration = fsr with DXUP's own TAA (the turning
@@ -26551,7 +26568,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
 
   // See testUpscalerMotionObjects. Returns 0 or the failed check. Prints the
   // mean motion error on the scene and on the camera-fixed object.
-  int runUpscalerMotionChild() {
+  int runUpscalerMotionChild(bool stress) {
     char dllPath[MAX_PATH] = {};
     HMODULE module = GetModuleHandleA("d3d11.dll");
     if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
@@ -26700,7 +26717,9 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, camera.GetAddressOf())))
       return 9;
     cbDesc.ByteWidth = 80;
-    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, weapon.GetAddressOf())))
+    ComPtr<ID3D11Buffer> segments;
+    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, weapon.GetAddressOf()))
+     || FAILED(device->CreateBuffer(&cbDesc, nullptr, segments.GetAddressOf())))
       return 9;
 
     auto multiply = [](const float* a, const float* b, float* out) {
@@ -26729,6 +26748,11 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     };
     // The weapon in view space (x right, y up, at z = 2).
     const float weaponRect[4] = { 0.25f, -0.95f, 0.85f, -0.35f };
+    // stress: 64 x 64 segments covering this view space rectangle (z = 2).
+    constexpr uint32_t kSegmentGrid = 64;
+    const float segmentsRect[4] = { -0.85f, -0.30f, -0.05f, 0.50f };
+    const float segmentWidth = (segmentsRect[2] - segmentsRect[0]) / kSegmentGrid;
+    const float segmentHeight = (segmentsRect[3] - segmentsRect[1]) / kSegmentGrid;
     D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
     bool dumped = false;
     for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
@@ -26756,6 +26780,30 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       context->VSSetShader(weaponVs.Get(), nullptr, 0);
       context->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
       context->Draw(6, 0);
+      for (uint32_t k = 0; stress && k < kSegmentGrid * kSegmentGrid; k++) {
+        const uint32_t column = k % kSegmentGrid, row = k / kSegmentGrid;
+        float constants[20];
+        std::memcpy(constants, proj, 64);
+        constants[16] = segmentsRect[0] + float(column) * segmentWidth;
+        constants[17] = segmentsRect[1] + float(row) * segmentHeight;
+        constants[18] = segmentsRect[0] + float(column + 1) * segmentWidth;
+        constants[19] = segmentsRect[1] + float(row + 1) * segmentHeight;
+        if (k % 16 == 0) {
+          D3D11_BUFFER_DESC once = { 80, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+          D3D11_SUBRESOURCE_DATA initial = { constants, 0, 0 };
+          ComPtr<ID3D11Buffer> fresh;
+          if (FAILED(device->CreateBuffer(&once, &initial, fresh.GetAddressOf())))
+            return 10;
+          context->VSSetConstantBuffers(1, 1, fresh.GetAddressOf());
+          context->Draw(6, 0);
+          continue;
+        }
+        context->Map(segments.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        std::memcpy(mapped.pData, constants, sizeof(constants));
+        context->Unmap(segments.Get(), 0);
+        context->VSSetConstantBuffers(1, 1, segments.GetAddressOf());
+        context->Draw(6, 0);
+      }
       // Post-processing: the scene onto the back buffer.
       context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
       context->VSSetShader(copyVs.Get(), nullptr, 0);
@@ -26816,8 +26864,11 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     const float weaponRight = (weaponRect[2] * focal / 2.0f * 0.5f + 0.5f) * size - 2.0f;
     const float weaponTop = (0.5f - weaponRect[3] * focal / 2.0f * 0.5f) * size + 2.0f;
     const float weaponBottom = (0.5f - weaponRect[1] * focal / 2.0f * 0.5f) * size - 2.0f;
-    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0;
-    uint32_t sceneCount = 0, weaponCount = 0;
+    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0, segmentError = 0.0, freshError = 0.0;
+    uint32_t sceneCount = 0, weaponCount = 0, segmentCount = 0, freshCount = 0;
+    // The segments in pixels (view space at z = 2 to the screen).
+    auto toPixelX = [&](float v) { return (v * focal / 2.0f * 0.5f + 0.5f) * size; };
+    auto toPixelY = [&](float v) { return (0.5f - v * focal / 2.0f * 0.5f) * size; };
     for (uint32_t y = 2; y + 2 < size; y++) {
       for (uint32_t x = 2; x + 2 < size; x++) {
         const size_t i = size_t(y) * size + x;
@@ -26833,6 +26884,31 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         }
         if (nearWeapon)
           continue;
+        bool fresh = false;
+        if (stress) {
+          const float left = toPixelX(segmentsRect[0]), right = toPixelX(segmentsRect[2]);
+          const float top = toPixelY(segmentsRect[3]), bottom = toPixelY(segmentsRect[1]);
+          if (px >= left - 6.0f && px <= right + 6.0f && py >= top - 6.0f && py <= bottom + 6.0f) {
+            if (px < left + 2.0f || px > right - 2.0f || py < top + 2.0f || py > bottom - 2.0f)
+              continue;
+            // The segment the pixel shows (it shows the scene's point at its
+            // center minus the jitter); a pixel near a border is left out.
+            const float cx = (px - jitter[0] - left) / (right - left) * kSegmentGrid;
+            const float cy = (bottom - (py - jitter[1])) / (bottom - top) * kSegmentGrid;
+            const float fx = cx - std::floor(cx), fy = cy - std::floor(cy);
+            if (fx < 0.05f || fx > 0.95f || fy < 0.05f || fy > 0.95f)
+              continue;
+            const uint32_t k = uint32_t(cy) * kSegmentGrid + uint32_t(cx);
+            fresh = k % 16 == 0;
+            if (!fresh) {
+              segmentError += std::sqrt(double(mx) * mx + double(my) * my);
+              segmentCount++;
+              if (std::getenv("DXUP_TEST_DEBUG") && std::sqrt(double(mx) * mx + double(my) * my) > 0.2)
+                std::printf("  segment pixel %u,%u k %u (%.2f,%.2f) motion %.3f,%.3f\n", x, y, k, cx, cy, mx, my);
+              continue;
+            }
+          }
+        }
         const float ndc[4] = { px / size * 2.0f - 1.0f, 1.0f - py / size * 2.0f, depthValues[i], 1.0f };
         float world[4] = {}, before[4] = {};
         for (int c = 0; c < 4; c++)
@@ -26846,13 +26922,28 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         const float bx = (before[0] / before[3] * 0.5f + 0.5f) * size;
         const float by = (0.5f - before[1] / before[3] * 0.5f) * size;
         const float ex = bx - px, ey = by - py;
+        // A segment drawn through a destroyed buffer has the camera motion.
+        if (fresh) {
+          freshError += std::sqrt(double(mx - ex) * (mx - ex) + double(my - ey) * (my - ey));
+          freshCount++;
+          continue;
+        }
         sceneError += std::sqrt(double(mx - ex) * (mx - ex) + double(my - ey) * (my - ey));
         sceneMotion += std::sqrt(double(ex) * ex + double(ey) * ey);
         sceneCount++;
       }
     }
-    if (!sceneCount || !weaponCount)
+    if (!sceneCount || !weaponCount || (stress && (!segmentCount || !freshCount)))
       return 23;
+    if (stress) {
+      segmentError /= segmentCount;
+      freshError /= freshCount;
+      std::printf("upscaler motion stress: %u segments, camera-fixed %.3f px error (%u pixels), through destroyed buffers %.3f px "
+        "error against the camera motion (%u pixels)\n", kSegmentGrid * kSegmentGrid, segmentError, segmentCount, freshError,
+        freshCount);
+      if (segmentError > 0.1 || freshError > 0.1)
+        return 26;
+    }
     sceneError /= sceneCount;
     weaponError /= weaponCount;
     sceneMotion /= sceneCount;
@@ -26860,9 +26951,9 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       static_cast<unsigned long long>(dumpFrame), sceneError, sceneMotion, weaponError);
     if (sceneError > 0.1)
       return 24;
-    // Stage 1 (vertex shader replay) makes this exact; until then the
-    // object gets the camera's motion.
-    if (std::getenv("DXUP_EXPECT_OBJECT_MOTION") && weaponError > 0.1)
+    // The vertex shader replay (d3d12_backend_motion.cpp) gives the object
+    // its own motion (none); the camera's would be off by several pixels.
+    if (weaponError > 0.1)
       return 25;
     return 0;
   }
@@ -29174,7 +29265,7 @@ int main(int argc, char** argv) {
   if (argc > 3 && std::strcmp(argv[1], "--upscaler-image-child") == 0)
     return runUpscalerImageChild(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-motion-child") == 0)
-    return runUpscalerMotionChild();
+    return runUpscalerMotionChild(argc > 2 && std::strcmp(argv[2], "stress") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-inject-child") == 0)
     return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u, argc > 3 && std::strcmp(argv[3], "hud") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)

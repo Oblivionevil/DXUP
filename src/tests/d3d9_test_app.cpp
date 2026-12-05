@@ -5270,6 +5270,280 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     return result;
   }
 
+  // A 4x4 matrix inverted (Gauss-Jordan in doubles); false when singular.
+  bool invertMatrix(const float* m, float* out) {
+    double a[4][8];
+    for (int r = 0; r < 4; r++)
+      for (int c = 0; c < 8; c++)
+        a[r][c] = c < 4 ? m[r * 4 + c] : (c - 4 == r ? 1.0 : 0.0);
+    for (int col = 0; col < 4; col++) {
+      int pivot = col;
+      for (int r = col + 1; r < 4; r++)
+        if (std::fabs(a[r][col]) > std::fabs(a[pivot][col]))
+          pivot = r;
+      if (std::fabs(a[pivot][col]) < 1e-12)
+        return false;
+      for (int c = 0; c < 8; c++)
+        std::swap(a[col][c], a[pivot][c]);
+      const double inv = 1.0 / a[col][col];
+      for (int c = 0; c < 8; c++)
+        a[col][c] *= inv;
+      for (int r = 0; r < 4; r++) {
+        if (r == col)
+          continue;
+        const double f = a[r][col];
+        for (int c = 0; c < 8; c++)
+          a[r][c] -= f * a[col][c];
+      }
+    }
+    for (int r = 0; r < 4; r++)
+      for (int c = 0; c < 4; c++)
+        out[r * 4 + c] = float(a[r][c + 4]);
+    return true;
+  }
+
+  // Motion vectors of moving objects on Direct3D 9 (DXUP's own upscaler,
+  // d3d11.upscalerInject): a camera turning in place over a floor with
+  // pillars and a weapon fixed to the camera, from static vertex buffers
+  // (constants in DXUP's ring, as in games). The 40th upscaled frame's
+  // motion (dxup_upscaler_dump.bin) against the real one: the scene's from
+  // the camera, none for the weapon. Returns 0 or the failed check.
+  int upscalerMotionChild(Runtime& runtime, const std::wstring& dir) {
+    const std::wstring marker = dir + L"dxup_upscaler_dump.txt", dumpPath = dir + L"dxup_upscaler_dump.bin";
+    const std::wstring profile = dir + L"dxup_upscaler_inject.txt";
+    DeleteFileW(dumpPath.c_str());
+    DeleteFileW(profile.c_str());
+    if (FILE* file = _wfopen(marker.c_str(), L"w")) {
+      std::fputs("40\n", file);
+      std::fclose(file);
+    }
+    struct Cleanup {
+      std::wstring a, b;
+      ~Cleanup() { DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); }
+    } cleanup{ marker, profile };
+    const UINT size = 256;
+    IDirect3D9* d3d = runtime.create(D3D_SDK_VERSION);
+    HWND window = createWindow(size, size);
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = size;
+    pp.BackBufferHeight = size;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.hDeviceWindow = window;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    IDirect3DDevice9* device = nullptr;
+    if (!d3d || FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device)))
+      return 30;
+    const auto vsCode = compile("row_major float4x4 viewProj : register(c8);\n"
+      "struct Out { float4 position : POSITION; float3 world : TEXCOORD0; };\n"
+      "Out main(float3 world : POSITION) { Out o; o.world = world; o.position = mul(float4(world, 1.0f), viewProj); return o; }\n", "vs_3_0");
+    const auto psCode = compile("float4 main(float3 world : TEXCOORD0) : COLOR {\n"
+      "  float a = 0.5f + 0.5f * sin(world.x * 0.9f + world.y * 0.7f) * sin(world.z * 1.1f);\n"
+      "  float b = 0.5f + 0.5f * sin(world.x * 0.37f + world.z * 0.61f + world.y * 0.9f);\n"
+      "  return float4(a, b, 1.0f - a * 0.5f, 1.0f);\n}\n", "ps_3_0");
+    IDirect3DVertexShader9* vs = nullptr;
+    IDirect3DPixelShader9* ps = nullptr;
+    IDirect3DTexture9* scene = nullptr;
+    IDirect3DSurface9 *sceneSurface = nullptr, *depth = nullptr, *back = nullptr;
+    IDirect3DVertexBuffer9 *worldBuffer = nullptr, *weaponBuffer = nullptr;
+    struct Position { float x, y, z; };
+    std::vector<Position> world;
+    const float floorCorners[6][2] = { { -25, -25 }, { -25, 25 }, { 25, 25 }, { -25, -25 }, { 25, 25 }, { 25, -25 } };
+    for (const auto& corner : floorCorners)
+      world.push_back({ corner[0], 0.0f, corner[1] });
+    const Position cube[8] = { { -1, 0, -1 }, { 1, 0, -1 }, { 1, 0, 1 }, { -1, 0, 1 }, { -1, 6, -1 }, { 1, 6, -1 }, { 1, 6, 1 }, { -1, 6, 1 } };
+    const int faces[24] = { 0, 1, 5, 4,  1, 2, 6, 5,  2, 3, 7, 6,  3, 0, 4, 7,  4, 5, 6, 7,  1, 0, 3, 2 };
+    const int quad[6] = { 0, 1, 2, 0, 2, 3 };
+    for (int pillar = 1; pillar <= 8; pillar++) {
+      const float angle = float(pillar) * 0.785f, radius = 6.0f + float(pillar % 3) * 3.0f;
+      for (int i = 0; i < 36; i++) {
+        const Position& corner = cube[faces[(i / 6) * 4 + quad[i % 6]]];
+        world.push_back({ std::sin(angle) * radius + corner.x, corner.y, std::cos(angle) * radius + corner.z });
+      }
+    }
+    // The weapon in view space (x right, y up, at z = 2).
+    const float weaponRect[4] = { 0.25f, -0.95f, 0.85f, -0.35f };
+    const Position weapon[6] = { { weaponRect[0], weaponRect[1], 2.0f }, { weaponRect[0], weaponRect[3], 2.0f },
+                                 { weaponRect[2], weaponRect[3], 2.0f }, { weaponRect[0], weaponRect[1], 2.0f },
+                                 { weaponRect[2], weaponRect[3], 2.0f }, { weaponRect[2], weaponRect[1], 2.0f } };
+    void* data = nullptr;
+    if (vsCode.empty() || psCode.empty() || FAILED(device->CreateVertexShader(vsCode.data(), &vs)) || FAILED(device->CreatePixelShader(psCode.data(), &ps))
+     || FAILED(device->CreateTexture(size, size, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &scene, nullptr))
+     || FAILED(scene->GetSurfaceLevel(0, &sceneSurface))
+     || FAILED(device->CreateDepthStencilSurface(size, size, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &depth, nullptr))
+     || FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back))
+     || FAILED(device->CreateVertexBuffer(UINT(world.size() * sizeof(Position)), D3DUSAGE_WRITEONLY, D3DFVF_XYZ, D3DPOOL_MANAGED, &worldBuffer, nullptr))
+     || FAILED(device->CreateVertexBuffer(UINT(sizeof(weapon)), D3DUSAGE_WRITEONLY, D3DFVF_XYZ, D3DPOOL_MANAGED, &weaponBuffer, nullptr)))
+      return 31;
+    if (FAILED(worldBuffer->Lock(0, 0, &data, 0)))
+      return 31;
+    std::memcpy(data, world.data(), world.size() * sizeof(Position));
+    worldBuffer->Unlock();
+    if (FAILED(weaponBuffer->Lock(0, 0, &data, 0)))
+      return 31;
+    std::memcpy(data, weapon, sizeof(weapon));
+    weaponBuffer->Unlock();
+    auto multiply = [](const float* a, const float* b, float* out) {
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+          out[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c];
+    };
+    const float nearPlane = 0.5f, farPlane = 200.0f, focal = 1.0f / std::tan(0.6f);
+    const float proj[16] = { focal, 0, 0, 0, 0, focal, 0, 0, 0, 0, farPlane / (farPlane - nearPlane), 1,
+                             0, 0, -nearPlane * farPlane / (farPlane - nearPlane), 0 };
+    constexpr float kTurn = 0.02f;
+    auto viewProjAt = [&](float frame, float* viewProj) {
+      const float yaw = kTurn * frame, pitch = 0.45f;
+      const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+      const float right[3] = { cy, 0.0f, -sy };
+      const float forward[3] = { sy * cp, -sp, cy * cp };
+      const float up[3] = { forward[1] * right[2] - forward[2] * right[1], forward[2] * right[0] - forward[0] * right[2],
+                            forward[0] * right[1] - forward[1] * right[0] };
+      const float eye[3] = { 0.0f, 3.0f, 0.0f };
+      auto dot3 = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+      const float view[16] = { right[0], up[0], forward[0], 0, right[1], up[1], forward[1], 0,
+                               right[2], up[2], forward[2], 0, -dot3(eye, right), -dot3(eye, up), -dot3(eye, forward), 1 };
+      multiply(view, proj, viewProj);
+    };
+    struct Screen { float x, y, z, rhw, u, v; };
+    const float extent = float(size) - 0.5f;
+    const Screen fullscreen[4] = { { -0.5f, -0.5f, 0.5f, 1.0f, 0.0f, 0.0f }, { extent, -0.5f, 0.5f, 1.0f, 1.0f, 0.0f },
+                                   { -0.5f, extent, 0.5f, 1.0f, 0.0f, 1.0f }, { extent, extent, 0.5f, 1.0f, 1.0f, 1.0f } };
+    device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    bool dumped = false;
+    for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
+      float viewProj[16];
+      viewProjAt(float(frame), viewProj);
+      device->SetRenderTarget(0, sceneSurface);
+      device->SetDepthStencilSurface(depth);
+      device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff334d80u, 1.0f, 0);
+      device->BeginScene();
+      device->SetRenderState(D3DRS_ZENABLE, TRUE);
+      device->SetVertexShader(vs);
+      device->SetPixelShader(ps);
+      device->SetTexture(0, nullptr);
+      device->SetFVF(D3DFVF_XYZ);
+      device->SetVertexShaderConstantF(8, viewProj, 4);
+      device->SetStreamSource(0, worldBuffer, 0, sizeof(Position));
+      for (int i = 0; i < 12; i++)
+        device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, UINT(world.size() / 3));
+      device->SetVertexShaderConstantF(8, proj, 4);
+      device->SetStreamSource(0, weaponBuffer, 0, sizeof(Position));
+      device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
+      // The interface: the scene onto the back buffer.
+      device->SetRenderTarget(0, back);
+      device->SetDepthStencilSurface(nullptr);
+      device->SetRenderState(D3DRS_ZENABLE, FALSE);
+      device->SetVertexShader(nullptr);
+      device->SetPixelShader(nullptr);
+      device->SetTexture(0, scene);
+      device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+      device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, fullscreen, sizeof(Screen));
+      device->EndScene();
+      if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr)))
+        return 32;
+      if ((frame & 15) == 0)
+        dumped = GetFileAttributesW(dumpPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    worldBuffer->Release();
+    weaponBuffer->Release();
+    back->Release();
+    depth->Release();
+    sceneSurface->Release();
+    scene->Release();
+    ps->Release();
+    vs->Release();
+    device->Release();
+    d3d->Release();
+    DestroyWindow(window);
+    Sleep(200);
+    FILE* file = _wfopen(dumpPath.c_str(), L"rb");
+    if (!file) {
+      std::printf("upscaler motion: no dxup_upscaler_dump.bin (DXUP did not upscale)\n");
+      return 33;
+    }
+    uint32_t header[4] = {};
+    uint64_t dumpFrame = 0;
+    float jitter[2] = {};
+    std::vector<uint16_t> motion;
+    std::vector<float> depthValues;
+    bool readOk = std::fread(header, sizeof(header), 1, file) == 1 && std::fread(&dumpFrame, sizeof(dumpFrame), 1, file) == 1
+      && std::fread(jitter, sizeof(jitter), 1, file) == 1 && header[0] == 0x44555844u && header[1] == 1u
+      && header[2] == size && header[3] == size;
+    if (readOk) {
+      motion.resize(size_t(size) * size * 2);
+      depthValues.resize(size_t(size) * size);
+      readOk = std::fread(motion.data(), 2, motion.size(), file) == motion.size()
+            && std::fread(depthValues.data(), 4, depthValues.size(), file) == depthValues.size();
+    }
+    std::fclose(file);
+    DeleteFileW(dumpPath.c_str());
+    if (!readOk)
+      return 34;
+    auto halfToFloat = [](uint16_t h) {
+      const uint32_t exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
+      const float value = exponent ? std::ldexp(float(mantissa + 1024), int(exponent) - 25) : std::ldexp(float(mantissa), -24);
+      return (h & 0x8000) ? -value : value;
+    };
+    float current[16], previous[16], inverse[16];
+    viewProjAt(100.0f, current);
+    viewProjAt(99.0f, previous);
+    if (!invertMatrix(current, inverse))
+      return 35;
+    const float weaponLeft = (weaponRect[0] * focal / 2.0f * 0.5f + 0.5f) * size + 2.0f;
+    const float weaponRight = (weaponRect[2] * focal / 2.0f * 0.5f + 0.5f) * size - 2.0f;
+    const float weaponTop = (0.5f - weaponRect[3] * focal / 2.0f * 0.5f) * size + 2.0f;
+    const float weaponBottom = (0.5f - weaponRect[1] * focal / 2.0f * 0.5f) * size - 2.0f;
+    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0;
+    uint32_t sceneCount = 0, weaponCount = 0;
+    for (uint32_t y = 2; y + 2 < size; y++) {
+      for (uint32_t x = 2; x + 2 < size; x++) {
+        const size_t i = size_t(y) * size + x;
+        const float mx = halfToFloat(motion[i * 2]), my = halfToFloat(motion[i * 2 + 1]);
+        const float px = float(x) + 0.5f, py = float(y) + 0.5f;
+        const bool inWeapon = px >= weaponLeft && px <= weaponRight && py >= weaponTop && py <= weaponBottom;
+        const bool nearWeapon = px >= weaponLeft - 6.0f && px <= weaponRight + 6.0f && py >= weaponTop - 6.0f && py <= weaponBottom + 6.0f;
+        if (inWeapon) {
+          weaponError += std::sqrt(double(mx) * mx + double(my) * my);
+          weaponCount++;
+          continue;
+        }
+        if (nearWeapon)
+          continue;
+        const float ndc[4] = { px / size * 2.0f - 1.0f, 1.0f - py / size * 2.0f, depthValues[i], 1.0f };
+        float point[4] = {}, before[4] = {};
+        for (int c = 0; c < 4; c++)
+          for (int r = 0; r < 4; r++)
+            point[c] += ndc[r] * inverse[r * 4 + c];
+        for (int c = 0; c < 4; c++)
+          for (int r = 0; r < 4; r++)
+            before[c] += point[r] * previous[r * 4 + c];
+        if (before[3] <= 1e-6f)
+          continue;
+        const float bx = (before[0] / before[3] * 0.5f + 0.5f) * size;
+        const float by = (0.5f - before[1] / before[3] * 0.5f) * size;
+        const float ex = bx - px, ey = by - py;
+        sceneError += std::sqrt(double(mx - ex) * (mx - ex) + double(my - ey) * (my - ey));
+        sceneMotion += std::sqrt(double(ex) * ex + double(ey) * ey);
+        sceneCount++;
+      }
+    }
+    if (!sceneCount || !weaponCount)
+      return 36;
+    sceneError /= sceneCount;
+    weaponError /= weaponCount;
+    sceneMotion /= sceneCount;
+    std::printf("upscaler motion: frame %llu, scene %.3f px error (motion %.2f px), camera-fixed object %.3f px error\n",
+      static_cast<unsigned long long>(dumpFrame), sceneError, sceneMotion, weaponError);
+    if (sceneError > 0.1 || sceneMotion < 1.0)
+      return 37;
+    return weaponError > 0.1 ? 38 : 0;
+  }
+
   // d3d11.upscalerInject on Direct3D 9: a turning camera over a floor with
   // pillars (View, Proj and ViewProj in c0-c11), then an interface pass onto
   // the back buffer. DXUP finds ViewProj by reprojection and keeps it; while
@@ -5455,7 +5729,7 @@ int main(int argc, char** argv) {
   int benchFrames = 0, benchDraws = 0;
   const char* benchShadersPath = nullptr;
   size_t benchShadersLimit = 0;
-  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false;
+  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
   UINT presentBack[2] = {}, presentDump = 0;
@@ -5473,6 +5747,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--trace-child") == 0) childTrace = true;
     else if (std::strcmp(argv[i], "--exception-child") == 0 && i + 1 < argc) childException = DWORD(std::strtoul(argv[++i], nullptr, 10));
     else if (std::strcmp(argv[i], "--upscaler-inject-child") == 0) childInject = true;
+    else if (std::strcmp(argv[i], "--upscaler-motion-child") == 0) childMotion = true;
     else if (std::strcmp(argv[i], "--frame-limiter-child") == 0) childLimiter = true;
     else if (std::strcmp(argv[i], "--present-child") == 0 && i + 4 < argc) {
       childPresent = true;
@@ -5535,6 +5810,8 @@ int main(int argc, char** argv) {
     return presentChild(dxup, dir, presentBack[0], presentBack[1], presentDump, presentOverlay);
   if (childInject)
     return upscalerInjectChild(dxup, dir);
+  if (childMotion)
+    return upscalerMotionChild(dxup, dir);
   if (childLimiter)
     return frameLimiterChild(dxup);
 
@@ -5877,6 +6154,11 @@ int main(int argc, char** argv) {
     if (wantScene("upscaler_inject")) {
       const int code = runWith(settings("d3d11.upscaler = fsr\nd3d11.upscalerInject = true\n").c_str(), "--upscaler-inject-child", 180000);
       report("upscaler_inject", code == 0, "code " + std::to_string(code));
+    }
+    // DXUP's own upscaler with motion vectors of moving objects (the weapon).
+    if (wantScene("upscaler_motion_objects")) {
+      const int code = runWith(settings("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n").c_str(), "--upscaler-motion-child", 180000);
+      report("upscaler_motion_objects", code == 0, "code " + std::to_string(code));
     }
   }
   // Forced multisampling (dxup.conf next to DXUP's DLLs, in a child).

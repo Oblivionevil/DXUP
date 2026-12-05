@@ -19,6 +19,7 @@
 #include "d3d12_backend_context.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef _WIN32
@@ -278,7 +279,12 @@ float2 main(In i) : SV_Target {
     m_motionPairs.clear();
     const auto& current = m_motionDraws[0];
     const auto& previous = m_motionDraws[1];
-    if (current.empty() || previous.empty() || m_motionFailed)
+    // DXUP_MOTION_REPLAY=0: camera motion only (diagnostics, A/B tests).
+    static const bool disabled = [] {
+      const char* value = std::getenv("DXUP_MOTION_REPLAY");
+      return value && value[0] == '0';
+    }();
+    if (current.empty() || previous.empty() || m_motionFailed || disabled)
       return 0;
     if (!m_motionRootSignature) {
       // b0-b13 for the vertex shader (its slots and last frame's), the

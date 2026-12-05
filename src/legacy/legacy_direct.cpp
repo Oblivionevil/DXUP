@@ -697,6 +697,10 @@ namespace dxup::legacy {
             runInjectedPass();
           m_injectTaa->endFrame();
         }
+        if (m_injectCaptureUsed)
+          m_ctx->executeOnBackend([](IBackendContext* backend) {
+            static_cast<d3d12::D3D12BackendContext*>(backend)->noteMotionFramePresented();
+          });
       }
 
       // ---- IUnknown ----
@@ -1882,6 +1886,7 @@ namespace dxup::legacy {
 
       void injectObserveDraw();
       void setInjectJitter(bool on);
+      void setInjectCapture(bool on);
       void snapshotInjectCameras(uint32_t wanted);
       bool snapshotInjectCamera(UINT slot);
       void runInjectedPass();
@@ -2101,6 +2106,9 @@ namespace dxup::legacy {
       std::unique_ptr<InjectTaa> m_injectTaa;
       bool                 m_injectViewportJittered = false;
       uint64_t             m_injectJitterFrame = 0;
+      bool                 m_injectCapture = false;        // the backend records scene draws
+      bool                 m_injectCaptureUsed = false;
+      uint64_t             m_injectCaptureFrame = 0;
       std::shared_ptr<std::atomic<bool>> m_injectReady = std::make_shared<std::atomic<bool>>(false);
       ID3D11Resource*      m_injectPreparedFor = nullptr;
     };
@@ -2907,6 +2915,7 @@ namespace dxup::legacy {
       if (m_injectTaa->state() == InjectTaa::State::Failed) {
         if (m_injectViewportJittered)
           setInjectJitter(false);
+        setInjectCapture(false);
         return;
       }
       D3D11_DEPTH_STENCIL_DESC ds = {};
@@ -2924,10 +2933,13 @@ namespace dxup::legacy {
           && !m_injectTaa->inserted() && m_injectReady->load(std::memory_order_relaxed);
         if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
           setInjectJitter(jitter);
+        // Recorded for the motion of moving objects (d3d12_backend_motion.cpp).
+        setInjectCapture(jitter);
         if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())
           snapshotInjectCameras(wanted);
         return;
       }
+      setInjectCapture(false);
       if (m_injectViewportJittered)
         setInjectJitter(false);
       const uint64_t hash = m_ps ? m_ps->raw->getBytecodeHash() : m_vs ? m_vs->raw->getBytecodeHash() : 0;
@@ -2937,8 +2949,24 @@ namespace dxup::legacy {
         runInjectedPass();
     }
 
+    // The backend records the scene's draws for the motion of moving objects
+    // (D3D12BackendContext::setDrawCapture), frame by frame.
+    void DirectContext::setInjectCapture(bool on) {
+      const uint64_t frame = m_injectTaa ? m_injectTaa->frame() : 0;
+      if (on == m_injectCapture && (!on || frame == m_injectCaptureFrame))
+        return;
+      m_injectCapture = on;
+      m_injectCaptureFrame = frame;
+      m_injectCaptureUsed |= on;
+      m_ctx->executeOnBackend([on, frame](IBackendContext* backend) {
+        static_cast<d3d12::D3D12BackendContext*>(backend)->setDrawCapture(on, frame);
+      });
+    }
+
     // The bound viewports, shifted by this frame's jitter or not.
     void DirectContext::setInjectJitter(bool on) {
+      if (!on)
+        setInjectCapture(false);
       m_injectViewportJittered = on;
       m_injectJitterFrame = m_injectTaa ? m_injectTaa->frame() : 0;
       if (!m_viewportCount)
