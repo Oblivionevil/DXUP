@@ -3447,6 +3447,8 @@ namespace dxup::d3d12 {
     ContextLock ctxLock(*this);
     if (m_graphicsPipelineFailed)
       return m_device->noteFailedPipelineDraw();
+    if (m_drawCapture)
+      captureDraw(false, 0, 0, 0, 0, 0);   // (not drawn again: the arguments are the GPU's)
     if (accessTracking())
       trackCommand(false);
     if (m_gpuProfiler.capturing())
@@ -3481,6 +3483,8 @@ namespace dxup::d3d12 {
     ContextLock ctxLock(*this);
     if (m_graphicsPipelineFailed)
       return m_device->noteFailedPipelineDraw();
+    if (m_drawCapture)
+      captureDraw(false, 0, 0, 0, 0, 0);   // (not drawn again: the arguments are the GPU's)
     if (accessTracking())
       trackCommand(false);
     if (m_gpuProfiler.capturing())
@@ -3490,6 +3494,21 @@ namespace dxup::d3d12 {
     auto* d3d12Buffer = static_cast<D3D12BackendBuffer*>(buffer);
     if (m_recentOpsEnabled)
       DXUP_RECENT_OP("DrawIndexedIndirect buffer=%p offset=%llu", d3d12Buffer, static_cast<unsigned long long>(offset));
+    {
+      static const bool debug = dxupSiblingExists("dxup_motion_debug.txt");
+      static int logged = 0;
+      if (debug && m_drawCapture && logged < 12) {
+        logged++;
+        const BufferDesc& desc = d3d12Buffer->getDesc();
+        const auto* source = m_boundGfxPipeline ? m_boundGfxPipeline->motionSource().get() : nullptr;
+        logMessage(LogLevel::Warn, "upscaler motion debug: indirect args %p id %llu size %llu usage %u bind 0x%x misc 0x%x "
+          "writes %u offset %llu, pipeline replayable %d srv 0x%x vb 0x%x depth writes %d", static_cast<void*>(d3d12Buffer),
+          static_cast<unsigned long long>(d3d12Buffer->replayId()), static_cast<unsigned long long>(desc.size),
+          unsigned(desc.usage), unsigned(desc.bindFlags), desc.miscFlags, d3d12Buffer->inPlaceWrites,
+          static_cast<unsigned long long>(offset), source ? int(source->replayable) : -1, source ? source->srvSlots : 0,
+          source ? source->vertexSlots : 0, int(m_pipelineDepthWrites));
+      }
+    }
 
     // A buffer bound for unordered access returns to that state after the
     // command, as after copies: a dispatch writing it next gets no barrier.

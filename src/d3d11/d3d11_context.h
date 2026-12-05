@@ -2114,7 +2114,7 @@ namespace dxup {
       // d3d11.upscalerQuality: the render size's share of the output, and
       // as many jitter phases as cover each output pixel.
       static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
-      const float ratio = kRatios[(std::min)(m_overrides.upscalerQuality, 4u)];
+      const float ratio = kRatios[(std::min)(upscalerQualityNow(), 4u)];
       m_injectTaa->setJitterPhases(uint32_t(8.0f * ratio * ratio + 0.5f));
     }
 
@@ -2129,6 +2129,10 @@ namespace dxup {
       injectTrace("draw");
       fillInjectEvent(m_injectScratch);
       injectObserveEvent(m_injectScratch, nullptr);
+      if (m_injectTraceFile)
+        std::fprintf(m_injectTraceFile, "  -> state %d still %d ready %d inserted %d jitter %d capture %d\n",
+          int(m_injectTaa->state()), m_injectTaa->stillUpscaling() ? 1 : 0, m_injectReady->load() ? 1 : 0,
+          m_injectTaa->inserted() ? 1 : 0, m_injectViewportJittered ? 1 : 0, m_injectCapture ? 1 : 0);
     }
 
     // The bound draw state as the upscaler looks at it (and as deferred
@@ -2184,8 +2188,11 @@ namespace dxup {
       // blended draw into it after the upscaler's place (post-processing
       // writes it opaque, the interface blends). For d3d11.upscalerQuality
       // and frame generation.
-      if ((m_overrides.upscalerQuality != 0 || m_overrides.frameGeneration) && m_injectTaa->inserted())
+      if ((upscalerQualityNow() != 0 || m_overrides.frameGeneration) && m_injectTaa->inserted())
         watchHudless(e.targets[0], e.swapChainTarget, e.blend);
+      // (d3d11.upscalerQuality: the back buffer drawn with the window's size?)
+      if (!decision && e.swapChainTarget && upscalerQualityNow() != 0 && !m_injectSceneSizeNoted && m_state.rs.numViewports)
+        checkSceneViewport(e.targets[0]);
       const bool greater = e.depthFunc == D3D11_COMPARISON_GREATER || e.depthFunc == D3D11_COMPARISON_GREATER_EQUAL;
       const bool scene = m_injectTaa->observeDraw(e.depth, e.targets[0], e.depthEnable, greater);
       if (scene) {
@@ -2646,6 +2653,57 @@ namespace dxup {
       });
     }
 
+    // d3d11.upscalerQuality while a swap chain's buffers were made smaller
+    // for it (not Direct3D 9's), unless the game was seen drawing at a size
+    // of its own (dxup_upscaler_fullsize.txt: the back buffer keeps its size).
+    uint32_t upscalerQualityNow() const {
+      static const bool fullSize = dxupSiblingExists("dxup_upscaler_fullsize.txt");
+      return fullSize || !m_device->HasUpscalerQualityBuffers() ? 0u : m_overrides.upscalerQuality;
+    }
+
+    // The upscaler at Present takes the back buffer: only for a scene of the
+    // back buffer's size; else DXUP's anti-aliasing runs at the scene's size
+    // where it goes in, and the frame is scaled up at Present.
+    bool injectSceneAtBackBufferSize(ID3D11Resource* target) {
+      ComPtr<ID3D11Texture2D> texture;
+      if (!target || FAILED(target->QueryInterface(IID_PPV_ARGS(&texture))))
+        return false;
+      D3D11_TEXTURE2D_DESC desc = {};
+      texture->GetDesc(&desc);
+      if (m_device->IsBackBufferSize(desc.Width, desc.Height))
+        return true;
+      if (!m_injectSceneSizeNoted) {
+        m_injectSceneSizeNoted = true;
+        logMessage(LogLevel::Warn, "d3d11.upscalerQuality: the scene is drawn at %ux%u, not at the back buffer's size - "
+          "anti-aliasing at that size, the frame scaled up at Present", desc.Width, desc.Height);
+      }
+      return false;
+    }
+
+    // d3d11.upscalerQuality: a game that sizes its viewports itself (Trine 4
+    // draws into the smaller back buffer with the window's size) shows a
+    // part of its frame only; from the next start on the back buffer keeps
+    // its size.
+    void checkSceneViewport(ID3D11Resource* target) {
+      ComPtr<ID3D11Texture2D> texture;
+      if (!target || FAILED(target->QueryInterface(IID_PPV_ARGS(&texture))))
+        return;
+      D3D11_TEXTURE2D_DESC desc = {};
+      texture->GetDesc(&desc);
+      const D3D11_VIEWPORT& viewport = m_state.rs.viewports[0];
+      if (viewport.TopLeftX + viewport.Width <= float(desc.Width) + 1.5f
+       && viewport.TopLeftY + viewport.Height <= float(desc.Height) + 1.5f)
+        return;
+      m_injectSceneSizeNoted = true;
+      logMessage(LogLevel::Warn, "d3d11.upscalerQuality: the game draws with a %.0fx%.0f viewport into the %ux%u back buffer - "
+        "it sizes its rendering itself; from the next start on the back buffer keeps its size (dxup_upscaler_fullsize.txt)",
+        viewport.Width, viewport.Height, desc.Width, desc.Height);
+      if (FILE* file = dxupOpenSibling("dxup_upscaler_fullsize.txt", "w")) {
+        std::fprintf(file, "%.0f %.0f\n", viewport.Width, viewport.Height);
+        std::fclose(file);
+      }
+    }
+
     // This frame's jitter in render pixels. d3d11.upscalerJitterScale
     // scales the shift too (the upscaler is told the same; 0 turns DXUP's
     // jitter off for diagnostics).
@@ -2854,6 +2912,19 @@ namespace dxup {
       auto* depthImage = static_cast<d3d12::D3D12BackendImage*>(getBackendImage(depth));
       if (!colorImage || !depthImage)
         return;
+      // A color and a depth of different sizes (a game drawing its scene at
+      // a size of its own while d3d11.upscalerQuality made the back buffer
+      // smaller): no anti-aliasing of DXUP's, nothing jittered.
+      if (colorImage->getDesc().width != depthImage->getDesc().width
+       || colorImage->getDesc().height != depthImage->getDesc().height) {
+        if (!m_injectSizesDiffer) {
+          m_injectSizesDiffer = true;
+          logMessage(LogLevel::Warn, "upscalerInject: the scene color (%ux%u) and depth (%ux%u) differ in size - no anti-aliasing",
+            colorImage->getDesc().width, colorImage->getDesc().height, depthImage->getDesc().width, depthImage->getDesc().height);
+        }
+        m_injectReady->store(false, std::memory_order_relaxed);
+        return;
+      }
       auto cameras = m_injectTaa->cameras();
       const uint64_t frame = m_injectTaa->frame();
       // A typed view of the color (typeless textures read as their usual type).
@@ -2887,7 +2958,7 @@ namespace dxup {
       // d3d11.upscalerQuality: the game renders smaller and the upscaler
       // takes the whole frame at Present (deferInjectedUpscale); here only
       // the depth and the request are kept.
-      const bool atPresent = m_overrides.upscalerQuality != 0;
+      const bool atPresent = upscalerQualityNow() != 0 && injectSceneAtBackBufferSize(color);
       if (m_injectTaa->stillUpscaling()) {
         // The camera stands still: no motion. Every eighth frame the image
         // is compared with the one eight frames before.
@@ -5345,6 +5416,8 @@ namespace dxup {
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
     bool     m_injectCapture = false;        // the backend records scene draws (setInjectCapture)
     RecordedInjectEvent m_injectScratch;     // the bound draw as the upscaler looks at it
+    bool     m_injectSceneSizeNoted = false;  // injectSceneAtBackBufferSize
+    bool     m_injectSizesDiffer = false;
     // Deferred contexts: the list's draws for the upscaler (recordInjectDraw)
     // and the vertex shader constant slots taken for the camera.
     std::shared_ptr<RecordedInjectEvents> m_injectEvents;

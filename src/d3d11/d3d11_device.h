@@ -6254,6 +6254,11 @@ namespace dxup {
       m_backBufferSizes.emplace_back(width, height);
     }
 
+    // A swap chain's buffers made smaller for d3d11.upscalerQuality (DXGI's
+    // swap chains only: Direct3D 9's keep their size).
+    void NoteUpscalerQualityBuffers() { m_upscalerQualityBuffers.store(true, std::memory_order_relaxed); }
+    bool HasUpscalerQualityBuffers() const { return m_upscalerQualityBuffers.load(std::memory_order_relaxed); }
+
     bool IsBackBufferSize(UINT width, UINT height) {
       std::lock_guard<std::mutex> lock(m_backBufferSizeMutex);
       for (const auto& size : m_backBufferSizes) {
@@ -6445,6 +6450,7 @@ namespace dxup {
     // forwards its IDXGIObject private data methods here.
     ComPrivateData           m_privateData;
     std::atomic<UINT>        m_maxFrameLatency{3};
+    std::atomic<bool>        m_upscalerQualityBuffers{ false };
     std::mutex               m_backBufferSizeMutex;
     std::vector<std::pair<UINT, UINT>> m_backBufferSizes;
     std::atomic<bool>        m_forcedMsaa{false};

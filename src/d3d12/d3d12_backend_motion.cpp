@@ -17,10 +17,13 @@
 // left to the camera motion.
 
 #include "d3d12_backend_context.h"
+#include "../util/util_paths.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 #ifdef _WIN32
 #include <d3dcompiler.h>
@@ -60,6 +63,18 @@ float2 main(In i) : SV_Target {
     // Slices held for last frame's constants, at most.
     constexpr uint64_t kMaxMotionHeldBytes = kSmallAddressSpace ? (64ull << 20) : (512ull << 20);
 
+    // Diagnostics: DXUP_MOTION_DEBUG, or dxup_motion_debug.txt next to the
+    // DLL (games started again through a launcher lose the environment).
+    bool motionDebug() {
+      static const bool debug = std::getenv("DXUP_MOTION_DEBUG") != nullptr || dxupSiblingExists("dxup_motion_debug.txt");
+      return debug;
+    }
+
+    // Why draws were not captured since the last report (worker thread).
+    struct RejectCount { const char* why; uint32_t count; };
+    RejectCount g_rejects[16] = {};
+    uint32_t g_captured = 0, g_captureOn = 0, g_captureOff = 0, g_rotations = 0, g_restarts = 0;
+
     inline uint32_t lowestSetBit(uint32_t bits) {
       unsigned long index = 0;
       _BitScanForward(&index, bits);
@@ -75,7 +90,14 @@ float2 main(In i) : SV_Target {
 
   void D3D12BackendContext::setDrawCapture(bool on, uint64_t frame) {
     ContextLock ctxLock(*this);
+    if (on)
+      g_captureOn++;
+    else
+      g_captureOff++;
     if (on && frame != m_motionFrame) {
+      g_rotations++;
+      if (!(m_motionFrame != UINT64_MAX && frame == m_motionFrame + 1))
+        g_restarts++;
       // A new frame: this frame's draws become last frame's (if they are of
       // the frame just before), and what was given up two frames ago goes.
       const bool next = m_motionFrame != UINT64_MAX && frame == m_motionFrame + 1;
@@ -233,9 +255,18 @@ float2 main(In i) : SV_Target {
 
   void D3D12BackendContext::captureDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t first,
                                         int32_t baseVertex, uint32_t firstInstance) {
-    static const bool debug = std::getenv("DXUP_MOTION_DEBUG") != nullptr;
+    const bool debug = motionDebug();
     static int debugged = 0;
     auto reject = [&](const char* why) {
+      if (debug) {
+        for (auto& entry : g_rejects) {
+          if (!entry.why || entry.why == why) {
+            entry.why = why;
+            entry.count++;
+            break;
+          }
+        }
+      }
       if (debug && debugged < 40) {
         debugged++;
         logMessage(LogLevel::Warn, "upscaler motion debug: draw not captured (%s), count %u", why, count);
@@ -244,7 +275,7 @@ float2 main(In i) : SV_Target {
     // Draws that leave the scene's depth as it is cannot be told apart
     // from what they cover.
     if (!m_pipelineDepthWrites || !m_boundGfxPipeline || m_isComputePipeline || !count || !instances)
-      return reject(!m_pipelineDepthWrites ? "no depth writes" : "no pipeline");
+      return reject(!count ? "indirect or empty" : !m_pipelineDepthWrites ? "no depth writes" : "no pipeline");
     const auto& source = m_boundGfxPipeline->motionSource();
     auto& draws = m_motionDraws[0];
     if (!source || !source->replayable || draws.size() >= kMaxMotionDraws || m_trackedViewportCount == 0
@@ -347,6 +378,7 @@ float2 main(In i) : SV_Target {
     draw.key = key;
     draw.source = source;
     draws.push_back(std::move(draw));
+    g_captured++;
   }
 
   const D3D12BackendContext::MotionVs* D3D12BackendContext::motionVertexShader(const MotionSource& source) {
@@ -458,8 +490,28 @@ float2 main(In i) : SV_Target {
       const char* value = std::getenv("DXUP_MOTION_REPLAY");
       return value && value[0] == '0';
     }();
-    if (current.empty() || previous.empty() || m_motionFailed || disabled)
+    static uint32_t s_calls = 0;
+    const bool report = motionDebug() && s_calls++ % 300 == 0;
+    if (report) {
+      std::string text;
+      for (auto& entry : g_rejects) {
+        if (entry.why) {
+          char line[96];
+          std::snprintf(line, sizeof(line), " %s: %u;", entry.why, entry.count);
+          text += line;
+        }
+        entry = {};
+      }
+      logMessage(LogLevel::Warn, "upscaler motion debug: captured %u, capture on %u off %u, new frames %u (not following %u), "
+        "not captured:%s", g_captured, g_captureOn, g_captureOff, g_rotations, g_restarts, text.c_str());
+      g_captured = g_captureOn = g_captureOff = g_rotations = g_restarts = 0;
+    }
+    if (current.empty() || previous.empty() || m_motionFailed || disabled) {
+      if (report)
+        logMessage(LogLevel::Warn, "upscaler motion debug: %zu draws captured this frame, %zu last frame%s",
+          current.size(), previous.size(), m_motionFailed ? " (failed)" : disabled ? " (off)" : "");
       return 0;
+    }
     if (!m_motionRootSignature) {
       // b0-b13 for the vertex shader (its slots and last frame's), the
       // replay constants and the scene depth for the pixel shader.
@@ -546,6 +598,8 @@ float2 main(In i) : SV_Target {
     // Pairs whose last frame's constants are gone (written in place since)
     // or whose pipelines are not compiled yet are left out.
     size_t kept = 0;
+    const size_t paired = m_motionPairs.size();
+    uint32_t written = 0, badShader = 0, compiling = 0;
     for (const auto& pair : m_motionPairs) {
       const MotionDraw& c = current[pair.first];
       const MotionDraw& p = previous[pair.second];
@@ -555,17 +609,27 @@ float2 main(In i) : SV_Target {
         const uint32_t slot = lowestSetBit(bits);
         valid = c.cbWrites[slot] == p.cbWrites[slot];
       }
-      if (!valid)
+      if (!valid) {
+        written++;
         continue;
+      }
       const MotionVs* vs = motionVertexShader(*c.source);
-      if (!vs || !vs->ok)
+      if (!vs || !vs->ok) {
+        badShader++;
         continue;
+      }
       MotionPso* pso = motionPipeline(*c.source, *vs);
-      if (pso->state.load(std::memory_order_acquire) != 1)
+      if (pso->state.load(std::memory_order_acquire) != 1) {
+        compiling++;
         continue;
+      }
       m_motionPairs[kept++] = pair;
     }
     m_motionPairs.resize(kept);
+    if (report)
+      logMessage(LogLevel::Warn, "upscaler motion debug: %zu draws captured, %zu last frame, %zu paired, %u written in place, "
+        "%u shaders not copyable, %u compiling, %zu drawn again", current.size(), previous.size(), paired, written,
+        badShader, compiling, kept);
     return uint32_t(kept);
   }
 

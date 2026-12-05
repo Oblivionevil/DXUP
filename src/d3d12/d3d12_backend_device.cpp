@@ -5262,7 +5262,7 @@ namespace dxup::d3d12 {
        && dxbc::declaredSlotCounts(source->vs->data(), source->vs->size(), declared[0], declared[1], declared[2], declared[3])) {
         source->srvSlots = uint32_t(srvMask[0] & 0xffff);
         source->replayable = !declared[2] && !declared[3] && !(srvMask[0] >> 16) && !srvMask[1] && slotsFit;
-        static const bool debug = std::getenv("DXUP_MOTION_DEBUG") != nullptr;
+        static const bool debug = std::getenv("DXUP_MOTION_DEBUG") != nullptr || dxupSiblingExists("dxup_motion_debug.txt");
         if (debug && !source->replayable)
           logMessage(LogLevel::Warn, "upscaler motion debug: pipeline not replayable: samplers %u, UAVs %u, resources 0x%llx%016llx, "
             "vertex slots 0x%x (null %u)", declared[2], declared[3], static_cast<unsigned long long>(srvMask[1]),

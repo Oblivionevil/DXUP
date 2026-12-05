@@ -817,6 +817,18 @@ namespace dxup {
     const UserOverrides& overrides = UserOverrides::get();
     if (!overrides.upscalerQuality || !overrides.upscaler || !overrides.upscalerInject || !width || !height)
       return false;
+    // A game seen drawing its scene at its own size, not the back buffer's
+    // (Trine 4): the buffers stay real-sized, DXUP's anti-aliasing runs at
+    // the scene's size (dxup_upscaler_fullsize.txt, written then).
+    static const bool fullSize = dxupSiblingExists("dxup_upscaler_fullsize.txt");
+    if (fullSize) {
+      static bool logged = false;
+      if (!logged)
+        logMessage(LogLevel::Warn, "d3d11.upscalerQuality: the game draws its scene at a size of its own "
+          "(dxup_upscaler_fullsize.txt), the back buffer keeps its size");
+      logged = true;
+      return false;
+    }
     uint32_t renderWidth = 0, renderHeight = 0;
     const bool asked = framegen::upscaleRenderSize(frameGenerationRuntimeDir(), overrides.upscalerQuality, width, height,
       renderWidth, renderHeight);
@@ -961,8 +973,14 @@ namespace dxup {
       DXGI_SWAP_CHAIN_DESC1 desc = {};
       if (!m_realSwapChain || FAILED(m_realSwapChain->GetDesc1(&desc)))
         return;
-      if (m_d3d11Device)
+      if (m_d3d11Device) {
         m_d3d11Device->NoteBackBufferSize(m_appWidth ? m_appWidth : desc.Width, m_appWidth ? m_appHeight : desc.Height);
+        // d3d11.upscalerQuality made this swap chain's buffers smaller: the
+        // injected upscaler scales the frame up at Present.
+        const UserOverrides& overrides = UserOverrides::get();
+        if (m_appWidth && overrides.upscalerQuality && overrides.upscaler && overrides.upscalerInject)
+          m_d3d11Device->NoteUpscalerQualityBuffers();
+      }
       ComPtr<IDXGISwapChain2> swapChain2;
       if (m_latencyWaitable && SUCCEEDED(m_realSwapChain.As(&swapChain2)))
         swapChain2->SetMaximumFrameLatency((std::max)(desc.BufferCount, 2u) - 1);
