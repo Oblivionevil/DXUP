@@ -531,6 +531,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"glitch_report", &Dx11TestApp::testGlitchReport},
         {"upscaler_auto_detect", &Dx11TestApp::testUpscalerAutoDetect},
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
+        {"upscaler_motion_objects", &Dx11TestApp::testUpscalerMotionObjects},
+        {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
         {"ingame_menu", &Dx11TestApp::testIngameMenu},
@@ -11064,6 +11066,93 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       return runChildWithConfig("d3d11.upscaler = fsr\nd3d11.upscalerInject = true\n", "--upscaler-inject-child", error);
     }
 
+    // The motion vectors DXUP gives the upscaler (its own here, which needs no
+    // runtime), read back through dxup_upscaler_dump.txt and checked against
+    // the motion the scene really has: a camera turning in place over the
+    // floor and pillars, and an object fixed to the camera (a weapon, its own
+    // constant buffer), which does not move on the screen at all. See
+    // runUpscalerMotionChild.
+    // How close DXUP's own anti-aliasing (d3d11.upscaler = dxup with
+    // upscalerInject) comes to a 16-times supersampled picture of a still
+    // scene with fine detail, against the same scene drawn once (aliased):
+    // the jittered frames must add up to the supersampled one. The reference
+    // and the aliased picture come from a child without the upscaler. With
+    // DXUP_UPSCALER_QUALITY_KINDS=fsr,xess,dlss the other upscalers are
+    // measured too (their runtimes in dxup_upscalers). See runUpscalerImageChild.
+    bool testUpscalerImageQuality(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char temp[MAX_PATH] = {};
+      GetTempPathA(MAX_PATH, temp);
+      const std::string reference = std::string(temp) + "dxup_quality_reference.bin";
+      const std::string aliased = std::string(temp) + "dxup_quality_aliased.bin";
+      const std::string upscaled = std::string(temp) + "dxup_quality_upscaled.bin";
+      auto load = [](const std::string& path, std::vector<float>& out) {
+        out.clear();
+        FILE* file = std::fopen(path.c_str(), "rb");
+        if (!file)
+          return false;
+        out.resize(256 * 256 * 3);
+        const bool ok = std::fread(out.data(), 4, out.size(), file) == out.size();
+        std::fclose(file);
+        DeleteFileA(path.c_str());
+        return ok;
+      };
+      auto psnr = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double sum = 0.0;
+        for (size_t i = 0; i < a.size(); i++) {
+          const double d = (std::min)(1.0, (std::max)(0.0, double(a[i]))) - (std::min)(1.0, (std::max)(0.0, double(b[i])));
+          sum += d * d;
+        }
+        const double mse = sum / double(a.size());
+        return mse > 0.0 ? 10.0 * std::log10(1.0 / mse) : 99.0;
+      };
+      std::vector<float> ref, alias, up;
+      if (!runChildWithConfig("", ("--upscaler-image-child reference \"" + reference + "\" \"" + aliased + "\"").c_str(), error))
+        return false;
+      if (!load(reference, ref) || !load(aliased, alias)) {
+        error = "the reference child wrote no pictures";
+        return false;
+      }
+      const double aliasedPsnr = psnr(alias, ref);
+      std::string kinds = "dxup";
+      char extra[128] = {};
+      if (GetEnvironmentVariableA("DXUP_UPSCALER_QUALITY_KINDS", extra, sizeof(extra)))
+        kinds += std::string(",") + extra;
+      bool passed = true;
+      for (size_t at = 0; at < kinds.size();) {
+        const size_t comma = kinds.find(',', at);
+        const std::string kind = kinds.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        at = comma == std::string::npos ? kinds.size() : comma + 1;
+        const std::string config = "d3d11.upscaler = " + kind + "\nd3d11.upscalerInject = true\n";
+        if (!runChildWithConfig(config.c_str(), ("--upscaler-image-child upscaled \"" + upscaled + "\"").c_str(), error))
+          return false;
+        if (!load(upscaled, up)) {
+          error = kind + ": the child wrote no picture";
+          return false;
+        }
+        const double upscaledPsnr = psnr(up, ref);
+        std::printf("upscaler image %s: %.2f dB against the supersampled picture (aliased %.2f dB)\n", kind.c_str(),
+          upscaledPsnr, aliasedPsnr);
+        // DXUP's own must clearly beat the aliased picture.
+        if (kind == "dxup" && upscaledPsnr < aliasedPsnr + 4.0) {
+          error = "DXUP's upscaler gained too little over the aliased picture";
+          passed = false;
+        }
+      }
+      return passed;
+    }
+
+    bool testUpscalerMotionObjects(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child", error);
+    }
+
     // dxup.conf dxgi.frameGeneration = fsr with DXUP's own TAA (the turning
     // camera of upscaler_inject_detect at 320x320: OptiScaler takes swap
     // chains of 200 pixels or less for overlays): the swap chain comes from
@@ -11445,15 +11534,17 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
     // d3d11.upscaler replaces a TAA pass that d3d11.upscalerShader names by
     // its hash with DLSS, FSR or XeSS: the upscaled scene color comes out
     // instead of the pass's magenta (see runUpscalerChild). Kinds without
-    // their runtime in dxup_upscalers next to the test keep the pass.
+    // their runtime in dxup_upscalers next to the test keep the pass; DXUP's
+    // own needs none.
     bool testUpscalerReplace(std::string& error) {
       ComPtr<ID3DBlob> blob;
       if (!m_compiler.compile(kUpscalerTaaCs, "main", "cs_5_0", blob, error))
         return false;
       const uint64_t hash = dxupBytecodeHash(blob->GetBufferPointer(), blob->GetBufferSize());
-      for (const char* kind : { "fsr", "xess", "dlss" }) {
-        char config[160];
-        sprintf_s(config, "d3d11.upscaler = %s\nd3d11.upscalerShader = %016llx\n", kind,
+      for (const char* kind : { "dxup", "fsr", "xess", "dlss" }) {
+        char config[200];
+        // With sharpening: DXUP's and FSR's own, RCAS after DLSS and XeSS.
+        sprintf_s(config, "d3d11.upscaler = %s\nd3d11.upscalerShader = %016llx\nd3d11.upscalerSharpness = 0.5\n", kind,
           static_cast<unsigned long long>(hash));
         const std::string argument = std::string("--upscaler-child ") + kind;
         if (!runChildWithConfig(config, argument.c_str(), error)) {
@@ -25620,7 +25711,8 @@ namespace {
     if (SUCCEEDED(device.As(&dxgiDevice)) && SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf()))
      && SUCCEEDED(adapter->GetDesc(&adapterDesc)))
       nvidia = adapterDesc.VendorId == 0x10DE;
-    const bool expectUpscaled = runsOnDxup() && runtimePresent && (!dlss || nvidia);
+    const bool internal = std::strcmp(kind, "dxup") == 0;
+    const bool expectUpscaled = runsOnDxup() && (runtimePresent || internal) && (!dlss || nvidia);
 
     constexpr UINT renderSize = 256, outputSize = 384;
     const float sceneColor[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
@@ -25753,6 +25845,40 @@ namespace {
         return code;
       }
     }
+  }
+}
+
+namespace {
+  // The inverse of a 4x4 matrix (row-major); false when it has none.
+  bool invert4x4(const float* m, float* out) {
+    double a[4][8];
+    for (int r = 0; r < 4; r++)
+      for (int c = 0; c < 8; c++)
+        a[r][c] = c < 4 ? m[r * 4 + c] : (c - 4 == r ? 1.0 : 0.0);
+    for (int col = 0; col < 4; col++) {
+      int pivot = col;
+      for (int r = col + 1; r < 4; r++)
+        if (std::fabs(a[r][col]) > std::fabs(a[pivot][col]))
+          pivot = r;
+      if (std::fabs(a[pivot][col]) < 1e-12)
+        return false;
+      for (int c = 0; c < 8; c++)
+        std::swap(a[col][c], a[pivot][c]);
+      const double inv = 1.0 / a[col][col];
+      for (int c = 0; c < 8; c++)
+        a[col][c] *= inv;
+      for (int r = 0; r < 4; r++) {
+        if (r == col)
+          continue;
+        const double f = a[r][col];
+        for (int c = 0; c < 8; c++)
+          a[r][c] -= f * a[col][c];
+      }
+    }
+    for (int r = 0; r < 4; r++)
+      for (int c = 0; c < 4; c++)
+        out[r * 4 + c] = float(a[r][c + 4]);
+    return true;
   }
 }
 
@@ -25956,6 +26082,559 @@ void main(uint2 id : SV_DispatchThreadID) {
 }
 
 namespace {
+  // See testUpscalerImageQuality. "reference": the still scene supersampled
+  // 16 times (viewport offsets of a 4x4 grid, averaged) and drawn once,
+  // written as floats (RGB, 256x256) to the two paths; "upscaled": the scene
+  // after 240 frames (DXUP's upscaler accumulating the jittered frames),
+  // written to the path. Returns 0 or the failed step.
+  int runUpscalerImageChild(const char* mode, const char* path, const char* aliasedPath) {
+    constexpr UINT size = 256;
+    const bool reference = std::strcmp(mode, "reference") == 0;
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestUpscalerImage";
+    RegisterClassA(&windowClass);
+    HWND window = CreateWindowExA(0, windowClass.lpszClassName, "upscaler image", WS_OVERLAPPEDWINDOW,
+      CW_USEDEFAULT, CW_USEDEFAULT, 400, 400, nullptr, nullptr, windowClass.hInstance, nullptr);
+    if (!window)
+      return 2;
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = size;
+    scDesc.BufferDesc.Height = size;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGISwapChain> swapChain;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 3;
+    // Thin pillars and fine stripes on the floor: what aliases.
+    static const char* kVs = R"(
+cbuffer Camera : register(b0) { row_major float4x4 viewProj; };
+struct Out { float4 position : SV_Position; float3 world : TEXCOORD0; };
+Out main(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+  static const float2 floorCorners[6] = { float2(-25, -25), float2(-25, 25), float2(25, 25), float2(-25, -25), float2(25, 25), float2(25, -25) };
+  static const float3 cube[8] = { float3(-0.15, 0, -0.15), float3(0.15, 0, -0.15), float3(0.15, 0, 0.15), float3(-0.15, 0, 0.15),
+                                  float3(-0.15, 5, -0.15), float3(0.15, 5, -0.15), float3(0.15, 5, 0.15), float3(-0.15, 5, 0.15) };
+  static const uint faces[24] = { 0, 1, 5, 4,  1, 2, 6, 5,  2, 3, 7, 6,  3, 0, 4, 7,  4, 5, 6, 7,  1, 0, 3, 2 };
+  static const uint quad[6] = { 0, 1, 2, 0, 2, 3 };
+  float3 world;
+  if (instance == 0) {
+    float2 c = floorCorners[min(id, 5u)];
+    world = float3(c.x, 0.0f, c.y);
+  } else {
+    float angle = float(instance) * 0.41f;
+    float3 center = float3(sin(angle), 0.0f, cos(angle)) * (4.0f + float(instance % 5) * 2.5f);
+    world = center + cube[faces[(id / 6) * 4 + quad[id % 6]]];
+  }
+  Out o;
+  o.world = world;
+  o.position = mul(float4(world, 1.0f), viewProj);
+  return o;
+}
+)";
+    static const char* kPs = R"(
+float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target {
+  const float stripes = step(0.5f, frac(world.x * 1.7f + world.z * 0.4f));
+  const float a = 0.25f + 0.6f * stripes;
+  return float4(a, 0.4f + 0.3f * sin(world.y * 3.0f), 1.0f - a * 0.7f, 1.0f);
+}
+)";
+    static const char* kCopyVs = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+)";
+    static const char* kCopyPs = R"(
+Texture2D<float4> scene : register(t0);
+float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(position.xy, 0)); }
+)";
+    ShaderCompiler compiler;
+    std::string error;
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3D11VertexShader> vs, copyVs;
+    ComPtr<ID3D11PixelShader> ps, copyPs;
+    if (!compiler.compile(kVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, vs.GetAddressOf()))
+     || !compiler.compile(kPs, "main", "ps_5_0", blob, error)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, ps.GetAddressOf()))
+     || !compiler.compile(kCopyVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, copyVs.GetAddressOf()))
+     || !compiler.compile(kCopyPs, "main", "ps_5_0", blob, error)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, copyPs.GetAddressOf())))
+      return 4;
+    D3D11_TEXTURE2D_DESC desc = { size, size, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT,
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    ComPtr<ID3D11Texture2D> scene, depth, backBuffer, staging;
+    ComPtr<ID3D11RenderTargetView> sceneRtv, backRtv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, scene.GetAddressOf()))
+     || FAILED(device->CreateRenderTargetView(scene.Get(), nullptr, sceneRtv.GetAddressOf()))
+     || FAILED(device->CreateShaderResourceView(scene.Get(), nullptr, sceneSrv.GetAddressOf())))
+      return 5;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
+      return 5;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags = 0;
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, depth.GetAddressOf()))
+     || FAILED(device->CreateDepthStencilView(depth.Get(), nullptr, dsv.GetAddressOf()))
+     || FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))
+     || FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, backRtv.GetAddressOf())))
+      return 6;
+    // The camera written every frame, as games do (the same values: it stands still).
+    D3D11_BUFFER_DESC cbDesc = { 64, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+    // A still camera at height 2.5 looking down over the floor.
+    auto multiply = [](const float* a, const float* b, float* out) {
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+          out[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c];
+    };
+    const float nearPlane = 0.5f, farPlane = 200.0f, focal = 1.0f / std::tan(0.6f);
+    const float proj[16] = { focal, 0, 0, 0, 0, focal, 0, 0, 0, 0, farPlane / (farPlane - nearPlane), 1,
+                             0, 0, -nearPlane * farPlane / (farPlane - nearPlane), 0 };
+    const float yaw = 0.3f, pitch = 0.35f;
+    const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+    const float right[3] = { cy, 0.0f, -sy };
+    const float forward[3] = { sy * cp, -sp, cy * cp };
+    const float up[3] = { forward[1] * right[2] - forward[2] * right[1], forward[2] * right[0] - forward[0] * right[2],
+                          forward[0] * right[1] - forward[1] * right[0] };
+    const float eye[3] = { 0.0f, 2.5f, -3.0f };
+    auto dot3 = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const float view[16] = { right[0], up[0], forward[0], 0, right[1], up[1], forward[1], 0,
+                             right[2], up[2], forward[2], 0, -dot3(eye, right), -dot3(eye, up), -dot3(eye, forward), 1 };
+    float viewProj[16];
+    multiply(view, proj, viewProj);
+    ComPtr<ID3D11Buffer> camera;
+    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, camera.GetAddressOf())))
+      return 7;
+    auto drawScene = [&](float offsetX, float offsetY) {
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (SUCCEEDED(context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, viewProj, 64);
+        context->Unmap(camera.Get(), 0);
+      }
+      const float clear[4] = { 0.2f, 0.3f, 0.5f, 1.0f };
+      context->ClearRenderTargetView(sceneRtv.Get(), clear);
+      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+      const D3D11_VIEWPORT viewport = { offsetX, offsetY, float(size), float(size), 0.0f, 1.0f };
+      context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
+      context->RSSetViewports(1, &viewport);
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      context->VSSetShader(vs.Get(), nullptr, 0);
+      context->VSSetConstantBuffers(0, 1, camera.GetAddressOf());
+      context->PSSetShader(ps.Get(), nullptr, 0);
+      for (int i = 0; i < 12; i++)
+        context->DrawInstanced(36, 17, 0, 0);
+    };
+    auto present = [&]() {
+      const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+      context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
+      context->RSSetViewports(1, &viewport);
+      context->VSSetShader(copyVs.Get(), nullptr, 0);
+      context->PSSetShader(copyPs.Get(), nullptr, 0);
+      context->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
+      context->Draw(3, 0);
+      ID3D11ShaderResourceView* noSrv = nullptr;
+      context->PSSetShaderResources(0, 1, &noSrv);
+      swapChain->Present(0, 0);
+    };
+    auto halfToFloat = [](uint16_t h) {
+      const uint32_t exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
+      const float value = exponent ? std::ldexp(float(mantissa + 1024), int(exponent) - 25)
+                                   : std::ldexp(float(mantissa), -24);
+      return (h & 0x8000) ? -value : value;
+    };
+    auto readScene = [&](std::vector<float>& out, bool add) {
+      context->CopyResource(staging.Get(), scene.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        return false;
+      out.resize(size_t(size) * size * 3);
+      for (UINT y = 0; y < size; y++) {
+        const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+        for (UINT x = 0; x < size; x++)
+          for (int c = 0; c < 3; c++) {
+            const float v = halfToFloat(row[x * 4 + c]);
+            float& o = out[(size_t(y) * size + x) * 3 + c];
+            o = add ? o + v : v;
+          }
+      }
+      context->Unmap(staging.Get(), 0);
+      return true;
+    };
+    auto write = [&](const char* target, const std::vector<float>& data) {
+      FILE* file = std::fopen(target, "wb");
+      if (!file)
+        return false;
+      const bool ok = std::fwrite(data.data(), 4, data.size(), file) == data.size();
+      std::fclose(file);
+      return ok;
+    };
+    std::vector<float> picture;
+    if (reference) {
+      drawScene(0.0f, 0.0f);
+      if (!readScene(picture, false) || !aliasedPath || !write(aliasedPath, picture))
+        return 8;
+      std::vector<float> sum(size_t(size) * size * 3, 0.0f);
+      for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+          drawScene((float(sx) + 0.5f) / 4.0f - 0.5f, (float(sy) + 0.5f) / 4.0f - 0.5f);
+          if (!readScene(sum, true))
+            return 9;
+        }
+      for (float& v : sum)
+        v /= 16.0f;
+      return write(path, sum) ? 0 : 10;
+    }
+    for (uint32_t frame = 0; frame < 240; frame++) {
+      drawScene(0.0f, 0.0f);
+      present();
+    }
+    // The scene as the upscaler left it (it writes back into the scene).
+    drawScene(0.0f, 0.0f);
+    present();
+    if (!readScene(picture, false))
+      return 11;
+    swapChain.Reset();
+    context->ClearState();
+    context->Flush();
+    DestroyWindow(window);
+    return write(path, picture) ? 0 : 12;
+  }
+
+  // See testUpscalerMotionObjects. Returns 0 or the failed check. Prints the
+  // mean motion error on the scene and on the camera-fixed object.
+  int runUpscalerMotionChild() {
+    char dllPath[MAX_PATH] = {};
+    HMODULE module = GetModuleHandleA("d3d11.dll");
+    if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
+      return 2;
+    std::string dir = dllPath;
+    dir.resize(dir.find_last_of("\\/") + 1);
+    const std::string marker = dir + "dxup_upscaler_dump.txt", dumpPath = dir + "dxup_upscaler_dump.bin";
+    const std::string profilePath = dir + "dxup_upscaler_inject.txt";
+    DeleteFileA(dumpPath.c_str());
+    DeleteFileA(profilePath.c_str());
+    // The 40th upscaled frame (DXUP reads the marker when it upscales first).
+    if (FILE* file = std::fopen(marker.c_str(), "w")) {
+      std::fputs("40\n", file);
+      std::fclose(file);
+    }
+    struct Cleanup {
+      std::string a, b;
+      ~Cleanup() { DeleteFileA(a.c_str()); DeleteFileA(b.c_str()); }
+    } cleanup{ marker, profilePath };
+
+    constexpr UINT size = 256;
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestUpscalerMotion";
+    RegisterClassA(&windowClass);
+    HWND window = CreateWindowExA(0, windowClass.lpszClassName, "upscaler motion", WS_OVERLAPPEDWINDOW,
+      CW_USEDEFAULT, CW_USEDEFAULT, 400, 400, nullptr, nullptr, windowClass.hInstance, nullptr);
+    if (!window)
+      return 3;
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = size;
+    scDesc.BufferDesc.Height = size;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGISwapChain> swapChain;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 4;
+    // The scene: floor and pillars (instance 0 the floor) through the
+    // camera's ViewProj in b0; the weapon: a quad in view space through the
+    // projection alone in b1.
+    static const char* kSceneVs = R"(
+cbuffer Camera : register(b0) { row_major float4x4 viewProj; };
+struct Out { float4 position : SV_Position; float3 world : TEXCOORD0; };
+Out main(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+  static const float2 floorCorners[6] = { float2(-25, -25), float2(-25, 25), float2(25, 25), float2(-25, -25), float2(25, 25), float2(25, -25) };
+  static const float3 cube[8] = { float3(-1, 0, -1), float3(1, 0, -1), float3(1, 0, 1), float3(-1, 0, 1),
+                                  float3(-1, 6, -1), float3(1, 6, -1), float3(1, 6, 1), float3(-1, 6, 1) };
+  static const uint faces[24] = { 0, 1, 5, 4,  1, 2, 6, 5,  2, 3, 7, 6,  3, 0, 4, 7,  4, 5, 6, 7,  1, 0, 3, 2 };
+  static const uint quad[6] = { 0, 1, 2, 0, 2, 3 };
+  float3 world;
+  if (instance == 0) {
+    float2 c = floorCorners[min(id, 5u)];
+    world = float3(c.x, 0.0f, c.y);
+  } else {
+    float angle = float(instance) * 0.785f;
+    float3 center = float3(sin(angle), 0.0f, cos(angle)) * (6.0f + float(instance % 3) * 3.0f);
+    world = center + cube[faces[(id / 6) * 4 + quad[id % 6]]];
+  }
+  Out o;
+  o.world = world;
+  o.position = mul(float4(world, 1.0f), viewProj);
+  return o;
+}
+)";
+    static const char* kWeaponVs = R"(
+cbuffer Weapon : register(b1) { row_major float4x4 proj; float4 rect; };
+struct Out { float4 position : SV_Position; float3 world : TEXCOORD0; };
+Out main(uint id : SV_VertexID) {
+  static const float2 corners[6] = { float2(0, 0), float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 1), float2(1, 0) };
+  const float2 c = corners[id];
+  const float3 viewPos = float3(lerp(rect.x, rect.z, c.x), lerp(rect.y, rect.w, c.y), 2.0f);
+  Out o;
+  o.world = float3(c * 8.0f, 0.0f);
+  o.position = mul(float4(viewPos, 1.0f), proj);
+  return o;
+}
+)";
+    static const char* kScenePs = R"(
+float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target {
+  float a = 0.5f + 0.5f * sin(world.x * 0.9f + world.y * 0.7f) * sin(world.z * 1.1f);
+  float b = 0.5f + 0.5f * sin(world.x * 0.37f + world.z * 0.61f + world.y * 0.9f);
+  return float4(a, b, 1.0f - a * 0.5f, 1.0f);
+}
+)";
+    ShaderCompiler compiler;
+    std::string error;
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3D11VertexShader> sceneVs, weaponVs;
+    ComPtr<ID3D11PixelShader> scenePs;
+    if (!compiler.compile(kSceneVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, sceneVs.GetAddressOf()))
+     || !compiler.compile(kWeaponVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, weaponVs.GetAddressOf()))
+     || !compiler.compile(kScenePs, "main", "ps_5_0", blob, error)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, scenePs.GetAddressOf()))) {
+      std::printf("%s\n", error.c_str());
+      return 5;
+    }
+    D3D11_TEXTURE2D_DESC desc = { size, size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    ComPtr<ID3D11Texture2D> scene, depth, backBuffer;
+    ComPtr<ID3D11RenderTargetView> sceneRtv, backRtv;
+    ComPtr<ID3D11ShaderResourceView> sceneSrv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, scene.GetAddressOf()))
+     || FAILED(device->CreateRenderTargetView(scene.Get(), nullptr, sceneRtv.GetAddressOf()))
+     || FAILED(device->CreateShaderResourceView(scene.Get(), nullptr, sceneSrv.GetAddressOf())))
+      return 6;
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, depth.GetAddressOf()))
+     || FAILED(device->CreateDepthStencilView(depth.Get(), nullptr, dsv.GetAddressOf()))
+     || FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))
+     || FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, backRtv.GetAddressOf())))
+      return 7;
+    static const char* kCopyVs = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+  float2 uv = float2((id << 1) & 2, id & 2);
+  return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+)";
+    static const char* kCopyPs = R"(
+Texture2D<float4> scene : register(t0);
+float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(position.xy, 0)); }
+)";
+    ComPtr<ID3D11VertexShader> copyVs;
+    ComPtr<ID3D11PixelShader> copyPs;
+    if (!compiler.compile(kCopyVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, copyVs.GetAddressOf()))
+     || !compiler.compile(kCopyPs, "main", "ps_5_0", blob, error)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, copyPs.GetAddressOf())))
+      return 8;
+    D3D11_BUFFER_DESC cbDesc = { 64, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+    ComPtr<ID3D11Buffer> camera, weapon;
+    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, camera.GetAddressOf())))
+      return 9;
+    cbDesc.ByteWidth = 80;
+    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, weapon.GetAddressOf())))
+      return 9;
+
+    auto multiply = [](const float* a, const float* b, float* out) {
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+          out[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c];
+    };
+    const float nearPlane = 0.5f, farPlane = 200.0f, focal = 1.0f / std::tan(0.6f);
+    const float proj[16] = { focal, 0, 0, 0, 0, focal, 0, 0, 0, 0, farPlane / (farPlane - nearPlane), 1,
+                             0, 0, -nearPlane * farPlane / (farPlane - nearPlane), 0 };
+    // A camera at height 3 turning in place at a constant rate: the motion
+    // on the screen is the same in every frame.
+    constexpr float kTurn = 0.02f;
+    auto viewProjAt = [&](float frame, float* viewProj) {
+      const float yaw = kTurn * frame, pitch = 0.45f;
+      const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+      const float right[3] = { cy, 0.0f, -sy };
+      const float forward[3] = { sy * cp, -sp, cy * cp };
+      const float up[3] = { forward[1] * right[2] - forward[2] * right[1], forward[2] * right[0] - forward[0] * right[2],
+                            forward[0] * right[1] - forward[1] * right[0] };
+      const float eye[3] = { 0.0f, 3.0f, 0.0f };
+      auto dot3 = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+      const float view[16] = { right[0], up[0], forward[0], 0, right[1], up[1], forward[1], 0,
+                               right[2], up[2], forward[2], 0, -dot3(eye, right), -dot3(eye, up), -dot3(eye, forward), 1 };
+      multiply(view, proj, viewProj);
+    };
+    // The weapon in view space (x right, y up, at z = 2).
+    const float weaponRect[4] = { 0.25f, -0.95f, 0.85f, -0.35f };
+    D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+    bool dumped = false;
+    for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
+      float viewProj[16];
+      viewProjAt(float(frame), viewProj);
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+      std::memcpy(mapped.pData, viewProj, 64);
+      context->Unmap(camera.Get(), 0);
+      context->Map(weapon.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+      std::memcpy(mapped.pData, proj, 64);
+      std::memcpy(static_cast<uint8_t*>(mapped.pData) + 64, weaponRect, 16);
+      context->Unmap(weapon.Get(), 0);
+      const float sky[4] = { 0.2f, 0.3f, 0.5f, 1.0f };
+      context->ClearRenderTargetView(sceneRtv.Get(), sky);
+      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+      context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
+      context->RSSetViewports(1, &viewport);
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      context->PSSetShader(scenePs.Get(), nullptr, 0);
+      context->VSSetShader(sceneVs.Get(), nullptr, 0);
+      context->VSSetConstantBuffers(0, 1, camera.GetAddressOf());
+      for (int i = 0; i < 12; i++)
+        context->DrawInstanced(36, 9, 0, 0);
+      context->VSSetShader(weaponVs.Get(), nullptr, 0);
+      context->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
+      context->Draw(6, 0);
+      // Post-processing: the scene onto the back buffer.
+      context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
+      context->VSSetShader(copyVs.Get(), nullptr, 0);
+      context->PSSetShader(copyPs.Get(), nullptr, 0);
+      context->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
+      context->Draw(3, 0);
+      ID3D11ShaderResourceView* noSrv = nullptr;
+      context->PSSetShaderResources(0, 1, &noSrv);
+      swapChain->Present(0, 0);
+      if ((frame & 15) == 0)
+        dumped = GetFileAttributesA(dumpPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    swapChain.Reset();
+    context->ClearState();
+    context->Flush();
+    DestroyWindow(window);
+    // Give the worker a moment to finish writing.
+    Sleep(200);
+    FILE* file = std::fopen(dumpPath.c_str(), "rb");
+    if (!file) {
+      std::printf("upscaler motion: no dxup_upscaler_dump.bin (DXUP did not upscale)\n");
+      return 20;
+    }
+    uint32_t header[4] = {};
+    uint64_t dumpFrame = 0;
+    float jitter[2] = {};
+    std::vector<uint16_t> motion;
+    std::vector<float> depthValues;
+    bool readOk = std::fread(header, sizeof(header), 1, file) == 1 && std::fread(&dumpFrame, sizeof(dumpFrame), 1, file) == 1
+      && std::fread(jitter, sizeof(jitter), 1, file) == 1 && header[0] == 0x44555844u && header[1] == 1u
+      && header[2] == size && header[3] == size;
+    if (readOk) {
+      motion.resize(size_t(size) * size * 2);
+      depthValues.resize(size_t(size) * size);
+      readOk = std::fread(motion.data(), 2, motion.size(), file) == motion.size()
+            && std::fread(depthValues.data(), 4, depthValues.size(), file) == depthValues.size();
+    }
+    std::fclose(file);
+    DeleteFileA(dumpPath.c_str());
+    if (!readOk)
+      return 21;
+    auto halfToFloat = [](uint16_t h) {
+      const uint32_t exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
+      const float value = exponent ? std::ldexp(float(mantissa + 1024), int(exponent) - 25)
+                                   : std::ldexp(float(mantissa), -24);
+      return (h & 0x8000) ? -value : value;
+    };
+    // The real motion: for the scene, where the camera of the frame before
+    // saw each pixel's point (the same for every frame, the camera turns in
+    // place); for the weapon none.
+    float current[16], previous[16], inverse[16];
+    viewProjAt(100.0f, current);
+    viewProjAt(99.0f, previous);
+    if (!invert4x4(current, inverse))
+      return 22;
+    // The weapon's pixels, two pixels inside its edges.
+    const float weaponLeft = (weaponRect[0] * focal / 2.0f * 0.5f + 0.5f) * size + 2.0f;
+    const float weaponRight = (weaponRect[2] * focal / 2.0f * 0.5f + 0.5f) * size - 2.0f;
+    const float weaponTop = (0.5f - weaponRect[3] * focal / 2.0f * 0.5f) * size + 2.0f;
+    const float weaponBottom = (0.5f - weaponRect[1] * focal / 2.0f * 0.5f) * size - 2.0f;
+    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0;
+    uint32_t sceneCount = 0, weaponCount = 0;
+    for (uint32_t y = 2; y + 2 < size; y++) {
+      for (uint32_t x = 2; x + 2 < size; x++) {
+        const size_t i = size_t(y) * size + x;
+        const float mx = halfToFloat(motion[i * 2]), my = halfToFloat(motion[i * 2 + 1]);
+        const float px = float(x) + 0.5f, py = float(y) + 0.5f;
+        const bool inWeapon = px >= weaponLeft && px <= weaponRight && py >= weaponTop && py <= weaponBottom;
+        const bool nearWeapon = px >= weaponLeft - 6.0f && px <= weaponRight + 6.0f && py >= weaponTop - 6.0f
+                             && py <= weaponBottom + 6.0f;
+        if (inWeapon) {
+          weaponError += std::sqrt(double(mx) * mx + double(my) * my);
+          weaponCount++;
+          continue;
+        }
+        if (nearWeapon)
+          continue;
+        const float ndc[4] = { px / size * 2.0f - 1.0f, 1.0f - py / size * 2.0f, depthValues[i], 1.0f };
+        float world[4] = {}, before[4] = {};
+        for (int c = 0; c < 4; c++)
+          for (int r = 0; r < 4; r++)
+            world[c] += ndc[r] * inverse[r * 4 + c];
+        for (int c = 0; c < 4; c++)
+          for (int r = 0; r < 4; r++)
+            before[c] += world[r] * previous[r * 4 + c];
+        if (before[3] <= 1e-6f)
+          continue;
+        const float bx = (before[0] / before[3] * 0.5f + 0.5f) * size;
+        const float by = (0.5f - before[1] / before[3] * 0.5f) * size;
+        const float ex = bx - px, ey = by - py;
+        sceneError += std::sqrt(double(mx - ex) * (mx - ex) + double(my - ey) * (my - ey));
+        sceneMotion += std::sqrt(double(ex) * ex + double(ey) * ey);
+        sceneCount++;
+      }
+    }
+    if (!sceneCount || !weaponCount)
+      return 23;
+    sceneError /= sceneCount;
+    weaponError /= weaponCount;
+    sceneMotion /= sceneCount;
+    std::printf("upscaler motion: frame %llu, scene %.3f px error (motion %.2f px), camera-fixed object %.3f px error\n",
+      static_cast<unsigned long long>(dumpFrame), sceneError, sceneMotion, weaponError);
+    if (sceneError > 0.1)
+      return 24;
+    // Stage 1 (vertex shader replay) makes this exact; until then the
+    // object gets the camera's motion.
+    if (std::getenv("DXUP_EXPECT_OBJECT_MOTION") && weaponError > 0.1)
+      return 25;
+    return 0;
+  }
+
   // See testUpscalerInjectDetect. Returns 0 or the failed check.
   int runUpscalerInjectChild(UINT size = 128, bool hud = false) {
     const bool dxup = runsOnDxup();
@@ -28260,6 +28939,10 @@ int main(int argc, char** argv) {
     return runOverridesChild();
   if (argc > 1 && std::strcmp(argv[1], "--async-shaders-child") == 0)
     return runAsyncShadersChild();
+  if (argc > 3 && std::strcmp(argv[1], "--upscaler-image-child") == 0)
+    return runUpscalerImageChild(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
+  if (argc > 1 && std::strcmp(argv[1], "--upscaler-motion-child") == 0)
+    return runUpscalerMotionChild();
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-inject-child") == 0)
     return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u, argc > 3 && std::strcmp(argv[3], "hud") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)

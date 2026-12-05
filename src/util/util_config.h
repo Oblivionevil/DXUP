@@ -29,6 +29,8 @@ namespace dxup {
   //   d3d11.asyncShaders = true      compile shaders (pipelines) on background
   //                                  threads; draws skip while theirs compile
   //   d3d11.upscaler = dlss          replace the game's temporal anti-aliasing
+  //                                  (dlss, fsr, xess, or dxup: DXUP's own, which
+  //                                  needs no runtime and runs in 32-bit games)
   //                                  with DLSS, FSR or XeSS (dlss, fsr, xess,
   //                                  off); games DXUP knows the pass of
   //   d3d11.upscalerSharpness = 0.3  FSR's sharpening (0 turns it off)

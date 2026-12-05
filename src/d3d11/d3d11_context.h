@@ -6,6 +6,7 @@
 #include <d3d11_1.h>
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -1992,6 +1993,11 @@ namespace dxup {
       if (!m_injectTaa) {
         m_injectTaa = std::make_unique<InjectTaa>();
         logMessage(LogLevel::Warn, "upscalerInject: looking for the scene");
+        // d3d11.upscalerQuality: the render size's share of the output, and
+        // as many jitter phases as cover each output pixel.
+        static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+        const float ratio = kRatios[(std::min)(m_overrides.upscalerQuality, 4u)];
+        m_injectTaa->setJitterPhases(uint32_t(8.0f * ratio * ratio + 0.5f));
       }
       if (m_injectTaa->state() == InjectTaa::State::Failed) {
         if (m_injectViewportJittered)
@@ -2326,6 +2332,10 @@ namespace dxup {
       request.hdr = colorFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || colorFormat == DXGI_FORMAT_R11G11B10_FLOAT
                  || colorFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
       request.depthInverted = m_injectTaa->depthInverted();
+      // Until the camera tells: no far plane where depth is inverted (as
+      // engines with inverted depth make it), one where it is not.
+      const int infiniteKnown = m_injectTaa->depthInfinite()->load(std::memory_order_relaxed);
+      request.depthInfinite = infiniteKnown >= 0 ? infiniteKnown == 1 : request.depthInverted;
       request.reset = m_injectTaa->takeHistoryReset();
       // d3d11.upscalerQuality: the game renders smaller and the upscaler
       // takes the whole frame at Present (deferInjectedUpscale); here only
@@ -2388,7 +2398,8 @@ namespace dxup {
       }
       const taa_inject::Candidate camera = m_injectTaa->camera();
       auto ready = m_injectReady;
-      m_backendCtx->executeOnBackend([colorImage, request, cameras, frame, camera, ready, atPresent](IBackendContext* backend) mutable {
+      auto infinite = m_injectTaa->depthInfinite();
+      m_backendCtx->executeOnBackend([colorImage, request, cameras, frame, camera, ready, atPresent, infinite](IBackendContext* backend) mutable {
         std::vector<uint8_t> current, previous;
         if (!cameras->pair(camera.slot, frame, current, previous)
          || !taa_inject::clipToPrevClip(current, previous, camera.offset, camera.layout, request.clipRows)) {
@@ -2396,8 +2407,14 @@ namespace dxup {
           request.clipRows[0] = request.clipRows[5] = request.clipRows[10] = request.clipRows[15] = 1.0f;
         }
         // Near, far and field of view for the upscaler (and frame generation).
-        if (!current.empty())
-          taa_inject::cameraValues(current, camera.offset, camera.layout, request.cameraNear, request.cameraFar, request.cameraFovY);
+        if (!current.empty()
+         && taa_inject::cameraValues(current, camera.offset, camera.layout, request.cameraNear, request.cameraFar, request.cameraFovY)) {
+          int expected = -1;
+          if (infinite->compare_exchange_strong(expected, request.cameraFar >= FLT_MAX ? 1 : 0))
+            logMessage(LogLevel::Info, "upscalerInject: depth %s far plane (near %.3g, far %.3g)",
+              request.cameraFar >= FLT_MAX ? "without a" : "with a", double(request.cameraNear), double(request.cameraFar));
+          request.depthInfinite = infinite->load(std::memory_order_relaxed) == 1;
+        }
         auto* d3d12Backend = static_cast<d3d12::D3D12BackendContext*>(backend);
         if (atPresent)
           d3d12Backend->deferInjectedUpscale(request, ready);
@@ -2508,6 +2525,23 @@ namespace dxup {
       request.sharpness = liveFloat(LiveSetting::UpscalerSharpness, m_overrides.upscalerSharpness);
       request.velocityMode = velocityMode;
       request.velocityCandidate = velocityCandidate;
+      // The game's own: HDR by the color's format, the depth's direction by
+      // what the game clears it to (0 inverted; unknown: inverted, as Unreal
+      // Engine 4 makes it).
+      if (ID3D11View* colorView = srv(profile->colorSlot)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC colorDesc = {};
+        static_cast<ID3D11ShaderResourceView*>(colorView)->GetDesc(&colorDesc);
+        request.hdr = colorDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || colorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT
+                   || colorDesc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+      }
+      if (ID3D11View* depthView = srv(profile->depthSlot)) {
+        ComPtr<ID3D11Resource> depthResource;
+        depthView->GetResource(depthResource.GetAddressOf());
+        auto cleared = m_depthClears.find(depthResource.Get());
+        if (cleared != m_depthClears.end())
+          request.depthInverted = cleared->second < 0.5f;
+      }
+      request.depthInfinite = request.depthInverted;
       if (calibrating) {
         // The game's pass runs; its color and velocity are measured.
         DXGI_FORMAT colorFormat = DXGI_FORMAT_UNKNOWN;
@@ -3435,6 +3469,15 @@ namespace dxup {
       const UINT writtenPlanes = depthStencilWriteRange(pDepthStencilView).planes;
       ClearFlags &= ((writtenPlanes & 1u) ? D3D11_CLEAR_DEPTH : 0u) | ((writtenPlanes & 2u) ? D3D11_CLEAR_STENCIL : 0u);
       if (!ClearFlags) return;
+      // The depth a buffer is cleared to tells its direction (0: inverted),
+      // for upscalers that take a game's TAA inputs (d3d11.upscalerAuto).
+      if ((ClearFlags & D3D11_CLEAR_DEPTH) && m_overrides.upscaler && !m_isDeferred) {
+        if (ID3D11Resource* cleared = view->GetResourceRaw()) {
+          if (m_depthClears.size() > 64)
+            m_depthClears.clear();
+          m_depthClears[cleared] = Depth;
+        }
+      }
       if (m_device->diagTraceDraws.load(std::memory_order_relaxed)) {
         ComPtr<ID3D11Resource> resource;
         pDepthStencilView->GetResource(resource.GetAddressOf());
@@ -4610,6 +4653,9 @@ namespace dxup {
     uint64_t m_injectTraceCalls = 0;
     FILE*    m_injectTraceFile = nullptr;
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
+    // The depth each depth buffer was last cleared to (immediate context,
+    // with an upscaler): its direction (resources as identities only).
+    std::unordered_map<ID3D11Resource*, float> m_depthClears;
     uint64_t m_injectJitterFrame = 0;
     // The scissor rects last sent to the backend (see sendScissorRects).
     Rect     m_sentScissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};

@@ -3,6 +3,7 @@
 // libxess.dll loads from DXUP's folder at run time.
 
 #include "upscaler.h"
+#include "upscaler_sharpen.h"
 
 #if defined(_WIN32) && defined(DXUP_HAVE_XESS)
 
@@ -106,14 +107,18 @@ namespace dxup::upscale {
         params.pColorTexture = frame.color;
         params.pVelocityTexture = frame.motion;
         params.pDepthTexture = frame.depth;
-        params.pOutputTexture = frame.output;
+        // XeSS does not sharpen: RCAS after it.
+        params.pOutputTexture = m_sharpen.target(m_info.device, frame.output, frame.sharpness, m_info.settings.hdr);
         params.jitterOffsetX = frame.jitterX;
         params.jitterOffsetY = frame.jitterY;
         params.exposureScale = 1.0f;
         params.resetHistory = frame.reset ? 1u : 0u;
         params.inputWidth = frame.renderWidth;
         params.inputHeight = frame.renderHeight;
-        return m_execute(m_context, list, &params) == XESS_RESULT_SUCCESS;
+        if (m_execute(m_context, list, &params) != XESS_RESULT_SUCCESS)
+          return false;
+        m_sharpen.apply(list, frame.output, frame.sharpness);
+        return true;
       }
 
       Kind kind() const override { return Kind::Xess; }
@@ -124,6 +129,7 @@ namespace dxup::upscale {
       xess_context_handle_t  m_context = nullptr;
       PfnExecute             m_execute = nullptr;
       PfnDestroy             m_destroy = nullptr;
+      SharpenPass            m_sharpen;
     };
 
   }

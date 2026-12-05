@@ -121,6 +121,8 @@ namespace dxup::d3d12 {
     // Scene color with values above 1, depth 1 at the near plane.
     bool                hdr = true;
     bool                depthInverted = true;
+    // No far plane (its depth never reached): FSR and frame generation.
+    bool                depthInfinite = true;
     // Only set up the upscaler (its creation takes a while), nothing drawn.
     bool                prepareOnly = false;
     // The frames before do not lead up to this one: no history.
@@ -1367,6 +1369,22 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12Resource>      m_upscaleDepth;
     uint32_t                    m_upscaleTextureSize[2] = {};
     bool createUpscaleMotionPass();
+    // Diagnostics (dxup_upscaler_dump.txt next to the DLL, holding the
+    // upscaled frame to dump, 300 when empty): that frame's motion and depth
+    // as the upscaler gets them, read back and written to
+    // dxup_upscaler_dump.bin when the next frame is upscaled.
+    struct UpscaleDump {
+      bool     pending = false;
+      uint32_t width = 0, height = 0;
+      uint64_t frame = 0;
+      float    jitter[2] = {};
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2] = {};
+    };
+    UpscaleDump                 m_upscaleDump;
+    ComPtr<ID3D12Resource>      m_upscaleDumpReadback;
+    uint64_t                    m_upscaledFrames = 0;
+    void recordUpscaleDump(uint32_t renderWidth, uint32_t renderHeight, const float jitter[2]);
+    void writeUpscaleDump();
     // calibrateVelocity: the previous frame's color, a ring of result slots
     // (cleared from zeros, copied to readback memory) and their fences.
     ComPtr<ID3D12RootSignature> m_velocityCalRootSignature;

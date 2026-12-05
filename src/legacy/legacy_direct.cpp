@@ -3025,6 +3025,7 @@ namespace dxup::legacy {
       request.hdr = colorFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || colorFormat == DXGI_FORMAT_R11G11B10_FLOAT
                  || colorFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
       request.depthInverted = m_injectTaa->depthInverted();
+      request.depthInfinite = request.depthInverted;
       request.reset = m_injectTaa->takeHistoryReset();
       if (m_injectTaa->stillUpscaling()) {
         // The camera stands still: no motion. Every eighth frame the image is

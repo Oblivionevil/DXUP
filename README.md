@@ -149,6 +149,16 @@ the frame before the game's first blended draw into its back buffer as the
 frame without its interface and hands it to frame generation, which keeps
 the interface out of the generated frames.
 
+`d3d11.upscaler = dxup` is DXUP's own temporal upscaler: no extra files,
+any GPU, and the only one in 32-bit games (NVIDIA's, AMD's and Intel's
+runtimes are 64-bit only). It accumulates the jittered frames along the
+motion vectors, keeps the history to the colours around each pixel and drops
+it where something else was before; `d3d11.upscalerSharpness` adds AMD's RCAS,
+as it does after DLSS and XeSS, which no longer sharpen themselves. With
+`dxup_upscaler_dump.txt` next to the DLLs (holding a frame number, 300 when
+empty) DXUP writes that upscaled frame's motion vectors and depth to
+`dxup_upscaler_dump.bin`.
+
 With `d3d11.upscalerInject`, `d3d11.upscalerQuality = quality|balanced|
 performance|ultra` makes the game render smaller (FidelityFX's size for the
 mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at

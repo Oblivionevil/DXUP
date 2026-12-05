@@ -560,7 +560,8 @@ namespace dxup {
     overrides.asyncShaders = config.getBool("d3d11.asyncShaders", false);
     overrides.shaderPrecompile = config.getBool("d3d11.shaderPrecompile", true);
     const std::string upscaler = config.getString("d3d11.upscaler", "off");
-    overrides.upscaler = upscaler == "dlss" ? 1u : upscaler == "fsr" ? 2u : upscaler == "xess" ? 3u : 0u;
+    overrides.upscaler = upscaler == "dlss" ? 1u : upscaler == "fsr" ? 2u : upscaler == "xess" ? 3u
+      : upscaler == "dxup" ? 4u : 0u;
     overrides.upscalerSharpness = (std::min)((std::max)(config.getFloat("d3d11.upscalerSharpness", 0.0f), 0.0f), 1.0f);
     overrides.upscalerShader = std::strtoull(config.getString("d3d11.upscalerShader", "0").c_str(), nullptr, 16);
     overrides.upscalerJitterScale[0] = config.getFloat("d3d11.upscalerJitterScaleX", 1.0f);

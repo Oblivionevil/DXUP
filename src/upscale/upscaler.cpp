@@ -5,6 +5,8 @@
 namespace dxup::upscale {
 
   bool built(Kind kind) {
+    if (kind == Kind::Internal)
+      return true;
 #ifdef DXUP_HAVE_DLSS
     if (kind == Kind::Dlss)
       return true;
@@ -26,6 +28,8 @@ namespace dxup::upscale {
       error = "invalid sizes";
       return nullptr;
     }
+    if (info.kind == Kind::Internal)
+      return createInternal(info, error);
 #ifdef DXUP_HAVE_DLSS
     if (info.kind == Kind::Dlss)
       return createDlss(info, error);

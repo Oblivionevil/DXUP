@@ -70,7 +70,8 @@ namespace dxup::upscale {
         desc.header.pNext = &backend.header;
         desc.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION
           | (m_info.settings.hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0)
-          | (m_info.settings.depthInverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE : 0);
+          | (m_info.settings.depthInverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0)
+          | (m_info.settings.depthInfinite ? FFX_UPSCALE_ENABLE_DEPTH_INFINITE : 0);
         desc.maxRenderSize = { m_info.maxRenderWidth, m_info.maxRenderHeight };
         desc.maxUpscaleSize = { m_info.outputWidth, m_info.outputHeight };
         const ffxReturnCode_t result = create(&m_context, &desc.header, nullptr);

@@ -56,6 +56,7 @@
   <sys:String x:Key="AsyncHint">Weniger Ruckler, wenn das Spiel neue Shader braucht. Was einen noch nicht fertigen Shader braucht, fehlt dafür kurz (meist ein paar Frames); selten fehlt etwas, das das Spiel nur einmal beim Laden zeichnet, bis es wieder gezeichnet wird.</sys:String>
   <sys:String x:Key="OptGame">Wie im Spiel</sys:String>
   <sys:String x:Key="OptOff">Aus</sys:String>
+  <sys:String x:Key="OptUpscalerDxup">DXUP (eingebaut, ohne Zusatzdateien)</sys:String>
   <sys:String x:Key="OptOn">An</sys:String>
   <sys:String x:Key="OptVSyncInterval">An (Sync-Intervall {0})</sys:String>
   <sys:String x:Key="OptScopeGeometry">3D-Geometrie (empfohlen)</sys:String>

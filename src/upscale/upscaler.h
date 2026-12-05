@@ -21,6 +21,8 @@ namespace dxup::upscale {
     Dlss = 1,
     Fsr  = 2,
     Xess = 3,
+    // DXUP's own (upscaler_internal.cpp): no runtime, any GPU, 32-bit too.
+    Internal = 4,
   };
 
   inline const char* kindName(Kind kind) {
@@ -28,6 +30,7 @@ namespace dxup::upscale {
       case Kind::Dlss: return "DLSS";
       case Kind::Fsr:  return "FSR";
       case Kind::Xess: return "XeSS";
+      case Kind::Internal: return "DXUP";
       default:         return "off";
     }
   }
@@ -57,6 +60,7 @@ namespace dxup::upscale {
 
   struct Settings {
     bool depthInverted = true;   // 1 at the near plane, 0 at the far one
+    bool depthInfinite = true;   // no far plane (the far plane's depth is never reached)
     bool hdr           = true;
   };
 
@@ -87,6 +91,7 @@ namespace dxup::upscale {
   // The kinds this build includes.
   bool built(Kind kind);
 
+  std::unique_ptr<Upscaler> createInternal(const CreateInfo& info, std::string& error);
 #ifdef DXUP_HAVE_DLSS
   std::unique_ptr<Upscaler> createDlss(const CreateInfo& info, std::string& error);
 #endif

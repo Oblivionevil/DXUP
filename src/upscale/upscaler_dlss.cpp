@@ -5,6 +5,9 @@
 // This software contains source code provided by NVIDIA Corporation.
 
 #include "upscaler.h"
+#include "upscaler_sharpen.h"
+
+#include <algorithm>
 
 #if defined(_WIN32) && defined(DXUP_HAVE_DLSS)
 
@@ -86,9 +89,16 @@ namespace dxup::upscale {
           create.Feature.InHeight = m_info.maxRenderHeight;
           create.Feature.InTargetWidth = m_info.outputWidth;
           create.Feature.InTargetHeight = m_info.outputHeight;
-          // Rendered at the output's size (anti-aliasing only): DLAA.
-          create.Feature.InPerfQualityValue = m_info.maxRenderWidth >= m_info.outputWidth
-            ? NVSDK_NGX_PerfQuality_Value_DLAA : NVSDK_NGX_PerfQuality_Value_MaxQuality;
+          // The mode of the ratio (DLSS chooses its model by it): at the
+          // output's size DLAA, then Quality 1.5, Balanced 1.72, Performance
+          // 2, Ultra Performance 3 per side.
+          const float ratio = (std::max)(float(m_info.outputWidth) / float(m_info.maxRenderWidth),
+                                         float(m_info.outputHeight) / float(m_info.maxRenderHeight));
+          create.Feature.InPerfQualityValue = ratio <= 1.05f ? NVSDK_NGX_PerfQuality_Value_DLAA
+            : ratio <= 1.6f ? NVSDK_NGX_PerfQuality_Value_MaxQuality
+            : ratio <= 1.85f ? NVSDK_NGX_PerfQuality_Value_Balanced
+            : ratio <= 2.5f ? NVSDK_NGX_PerfQuality_Value_MaxPerf
+            : NVSDK_NGX_PerfQuality_Value_UltraPerformance;
           create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure
             | (m_info.settings.hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0)
             | (m_info.settings.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
@@ -98,9 +108,11 @@ namespace dxup::upscale {
             return false;
           }
         }
+        // DLSS has no sharpening of its own any more: RCAS after it.
+        ID3D12Resource* output = m_sharpen.target(m_info.device, frame.output, frame.sharpness, m_info.settings.hdr);
         NVSDK_NGX_D3D12_DLSS_Eval_Params eval = {};
         eval.Feature.pInColor = frame.color;
-        eval.Feature.pInOutput = frame.output;
+        eval.Feature.pInOutput = output;
         eval.pInDepth = frame.depth;
         eval.pInMotionVectors = frame.motion;
         eval.InJitterOffsetX = frame.jitterX;
@@ -111,7 +123,10 @@ namespace dxup::upscale {
         eval.InMVScaleX = 1.0f;
         eval.InMVScaleY = 1.0f;
         eval.InFrameTimeDeltaInMsec = frame.frameTimeMs;
-        return NVSDK_NGX_SUCCEED(NGX_D3D12_EVALUATE_DLSS_EXT(list, m_handle, m_params, &eval));
+        if (NVSDK_NGX_FAILED(NGX_D3D12_EVALUATE_DLSS_EXT(list, m_handle, m_params, &eval)))
+          return false;
+        m_sharpen.apply(list, frame.output, frame.sharpness);
+        return true;
       }
 
       Kind kind() const override { return Kind::Dlss; }
@@ -120,6 +135,7 @@ namespace dxup::upscale {
       CreateInfo            m_info;
       NVSDK_NGX_Parameter*  m_params = nullptr;
       NVSDK_NGX_Handle*     m_handle = nullptr;
+      SharpenPass           m_sharpen;
       bool                  m_initialized = false;
     };
 

@@ -35,6 +35,7 @@
 #include "../util/util_paths.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -253,10 +254,18 @@ namespace dxup {
     ID3D11Resource* depth() const { return m_depth; }
     ID3D11Resource* color() const { return m_color; }
     bool depthInverted() const { return m_depthInverted; }
+    void setJitterPhases(uint32_t phases) { m_jitterPhases = phases < 8 ? 8 : phases > 128 ? 128 : phases; }
+    // Whether the depth has no far plane, decided once from the camera
+    // (frame by frame it can come out finite in one and infinite in the
+    // next, and every change made the upscaler and frame generation anew):
+    // -1 not yet, then 0 or 1. Set on the worker.
+    const std::shared_ptr<std::atomic<int>>& depthInfinite() const { return m_depthInfinite; }
 
-    // This frame's jitter in render pixels (x right, y down).
+    // This frame's jitter in render pixels (x right, y down): Halton (2, 3)
+    // over as many phases as the upscaler needs to see every output pixel
+    // sampled (8 at the output's size, 8 x the ratio squared below it).
     void jitter(float out[2]) const {
-      const uint32_t index = uint32_t(m_frame % 8) + 1;
+      const uint32_t index = uint32_t(m_frame % m_jitterPhases) + 1;
       out[0] = taa_inject::halton(index, 2) - 0.5f;
       out[1] = taa_inject::halton(index, 3) - 0.5f;
     }
@@ -793,6 +802,8 @@ namespace dxup {
     ID3D11Resource* m_depth = nullptr;
     ID3D11Resource* m_color = nullptr;
     bool     m_depthInverted = false;
+    uint32_t m_jitterPhases = 8;
+    std::shared_ptr<std::atomic<int>> m_depthInfinite = std::make_shared<std::atomic<int>>(-1);
     uint64_t m_insertHash = 0;
     bool     m_haveInsert = false;
     // This frame.

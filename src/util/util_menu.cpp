@@ -79,7 +79,7 @@ namespace dxup {
     // The choices of a line with a value, as numbers.
     std::vector<float> choices(Line line) {
       switch (line) {
-        case Line::Upscaler:        return { 0, 1, 2, 3 };
+        case Line::Upscaler:        return { 0, 1, 2, 3, 4 };
         case Line::UpscalerQuality: return { 0, 1, 2, 3, 4 };
         case Line::FrameGeneration: return { 0, 1 };
         case Line::FpsOverlay:      return { 0, 1 };
@@ -172,7 +172,7 @@ namespace dxup {
       const int v = int(std::lround(value));
       switch (line) {
         case Line::Upscaler:
-          return v == 1 ? L"NVIDIA DLSS" : v == 2 ? L"AMD FSR" : v == 3 ? L"Intel XeSS" : T(L"Aus", L"Off");
+          return v == 1 ? L"NVIDIA DLSS" : v == 2 ? L"AMD FSR" : v == 3 ? L"Intel XeSS" : v == 4 ? L"DXUP" : T(L"Aus", L"Off");
         case Line::UpscalerQuality: {
           static const wchar_t* de[] = { L"Nativ", L"Qualität", L"Ausgewogen", L"Leistung", L"Ultra-Leistung" };
           static const wchar_t* en[] = { L"Native", L"Quality", L"Balanced", L"Performance", L"Ultra performance" };
@@ -276,7 +276,7 @@ namespace dxup {
         const int v = int(std::lround(value));
         switch (line) {
           case Line::Upscaler:
-            settings.emplace_back("d3d11.upscaler", v == 1 ? "dlss" : v == 2 ? "fsr" : v == 3 ? "xess" : "off");
+            settings.emplace_back("d3d11.upscaler", v == 1 ? "dlss" : v == 2 ? "fsr" : v == 3 ? "xess" : v == 4 ? "dxup" : "off");
             break;
           case Line::UpscalerQuality: {
             static const char* names[] = { "native", "quality", "balanced", "performance", "ultra" };

@@ -23,7 +23,7 @@ namespace Dxup.Shared
         public bool FrameLimiterLatency; // false: even frame times (the real Present waits), true: least input lag (the next frame waits)
         public bool AsyncShaders;        // pipelines compile in the background
         public bool ShaderPrecompile = true; // pipelines of earlier runs compile at load
-        public string Upscaler = "off";  // off, dlss, fsr, xess: in place of the game's TAA
+        public string Upscaler = "off";  // off, dlss, fsr, xess, dxup (DXUP's own): in place of the game's TAA
         public bool UpscalerAuto;        // find the game's TAA pass without a profile
         public bool UpscalerInject;      // DXUP's own temporal anti-aliasing for games without TAA
         public bool FrameGeneration;     // dxgi.frameGeneration = fsr: AMD FSR frame generation from the upscaler's inputs
@@ -105,7 +105,7 @@ namespace Dxup.Shared
                 case "d3d11.shaderprecompile": ShaderPrecompile = ParseBool(value) ?? true; return true;
                 case "d3d11.upscaler":
                     string kind = value.Trim().ToLowerInvariant();
-                    Upscaler = kind == "dlss" || kind == "fsr" || kind == "xess" ? kind : "off";
+                    Upscaler = kind == "dlss" || kind == "fsr" || kind == "xess" || kind == "dxup" ? kind : "off";
                     return true;
                 case "d3d11.upscalerauto": UpscalerAuto = ParseBool(value) ?? false; return true;
                 case "d3d11.upscalerinject": UpscalerInject = ParseBool(value) ?? false; return true;

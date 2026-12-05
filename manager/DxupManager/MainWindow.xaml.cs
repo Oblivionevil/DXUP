@@ -92,7 +92,7 @@ namespace Dxup.Manager
                 new Option(Loc.T("OptOff"), "off"), new Option(Loc.T("OptSgssaaAlpha"), "alpha"), new Option(Loc.T("OptSgssaaFull"), "true"));
             SetOptions(UpscalerBox, plain,
                 new Option(Loc.T("OptOff"), "off"), new Option("NVIDIA DLSS", "dlss"), new Option("AMD FSR", "fsr"),
-                new Option("Intel XeSS", "xess"));
+                new Option("Intel XeSS", "xess"), new Option(Loc.T("OptUpscalerDxup"), "dxup"));
             SetOptions(FrameGenBox, plain,
                 new Option(Loc.T("OptOff"), "off"), new Option("AMD FSR", "fsr"));
             SetOptions(UpscalerQualityBox, plain,

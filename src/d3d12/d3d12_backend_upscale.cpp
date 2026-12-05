@@ -4,9 +4,11 @@
 // the upscaler records its work on the context's command list.
 
 #include "d3d12_backend_context.h"
+#include "../util/util_paths.h"
 
 #include <algorithm>
 #include <cfloat>
+#include <cstdio>
 #include <cstring>
 
 #ifdef _WIN32
@@ -1176,6 +1178,97 @@ namespace dxup::d3d12 {
     return true;
   }
 
+  // The motion and depth textures (in NON_PIXEL_SHADER_RESOURCE) copied to
+  // readback memory; written out at the next upscaled frame, after the GPU
+  // ran this one.
+  void D3D12BackendContext::recordUpscaleDump(uint32_t renderWidth, uint32_t renderHeight, const float jitter[2]) {
+    auto* device = m_device->getDevice();
+    ID3D12Resource* sources[2] = { m_upscaleMotion.Get(), m_upscaleDepth.Get() };
+    uint64_t offset = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+      const D3D12_RESOURCE_DESC desc = sources[i]->GetDesc();
+      UINT64 bytes = 0;
+      device->GetCopyableFootprints(&desc, 0, 1, offset, &m_upscaleDump.footprints[i], nullptr, nullptr, &bytes);
+      offset = (offset + bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+    }
+    if (!m_upscaleDumpReadback || m_upscaleDumpReadback->GetDesc().Width < offset) {
+      m_upscaleDumpReadback.Reset();
+      D3D12_HEAP_PROPERTIES heap = {};
+      heap.Type = D3D12_HEAP_TYPE_READBACK;
+      D3D12_RESOURCE_DESC desc = {};
+      desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      desc.Width = offset;
+      desc.Height = 1;
+      desc.DepthOrArraySize = 1;
+      desc.MipLevels = 1;
+      desc.SampleDesc.Count = 1;
+      desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(&m_upscaleDumpReadback))))
+        return;
+    }
+    D3D12_RESOURCE_BARRIER barriers[2] = {};
+    for (uint32_t i = 0; i < 2; i++) {
+      barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barriers[i].Transition.pResource = sources[i];
+      barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    m_cmdList->ResourceBarrier(2, barriers);
+    for (uint32_t i = 0; i < 2; i++) {
+      D3D12_TEXTURE_COPY_LOCATION dst = {};
+      dst.pResource = m_upscaleDumpReadback.Get();
+      dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      dst.PlacedFootprint = m_upscaleDump.footprints[i];
+      D3D12_TEXTURE_COPY_LOCATION src = {};
+      src.pResource = sources[i];
+      src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      m_cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+    }
+    m_cmdList->ResourceBarrier(2, barriers);
+    m_upscaleDump.pending = true;
+    m_upscaleDump.width = renderWidth;
+    m_upscaleDump.height = renderHeight;
+    m_upscaleDump.frame = m_upscaledFrames;
+    m_upscaleDump.jitter[0] = jitter[0];
+    m_upscaleDump.jitter[1] = jitter[1];
+  }
+
+  // dxup_upscaler_dump.bin: "DXUD", version 1, width, height (uint32), the
+  // upscaled frame (uint64), the jitter (2 floats, render pixels); then the
+  // motion (2 halves a pixel, render pixels from the pixel to where it was
+  // the frame before) and the depth (a float a pixel), rows of width.
+  void D3D12BackendContext::writeUpscaleDump() {
+    m_upscaleDump.pending = false;
+    synchronize();
+    if (m_deviceRemoved || !m_upscaleDumpReadback)
+      return;
+    void* mapped = nullptr;
+    if (FAILED(m_upscaleDumpReadback->Map(0, nullptr, &mapped)))
+      return;
+    if (FILE* file = dxupOpenSibling("dxup_upscaler_dump.bin", "wb")) {
+      const uint32_t header[4] = { 0x44555844u, 1u, m_upscaleDump.width, m_upscaleDump.height };
+      std::fwrite(header, sizeof(header), 1, file);
+      std::fwrite(&m_upscaleDump.frame, sizeof(m_upscaleDump.frame), 1, file);
+      std::fwrite(m_upscaleDump.jitter, sizeof(m_upscaleDump.jitter), 1, file);
+      const uint32_t texelBytes[2] = { 4, 4 };
+      for (uint32_t i = 0; i < 2; i++) {
+        const auto& footprint = m_upscaleDump.footprints[i];
+        for (uint32_t y = 0; y < m_upscaleDump.height; y++) {
+          const auto* row = static_cast<const uint8_t*>(mapped) + footprint.Offset + uint64_t(y) * footprint.Footprint.RowPitch;
+          std::fwrite(row, texelBytes[i], m_upscaleDump.width, file);
+        }
+      }
+      std::fclose(file);
+      logMessage(LogLevel::Warn, "upscaler: frame %llu's inputs written to dxup_upscaler_dump.bin (%ux%u)",
+        static_cast<unsigned long long>(m_upscaleDump.frame), m_upscaleDump.width, m_upscaleDump.height);
+    }
+    D3D12_RANGE nothing = {};
+    m_upscaleDumpReadback->Unmap(0, &nothing);
+  }
+
   void D3D12BackendContext::restoreAfterForeignCommands() {
     // The upscalers bind descriptor heaps, a root signature and pipelines of
     // their own: everything DXUP set goes onto the list again, as after a
@@ -1233,6 +1326,8 @@ namespace dxup::d3d12 {
       return false;
     if (!request.color || !request.depth || !request.velocity || !request.output)
       return false;
+    if (m_upscaleDump.pending)
+      writeUpscaleDump();
     if (request.reset)
       m_upscalerReset = true;
 
@@ -1278,7 +1373,7 @@ namespace dxup::d3d12 {
 
     // One upscaler for the kind and sizes; another one when they change.
     const uint32_t sizes[4] = { colorDesc.width, colorDesc.height, outputDesc.width, outputDesc.height };
-    const uint32_t settings = (request.hdr ? 1u : 0u) | (request.depthInverted ? 2u : 0u);
+    const uint32_t settings = (request.hdr ? 1u : 0u) | (request.depthInverted ? 2u : 0u) | (request.depthInfinite ? 4u : 0u);
     const bool sameSetup = m_upscalerKind == request.kind && std::equal(sizes, sizes + 4, m_upscalerSize)
       && m_upscalerSettings == settings;
     auto pendingDone = [&]() {
@@ -1330,6 +1425,7 @@ namespace dxup::d3d12 {
       info.outputHeight = outputDesc.height;
       info.settings.hdr = request.hdr;
       info.settings.depthInverted = request.depthInverted;
+      info.settings.depthInfinite = request.depthInfinite;
       const UpscalerFactory factory = m_upscalerFactory;
       // The last one has handed over its upscaler: it is done or about to be.
       if (m_upscalerThread.joinable())
@@ -1444,6 +1540,25 @@ namespace dxup::d3d12 {
       frameTimeMs = (std::min)(float(double(now.QuadPart - m_upscalerLastTime) * 1000.0 / double(frequency.QuadPart)), 100.0f);
     m_upscalerLastTime = now.QuadPart;
 
+    // Diagnostics: this frame's inputs read back (dxup_upscaler_dump.txt).
+    m_upscaledFrames++;
+    static const int64_t dumpAt = [] {
+      if (!dxupSiblingExists("dxup_upscaler_dump.txt"))
+        return int64_t(-1);
+      long long at = 300;
+      if (FILE* file = dxupOpenSibling("dxup_upscaler_dump.txt", "rb")) {
+        long long value = 0;
+        if (std::fscanf(file, "%lld", &value) == 1 && value > 0)
+          at = value;
+        std::fclose(file);
+      }
+      return int64_t(at);
+    }();
+    if (dumpAt > 0 && m_upscaledFrames == uint64_t(dumpAt)) {
+      const float scaledJitter[2] = { jitter[0] * request.jitterScale[0], jitter[1] * request.jitterScale[1] };
+      recordUpscaleDump(renderWidth, renderHeight, scaledJitter);
+    }
+
     upscale::Frame frame;
     frame.color = request.color->getResource();
     frame.depth = m_upscaleDepth.Get();
@@ -1480,10 +1595,10 @@ namespace dxup::d3d12 {
       data.cameraFar = frame.cameraFar;
       data.fovY = frame.fovY;
       data.depthInverted = request.depthInverted;
-      // As the upscaler takes it: the far plane worked out from the camera
-      // can come out finite in one frame and infinite in the next, and every
-      // change made the frame generation context anew (flicker).
-      data.depthInfinite = request.depthInverted;
+      // As the upscaler takes it (decided once: frame by frame the far plane
+      // can come out finite in one and infinite in the next, and every
+      // change made the frame generation context anew, which flickered).
+      data.depthInfinite = request.depthInfinite;
       data.hdr = request.hdr;
       data.reset = frame.reset;
       m_frameGeneration->prepare(m_device->getDevice(), m_cmdList.raw(), data);
