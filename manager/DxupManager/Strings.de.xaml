@@ -65,8 +65,7 @@
   <sys:String x:Key="OptSgssaaAlpha">Nur Alpha-Test – Laub, Zäune (günstig)</sys:String>
   <sys:String x:Key="SgssaaHint">Supersampling wirkt dort, wo MSAA aktiv ist.</sys:String>
   <sys:String x:Key="Upscaler">Upscaler statt TAA</sys:String>
-  <sys:String x:Key="UpscalerHint">Ersetzt das temporale Anti-Aliasing des Spiels (eingebaut: Kena). Im Spiel TAA und eine Auflösungsskalierung unter 100 % einstellen. DLSS braucht eine NVIDIA RTX-Grafikkarte.</sys:String>
-  <sys:String x:Key="UpscalerAuto">TAA-Pass anderer Spiele automatisch finden; ohne TAA eigene Kantenglättung (experimentell)</sys:String>
+  <sys:String x:Key="UpscalerHint">Temporale Kantenglättung und Hochskalierung in jedem Spiel: DXUP ersetzt das TAA des Spiels, wo es eines findet, und bringt sonst seine eigene mit (Jitter, Bewegungsvektoren auch für bewegte Objekte, Masken für Transparenzen). Sonst ist nichts einzustellen. DLSS braucht eine NVIDIA RTX-Grafikkarte, „DXUP“ läuft überall, auch in 32-Bit-Spielen.</sys:String>
   <sys:String x:Key="OptiInstall">OptiScaler installieren</sys:String>
   <sys:String x:Key="OptiInstalled">OptiScaler {0}</sys:String>
   <sys:String x:Key="OptiNoFolder">Der Ordner des Spiels ist nicht da.</sys:String>
@@ -131,14 +130,13 @@
   <sys:String x:Key="OptiLogLevel">Log-Stufe</sys:String>
   <sys:String x:Key="FrameGen">Frame Generation</sys:String>
   <sys:String x:Key="UpscalerQuality">Render-Auflösung</sys:String>
-  <sys:String x:Key="UpscalerQualityHint">Mit eigener Kantenglättung: Das Spiel rendert kleiner und der Upscaler rechnet das ganze Bild beim Anzeigen hoch (Qualität 1,5×, Ausgewogen 1,7×, Leistung 2×, Ultra 3× pro Seite; mit OptiScaler gilt dessen Verhältnis). Das HUD wird aus dem Upscaler herausgehalten und darübergelegt. Nur für Spiele, die in der Größe der Swap-Chain rendern; nach einer Änderung das Spiel neu starten.</sys:String>
+  <sys:String x:Key="UpscalerQualityHint">In Spielen ohne eigenes TAA (DXUPs Kantenglättung): Das Spiel rendert kleiner und der Upscaler rechnet das ganze Bild beim Anzeigen hoch (Qualität 1,5×, Ausgewogen 1,7×, Leistung 2×, Ultra 3× pro Seite; mit OptiScaler gilt dessen Verhältnis). Das HUD wird aus dem Upscaler herausgehalten und darübergelegt. Nur für Spiele, die in der Größe der Swap-Chain rendern; nach einer Änderung das Spiel neu starten.</sys:String>
   <sys:String x:Key="OptQualityNative">Nativ (nur Kantenglättung)</sys:String>
   <sys:String x:Key="OptQualityQuality">Qualität</sys:String>
   <sys:String x:Key="OptQualityBalanced">Ausgewogen</sys:String>
   <sys:String x:Key="OptQualityPerformance">Leistung</sys:String>
   <sys:String x:Key="OptQualityUltra">Ultra-Leistung</sys:String>
   <sys:String x:Key="FrameGenHint">AMD FSR Frame Generation erzeugt ein Bild zwischen je zwei, aus den Daten, die DXUP dem Upscaler gibt (dafür einen Upscaler wählen). Liegt OptiScaler.dll im Spielordner, bekommt OptiScaler Upscaler und Frame Generation und kann FSR 4, XeSS oder XeFG daraus machen (Knopf „OptiScaler“: Frame Generation, Daten von DXUP). Die AMD-Dateien kommen aus dem Setup mit Upscalern oder von OptiScaler.</sys:String>
-  <sys:String x:Key="UpscalerInject">Eigene temporale Kantenglättung erzwingen (Spiele ohne TAA, experimentell)</sys:String>
   <sys:String x:Key="SpatialUpscale">Kleinere Spielauflösung selbst auf die Fenstergröße hochskalieren (randloses Fenster)</sys:String>
   <sys:String x:Key="Adapter">Grafikkarte</sys:String>
   <sys:String x:Key="AdapterHint">Die GPU, auf der DXUP rendert, egal welche das Spiel wählt. Für Rechner mit integrierter und eigener Grafikkarte.</sys:String>

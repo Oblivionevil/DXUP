@@ -23,7 +23,8 @@ namespace dxup {
   LiveBlock* liveBlock() {
     static LiveBlock* block = [] {
       wchar_t name[64];
-      swprintf_s(name, L"Local\\DXUP.Live.%lu", GetCurrentProcessId());
+      // The layout's version in the name: DLLs of another release keep their own.
+      swprintf_s(name, L"Local\\DXUP.Live2.%lu", GetCurrentProcessId());
       // Never closed: the block lives as long as the process.
       HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LiveBlock), name);
       if (!mapping)
@@ -128,6 +129,38 @@ namespace dxup {
         case Line::Anisotropy:        return float(overrides.samplerAnisotropy);
         default:                      return 0.0f;
       }
+    }
+
+    // The upscaler's state for the menu's status line (empty without one).
+    std::wstring upscalerStatus(const LiveBlock& block) {
+      const auto mode = UpscalerMode(block.upscalerMode.load(std::memory_order_relaxed));
+      const wchar_t* state = nullptr;
+      switch (mode) {
+        case UpscalerMode::GameTaa:         state = T(L"TAA des Spiels ersetzt", L"the game's TAA replaced"); break;
+        case UpscalerMode::LookingForScene: state = T(L"eigene Kantenglättung: suche die Szene", L"own anti-aliasing: looking for the scene"); break;
+        case UpscalerMode::MeasuringCamera: state = T(L"eigene Kantenglättung: messe die Kamera", L"own anti-aliasing: measuring the camera"); break;
+        case UpscalerMode::Own:             state = T(L"eigene Kantenglättung", L"own anti-aliasing"); break;
+        case UpscalerMode::LookingForTaa:   state = T(L"suche das TAA des Spiels", L"looking for the game's TAA"); break;
+        default:                            return std::wstring();
+      }
+      std::wstring text = T(L"Upscaler: ", L"Upscaler: ");
+      text += state;
+      const uint32_t draws = block.upscalerSceneDraws.load(std::memory_order_relaxed);
+      const uint32_t replayed = block.upscalerReplayed.load(std::memory_order_relaxed);
+      wchar_t part[96];
+      if (mode == UpscalerMode::Own && draws) {
+        // In steps of 5 %: the line is drawn again only when it changes.
+        const uint32_t share = (std::min)(100u, (replayed * 20 + draws / 2) / draws * 5);
+        swprintf_s(part, T(L"  ·  Objektbewegung: %u %% der Draws", L"  ·  object motion: %u %% of the draws"), share);
+        text += part;
+      }
+      const uint32_t render = block.upscalerRender.load(std::memory_order_relaxed);
+      const uint32_t output = block.upscalerOutput.load(std::memory_order_relaxed);
+      if ((mode == UpscalerMode::Own || mode == UpscalerMode::GameTaa) && render && output) {
+        swprintf_s(part, L"  ·  %u×%u → %u×%u", render >> 16, render & 0xffff, output >> 16, output & 0xffff);
+        text += part;
+      }
+      return text;
     }
 
     float current(Line line) {
@@ -579,6 +612,7 @@ namespace dxup {
       return !view.note.empty();
     view.cursor = std::clamp(int(block->cursor.load(std::memory_order_relaxed)), 0, kLines - 1);
     view.title = L"DXUP";
+    view.status = upscalerStatus(*block);
     view.footer = T(L"Pfeile: wählen und ändern   Enter: ausführen   Esc: schließen",
                     L"Arrows: choose and change   Enter: act   Esc: close");
     for (int i = 0; i < kLines; i++) {

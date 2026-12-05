@@ -5314,7 +5314,7 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     DeleteFileW(dumpPath.c_str());
     DeleteFileW(profile.c_str());
     if (FILE* file = _wfopen(marker.c_str(), L"w")) {
-      std::fputs("40\n", file);
+      std::fputs("120\n", file);
       std::fclose(file);
     }
     struct Cleanup {

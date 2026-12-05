@@ -1791,6 +1791,24 @@ namespace dxup {
     // At each Present of the swap chain (application thread).
     void NoteFramePresented() {
       DXUP_CONTEXT_MT_GUARD;
+      if (upscalerNow() && !m_isDeferred && !m_injectTaa)
+        m_upscalerFrames++;
+      // The in-game menu's status line.
+      if (!m_isDeferred) {
+        UpscalerMode mode = UpscalerMode::Off;
+        if (upscalerNow()) {
+          if (m_gameTaaReplaced)
+            mode = UpscalerMode::GameTaa;
+          else if (m_injectTaa)
+            mode = m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling() ? UpscalerMode::Own
+                 : m_injectTaa->state() == InjectTaa::State::Calibrating ? UpscalerMode::MeasuringCamera
+                 : UpscalerMode::LookingForScene;
+          else if (m_overrides.upscalerAuto)
+            mode = UpscalerMode::LookingForTaa;
+        }
+        liveNoteUpscalerMode(mode);
+        m_gameTaaReplaced = false;
+      }
       if (m_historyOn && !m_isDeferred) {
         m_history.nextFrame();
         logDroppedDraws();
@@ -2188,6 +2206,19 @@ namespace dxup {
       m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
         static_cast<d3d12::D3D12BackendContext*>(backend)->captureOpaqueScene(image);
       });
+    }
+
+    // d3d11.upscaler alone: DXUP's own temporal anti-aliasing once ten seconds
+    // or so (600 frames) showed no TAA pass of the game's (upscalerAuto finds
+    // those among the compute passes; a game without any has none), at once
+    // when the game's camera was measured before (dxup_upscaler_inject.txt).
+    bool injectWanted() const {
+      if (!m_overrides.upscalerAuto || (m_autoTaa && m_autoTaa->sawTaa()))
+        return false;
+      static const bool known = dxupSiblingExists("dxup_upscaler_inject.txt");
+      if (known)
+        return true;
+      return m_autoTaa ? m_autoTaa->noTaaFor(600) : m_upscalerFrames >= 600;
     }
 
     // The backend records the scene's draws for the motion of moving objects
@@ -2659,6 +2690,7 @@ namespace dxup {
         if (!context->runUpscaler(request))
           context->dispatch(x, y, z);
       });
+      m_gameTaaReplaced = true;
       return true;
     }
 
@@ -4737,6 +4769,8 @@ namespace dxup {
     FILE*    m_injectTraceFile = nullptr;
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
     bool     m_injectCapture = false;        // the backend records scene draws (setInjectCapture)
+    uint32_t m_upscalerFrames = 0;           // frames presented with an upscaler and no injected one
+    bool     m_gameTaaReplaced = false;      // this frame (dispatchUpscaler)
     bool     m_injectOpaqueTaken = false;    // this frame's opaque part copied (injectWatchTransparency)
     uint32_t m_injectOpaqueCaptures = 0;
     std::vector<ID3D11Resource*> m_injectSceneTargets;   // what the scene's opaque draws wrote this frame
@@ -6781,7 +6815,7 @@ namespace dxup {
           setInjectCapture(false);
           m_injectTaa.reset();
           logMessage(LogLevel::Warn, "upscalerInject: the game's TAA pass takes over");
-        } else if (m_injectTaa || m_overrides.upscalerInject || (m_autoTaa && m_autoTaa->noTaaFor(1800))) {
+        } else if (m_injectTaa || m_overrides.upscalerInject || injectWanted()) {
           injectObserveDraw();
         }
       }

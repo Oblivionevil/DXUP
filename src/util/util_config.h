@@ -28,17 +28,19 @@ namespace dxup {
   //                                  pixels (alpha-tested foliage, fences)
   //   d3d11.asyncShaders = true      compile shaders (pipelines) on background
   //                                  threads; draws skip while theirs compile
-  //   d3d11.upscaler = dlss          replace the game's temporal anti-aliasing
-  //                                  (dlss, fsr, xess, or dxup: DXUP's own, which
-  //                                  needs no runtime and runs in 32-bit games)
-  //                                  with DLSS, FSR or XeSS (dlss, fsr, xess,
-  //                                  off); games DXUP knows the pass of
+  //   d3d11.upscaler = dlss          temporal upscaling and anti-aliasing with
+  //                                  DLSS, FSR, XeSS or dxup (DXUP's own, which
+  //                                  needs no runtime and runs in 32-bit games):
+  //                                  the game's TAA pass replaced where DXUP
+  //                                  finds one, DXUP's own TAA (jitter, motion
+  //                                  vectors, masks) where not; nothing else to
+  //                                  set (off: none)
   //   d3d11.upscalerSharpness = 0.3  FSR's sharpening (0 turns it off)
   //   d3d11.upscalerShader = <hash>  another Unreal Engine 4 TAA shader to
   //                                  replace (hash as the dispatch trace shows)
-  //   d3d11.upscalerAuto = true      find the game's TAA pass by itself (the
-  //                                  pass whose output it reads back the next
-  //                                  frame) when no known pass matches
+  //   d3d11.upscalerAuto = false     diagnostics: no search for the game's
+  //                                  TAA pass and no injected TAA (only
+  //                                  passes DXUP knows; default true)
   //   d3d11.upscalerQuality = quality  with upscalerInject: the game renders
   //                                  smaller (quality 1.5x, balanced 1.7x,
   //                                  performance 2x, ultra 3x per side, as
@@ -46,11 +48,11 @@ namespace dxup {
   //                                  and the upscaler scales the whole frame
   //                                  up at Present; native (default): at the
   //                                  game's own size, anti-aliasing only
-  //   d3d11.upscalerInject = true    temporal anti-aliasing with the upscaler
-  //                                  for games without TAA (DXUP jitters the
-  //                                  scene and works out the camera motion);
-  //                                  upscalerAuto turns to it when no TAA pass
-  //                                  shows for half a minute
+  //   d3d11.upscalerInject = true    DXUP's own TAA from the start (without
+  //                                  waiting 600 frames for a TAA pass of the
+  //                                  game's; the camera, once measured, is
+  //                                  kept in dxup_upscaler_inject.txt, which
+  //                                  starts it at once too)
   //   dxgi.upscale = spatial         a back buffer smaller than the window is
   //                                  scaled up at Present by DXUP (Catmull-Rom
   //                                  and AMD's RCAS sharpening) instead of by

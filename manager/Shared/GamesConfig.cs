@@ -24,8 +24,11 @@ namespace Dxup.Shared
         public bool AsyncShaders;        // pipelines compile in the background
         public bool ShaderPrecompile = true; // pipelines of earlier runs compile at load
         public string Upscaler = "off";  // off, dlss, fsr, xess, dxup (DXUP's own): in place of the game's TAA
-        public bool UpscalerAuto;        // find the game's TAA pass without a profile
-        public bool UpscalerInject;      // DXUP's own temporal anti-aliasing for games without TAA
+        // Diagnostics keys without controls: d3d11.upscaler alone finds the game's
+        // TAA pass or uses DXUP's own (upscalerAuto false turns both off,
+        // upscalerInject true starts DXUP's own at once).
+        public bool UpscalerAuto = true;
+        public bool UpscalerInject;
         public bool FrameGeneration;     // dxgi.frameGeneration = fsr: AMD FSR frame generation from the upscaler's inputs
         public string UpscalerQuality = "native";  // d3d11.upscalerQuality: native, quality, balanced, performance, ultra
         public bool SpatialUpscale;      // scale a back buffer smaller than the window up at Present
@@ -107,7 +110,7 @@ namespace Dxup.Shared
                     string kind = value.Trim().ToLowerInvariant();
                     Upscaler = kind == "dlss" || kind == "fsr" || kind == "xess" || kind == "dxup" ? kind : "off";
                     return true;
-                case "d3d11.upscalerauto": UpscalerAuto = ParseBool(value) ?? false; return true;
+                case "d3d11.upscalerauto": UpscalerAuto = ParseBool(value) ?? true; return true;
                 case "d3d11.upscalerinject": UpscalerInject = ParseBool(value) ?? false; return true;
                 case "dxgi.framegeneration": FrameGeneration = value.Trim().ToLowerInvariant() == "fsr"; return true;
                 case "d3d11.upscalerquality":
@@ -216,7 +219,7 @@ namespace Dxup.Shared
             if (AsyncShaders) yield return Entry("d3d11.asyncShaders", "true");
             if (!ShaderPrecompile) yield return Entry("d3d11.shaderPrecompile", "false");
             if (Upscaler != "off") yield return Entry("d3d11.upscaler", Upscaler);
-            if (UpscalerAuto) yield return Entry("d3d11.upscalerAuto", "true");
+            if (!UpscalerAuto) yield return Entry("d3d11.upscalerAuto", "false");
             if (UpscalerInject) yield return Entry("d3d11.upscalerInject", "true");
             if (FrameGeneration) yield return Entry("dxgi.frameGeneration", "fsr");
             if (UpscalerQuality != "native") yield return Entry("d3d11.upscalerQuality", UpscalerQuality);
@@ -320,7 +323,7 @@ namespace Dxup.Shared
             Entry("d3d11.msaaForce", "false"), Entry("d3d11.msaaScope", "geometry"), Entry("d3d11.sgssaa", "off"),
             Entry("dxgi.syncInterval", "-1"), Entry("dxgi.maxFrameLatency", "-1"), Entry("dxgi.lowLatency", "true"),
             Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "smooth"), Entry("d3d11.asyncShaders", "false"),
-            Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "false"),
+            Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "true"),
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("d3d11.upscalerQuality", "native"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
             Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
             Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"),

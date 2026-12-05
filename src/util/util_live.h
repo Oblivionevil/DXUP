@@ -39,6 +39,24 @@ namespace dxup {
     // Present has a picture to sharpen (not the game's own buffer).
     std::atomic<uint32_t> frameGenerationLive;
     std::atomic<uint32_t> sharpenLive;
+    // What the upscaler does now (d3d11.dll writes, the menu shows): the
+    // UpscalerMode, and of the last upscaled frame the draws drawn again for
+    // the motion of moving objects, the scene's draws, render and output
+    // size (width << 16 | height).
+    std::atomic<uint32_t> upscalerMode;
+    std::atomic<uint32_t> upscalerReplayed;
+    std::atomic<uint32_t> upscalerSceneDraws;
+    std::atomic<uint32_t> upscalerRender;
+    std::atomic<uint32_t> upscalerOutput;
+  };
+
+  enum class UpscalerMode : uint32_t {
+    Off = 0,
+    GameTaa,           // the game's TAA pass replaced
+    LookingForScene,   // DXUP's own: finding the scene
+    MeasuringCamera,   // DXUP's own: measuring the camera
+    Own,               // DXUP's own temporal anti-aliasing runs
+    LookingForTaa,     // looking for a TAA pass of the game's
   };
 
   // The process's block (zeroed by Windows: nothing set); null when shared
@@ -80,6 +98,19 @@ namespace dxup {
   inline void liveNoteSharpen(bool possible) {
     if (LiveBlock* block = liveBlock())
       block->sharpenLive.store(possible ? 1u : 0u, std::memory_order_relaxed);
+  }
+  inline void liveNoteUpscalerMode(UpscalerMode mode) {
+    if (LiveBlock* block = liveBlock())
+      block->upscalerMode.store(uint32_t(mode), std::memory_order_relaxed);
+  }
+  inline void liveNoteUpscaledFrame(uint32_t replayed, uint32_t sceneDraws, uint32_t renderWidth, uint32_t renderHeight,
+                                    uint32_t outputWidth, uint32_t outputHeight) {
+    if (LiveBlock* block = liveBlock()) {
+      block->upscalerReplayed.store(replayed, std::memory_order_relaxed);
+      block->upscalerSceneDraws.store(sceneDraws, std::memory_order_relaxed);
+      block->upscalerRender.store((renderWidth << 16) | (renderHeight & 0xffff), std::memory_order_relaxed);
+      block->upscalerOutput.store((outputWidth << 16) | (outputHeight & 0xffff), std::memory_order_relaxed);
+    }
   }
 
 }

@@ -4,6 +4,7 @@
 // the upscaler records its work on the context's command list.
 
 #include "d3d12_backend_context.h"
+#include "../util/util_live.h"
 #include "../util/util_paths.h"
 
 #include <algorithm>
@@ -1903,6 +1904,9 @@ namespace dxup::d3d12 {
       const float scaledJitter[2] = { jitter[0] * request.jitterScale[0], jitter[1] * request.jitterScale[1] };
       recordUpscaleDump(renderWidth, renderHeight, scaledJitter);
     }
+
+    liveNoteUpscaledFrame(replayDraws ? m_motionReplayed : 0, uint32_t(m_motionDraws[0].size()), renderWidth, renderHeight,
+      outputDesc.width, outputDesc.height);
 
     upscale::Frame frame;
     frame.color = request.color->getResource();

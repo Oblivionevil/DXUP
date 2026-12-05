@@ -65,8 +65,7 @@
   <sys:String x:Key="OptSgssaaAlpha">Alpha-tested only – foliage, fences (cheap)</sys:String>
   <sys:String x:Key="SgssaaHint">Supersampling works where MSAA is active.</sys:String>
   <sys:String x:Key="Upscaler">Upscaler instead of TAA</sys:String>
-  <sys:String x:Key="UpscalerHint">Replaces the game's temporal anti-aliasing (built in: Kena). Set TAA and a resolution scale below 100 % in the game. DLSS needs an NVIDIA RTX graphics card.</sys:String>
-  <sys:String x:Key="UpscalerAuto">Find other games' TAA pass automatically; without TAA, DXUP's own anti-aliasing (experimental)</sys:String>
+  <sys:String x:Key="UpscalerHint">Temporal anti-aliasing and upscaling in every game: DXUP replaces the game's TAA where it finds one and brings its own otherwise (jitter, motion vectors for moving objects too, masks for transparencies). Nothing else to set. DLSS needs an NVIDIA RTX graphics card, "DXUP" runs everywhere, 32-bit games too.</sys:String>
   <sys:String x:Key="OptiInstall">Install OptiScaler</sys:String>
   <sys:String x:Key="OptiInstalled">OptiScaler {0}</sys:String>
   <sys:String x:Key="OptiNoFolder">The game's folder is not there.</sys:String>
@@ -131,14 +130,13 @@
   <sys:String x:Key="OptiLogLevel">Log level</sys:String>
   <sys:String x:Key="FrameGen">Frame generation</sys:String>
   <sys:String x:Key="UpscalerQuality">Render resolution</sys:String>
-  <sys:String x:Key="UpscalerQualityHint">With DXUP's own anti-aliasing: the game renders smaller and the upscaler scales the whole frame up at display (quality 1.5x, balanced 1.7x, performance 2x, ultra 3x per side; with OptiScaler its ratio applies). The interface is kept out of the upscaler and laid on top. Only for games that render at the swap chain's size; restart the game after a change.</sys:String>
+  <sys:String x:Key="UpscalerQualityHint">In games without their own TAA (DXUP's anti-aliasing): the game renders smaller and the upscaler scales the whole frame up at display (quality 1.5x, balanced 1.7x, performance 2x, ultra 3x per side; with OptiScaler its ratio applies). The interface is kept out of the upscaler and laid on top. Only for games that render at the swap chain's size; restart the game after a change.</sys:String>
   <sys:String x:Key="OptQualityNative">Native (anti-aliasing only)</sys:String>
   <sys:String x:Key="OptQualityQuality">Quality</sys:String>
   <sys:String x:Key="OptQualityBalanced">Balanced</sys:String>
   <sys:String x:Key="OptQualityPerformance">Performance</sys:String>
   <sys:String x:Key="OptQualityUltra">Ultra performance</sys:String>
   <sys:String x:Key="FrameGenHint">AMD FSR frame generation makes a frame between every two, from the data DXUP gives the upscaler (choose an upscaler for it). With OptiScaler.dll in the game folder, OptiScaler gets the upscaler and frame generation and can turn them into FSR 4, XeSS or XeFG ("OptiScaler" button: frame generation inputs from DXUP). AMD's files come from the setup with upscalers or from OptiScaler.</sys:String>
-  <sys:String x:Key="UpscalerInject">Force DXUP's own temporal anti-aliasing (games without TAA, experimental)</sys:String>
   <sys:String x:Key="SpatialUpscale">Scale a lower game resolution up to the window size (borderless window)</sys:String>
   <sys:String x:Key="Adapter">Graphics card</sys:String>
   <sys:String x:Key="AdapterHint">The GPU DXUP renders on, whichever the game picks. For PCs with integrated and dedicated graphics.</sys:String>

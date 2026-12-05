@@ -72,7 +72,7 @@ namespace dxup {
 
     static std::wstring signatureOf(const MenuView& view) {
       std::wstring text = view.open ? L"1" : L"0";
-      text += std::to_wstring(view.cursor) + L"|" + view.note;
+      text += std::to_wstring(view.cursor) + L"|" + view.note + L"|" + view.status;
       for (const MenuLine& line : view.lines)
         text += L"|" + line.value + L"/" + line.note;
       return text;
@@ -129,8 +129,10 @@ namespace dxup {
             w += px / 2 + textWidth(dc, m_small, line.note);
           valueW = (std::max)(valueW, w);
         }
-        width = (std::max)({ labelW + gap + valueW, textWidth(dc, m_small, view.footer), textWidth(dc, m_small, view.note) }) + pad * 2;
-        height = pad + rowH * 3 / 2 + rowH * int(view.lines.size()) + px / 2 + rowH + (view.note.empty() ? 0 : rowH) + pad / 2;
+        width = (std::max)({ labelW + gap + valueW, textWidth(dc, m_small, view.footer), textWidth(dc, m_small, view.note),
+                             textWidth(dc, m_small, view.status) }) + pad * 2;
+        height = pad + rowH * 3 / 2 + rowH * int(view.lines.size()) + px / 2 + rowH + (view.note.empty() ? 0 : rowH)
+          + (view.status.empty() ? 0 : rowH) + pad / 2;
       } else {
         width = textWidth(dc, m_font, view.note) + pad * 2;
         height = rowH + pad;
@@ -182,6 +184,10 @@ namespace dxup {
           y += rowH;
         }
         y += px / 2;
+        if (!view.status.empty()) {
+          text(dc, m_small, accent, pad, y, view.status);
+          y += rowH;
+        }
         text(dc, m_small, muted, pad, y, view.footer);
         if (!view.note.empty())
           text(dc, m_small, noteColor, pad, y + rowH, view.note);

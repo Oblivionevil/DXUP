@@ -566,7 +566,9 @@ namespace dxup {
     overrides.upscalerShader = std::strtoull(config.getString("d3d11.upscalerShader", "0").c_str(), nullptr, 16);
     overrides.upscalerJitterScale[0] = config.getFloat("d3d11.upscalerJitterScaleX", 1.0f);
     overrides.upscalerJitterScale[1] = config.getFloat("d3d11.upscalerJitterScaleY", 1.0f);
-    overrides.upscalerAuto = config.getBool("d3d11.upscalerAuto", false);
+    // On with any upscaler: the game's TAA pass replaced where there is one,
+    // DXUP's own temporal anti-aliasing (upscalerInject) where not.
+    overrides.upscalerAuto = config.getBool("d3d11.upscalerAuto", true);
     overrides.upscalerInject = config.getBool("d3d11.upscalerInject", false);
     {
       const std::string quality = config.getString("d3d11.upscalerQuality", "native");

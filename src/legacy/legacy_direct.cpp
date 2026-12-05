@@ -687,10 +687,11 @@ namespace dxup::legacy {
           logDroppedDraws();
         }
         // No compute pass is a Direct3D 8/9 game's TAA: d3d11.upscalerAuto
-        // turns to the injected one after half a minute, as on d3d11.dll
-        // when no TAA pass shows.
+        // turns to the injected one after 600 frames, at once when the
+        // game's camera was measured before, as on d3d11.dll.
         const UserOverrides& overrides = UserOverrides::get();
-        if (!m_injectWanted && overrides.upscaler && overrides.upscalerAuto && ++m_presentsWithoutTaa >= 1800)
+        static const bool known = dxupSiblingExists("dxup_upscaler_inject.txt");
+        if (!m_injectWanted && overrides.upscaler && overrides.upscalerAuto && (known || ++m_presentsWithoutTaa >= 600))
           m_injectWanted = true;
         if (m_injectTaa) {
           if (m_injectTaa->atPresent())

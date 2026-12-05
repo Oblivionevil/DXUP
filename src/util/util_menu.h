@@ -32,6 +32,7 @@ namespace dxup {
     int                   cursor = 0;
     std::wstring          title;
     std::wstring          footer;
+    std::wstring          status;  // what the upscaler does (empty: nothing to tell)
     std::wstring          note;    // "saved" and the like, also while closed
     std::vector<MenuLine> lines;
   };

@@ -135,8 +135,8 @@ early as it would load as `dxgi.dll`. With `dxup_info_log.txt` the log says
 load it. Install it under one name only.
 
 DXUP feeds OptiScaler as a Direct3D 12 game with AMD's FidelityFX API
-would: with an upscaler (`d3d11.upscaler = fsr` with the Kena profile,
-`d3d11.upscalerAuto` or `d3d11.upscalerInject`), the color, depth, motion
+would: with an upscaler (`d3d11.upscaler = fsr`, in any game: DXUP replaces
+the game's TAA pass or brings its own), the color, depth, motion
 vectors, jitter and camera (near, far, field of view) go through OptiScaler's
 FidelityFX DLLs, which it hooks, so its menu can put FSR 4, XeSS or DLSS in
 their place. With `dxgi.frameGeneration = fsr` DXUP makes the swap chain
@@ -159,7 +159,15 @@ as it does after DLSS and XeSS, which no longer sharpen themselves. With
 empty) DXUP writes that upscaled frame's motion vectors and depth to
 `dxup_upscaler_dump.bin`.
 
-In games without their own TAA (`d3d11.upscalerInject`) DXUP makes the motion
+`d3d11.upscaler` is the only switch: DXUP looks for the game's TAA pass and
+replaces it; when none shows for 600 frames (at once when the game's camera
+was measured before, `dxup_upscaler_inject.txt`) it brings its own temporal
+anti-aliasing, and DXUP's in-game menu (Home key) shows which in its status
+line. The camera is measured against the motion vectors described next, so
+neither low contrast nor much that moves with the camera keeps it from being
+found; nothing stops the search for good (it looks again after a pause).
+
+In games without their own TAA DXUP makes the motion
 vectors itself, for every upscaler: the camera's motion from the depth, and
 for objects that move on their own (characters, vehicles, the weapon in front
 of the camera) by drawing the scene's draws once more at the upscaler with a
@@ -173,7 +181,7 @@ differs from that copy, so DLSS, FSR, XeSS and DXUP's own upscaler lean on the
 current frame there instead of smearing the history (a deferred renderer's
 lights, which read its G-buffer, do not count as transparencies).
 
-With `d3d11.upscalerInject`, `d3d11.upscalerQuality = quality|balanced|
+With DXUP's own TAA, `d3d11.upscalerQuality = quality|balanced|
 performance|ultra` makes the game render smaller (FidelityFX's size for the
 mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at
 Present; the interface stays out of the upscaler and is laid on top. Only for

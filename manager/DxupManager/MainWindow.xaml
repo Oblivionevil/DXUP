@@ -187,12 +187,6 @@
                 <TextBlock x:Name="UpscalerCaption" Grid.Row="5" Text="{DynamicResource Upscaler}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <ComboBox x:Name="UpscalerBox" Grid.Row="5" Grid.Column="1" HorizontalAlignment="Left" Margin="0,10,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" />
                 <TextBlock x:Name="UpscalerHintText" Grid.Row="6" Grid.Column="1" Text="{DynamicResource UpscalerHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
-                <CheckBox x:Name="UpscalerAutoBox" Grid.Row="7" Grid.Column="1" Margin="0,8,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
-                  <TextBlock Text="{DynamicResource UpscalerAuto}" TextWrapping="Wrap" />
-                </CheckBox>
-                <CheckBox x:Name="UpscalerInjectBox" Grid.Row="8" Grid.Column="1" Margin="0,8,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
-                  <TextBlock Text="{DynamicResource UpscalerInject}" TextWrapping="Wrap" />
-                </CheckBox>
                 <TextBlock x:Name="FrameGenCaption" Grid.Row="9" Text="{DynamicResource FrameGen}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <ComboBox x:Name="FrameGenBox" Grid.Row="9" Grid.Column="1" HorizontalAlignment="Left" Margin="0,10,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged"
                           AutomationProperties.Name="{DynamicResource FrameGen}" />

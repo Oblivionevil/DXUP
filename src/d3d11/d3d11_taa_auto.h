@@ -273,6 +273,10 @@ namespace dxup {
     bool noTaaFor(uint32_t frames) const {
       return m_state == State::Searching && !m_everCandidate && m_searchFrames >= frames;
     }
+    // A pass that could be the game's TAA showed (or was found).
+    bool sawTaa() const {
+      return m_state != State::Searching || m_everCandidate;
+    }
     // While calibrating: the pass whose velocity is measured, and where the
     // worker adds the measurements.
     const Profile& candidateProfile() const { return m_profile; }

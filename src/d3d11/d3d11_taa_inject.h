@@ -733,9 +733,9 @@ namespace dxup {
     void lookAgain(const char* message) {
       m_stats.clear();
       m_observeFrames = 0;
-      m_observeFrom = m_frame + 1 + 300;
-      if (++m_observeRounds > 1000)
-        fail(message);
+      // After a long time without a scene (hours of menus), less often.
+      m_observeFrom = m_frame + 1 + (++m_observeRounds > 1000 ? 3600 : 300);
+      (void)message;
     }
 
     void restart(const char* message, uint32_t pause) {
@@ -763,10 +763,16 @@ namespace dxup {
       m_lostFrames = 0;
     }
 
+    // Nothing ends the search for good (a game can change its rendering
+    // between scenes): looked for again after a pause, twice as long each
+    // time, up to five minutes at 60 frames a second.
     void fail(const char* message) {
-      m_state = State::Failed;
-      logMessage(LogLevel::Warn, "%s - no injected upscaling", message);
+      m_failPause = m_failPause ? (std::min)(m_failPause * 2, 18000u) : 600u;
+      char text[256];
+      std::snprintf(text, sizeof(text), "%s - looking again in %u frames", message, m_failPause);
+      restart(text, m_failPause);
     }
+    uint32_t m_failPause = 0;
 
     static constexpr const char* kCameraFile = "dxup_upscaler_inject.txt";
 

@@ -145,7 +145,7 @@ namespace Dxup.Tests
                 "a game without settings writes none and precompiles");
             Check(text.Contains("d3d11.sgssaa = alpha") && text.Contains("dxgi.maxFrameLatency = 1") && text.Contains("d3d11.asyncShaders = true")
                && text.Contains("dxgi.lowLatency = false") && text.Contains("dxgi.maxFrameRate = 224.5") && text.Contains("dxgi.frameLimiter = latency")
-               && text.Contains("d3d11.upscaler = xess") && text.Contains("d3d11.upscalerAuto = true")
+               && text.Contains("d3d11.upscaler = xess") && !text.Contains("d3d11.upscalerAuto")
                && text.Contains("dxgi.upscale = spatial") && text.Contains("dxgi.renderScale = 0.75") && text.Contains("dxgi.sdrGamma = 2.2")
                && text.Contains("dxgi.spoofVendor = amd") && text.Contains("dxgi.upscaleSharpness = 0.5")
                && text.Contains("dxgi.customVendorId = 10de") && text.Contains("dxgi.customDeviceDesc = NVIDIA GeForce RTX 4090")

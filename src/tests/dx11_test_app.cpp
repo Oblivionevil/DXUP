@@ -26609,9 +26609,11 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     const std::string profilePath = dir + "dxup_upscaler_inject.txt";
     DeleteFileA(dumpPath.c_str());
     DeleteFileA(profilePath.c_str());
-    // The 40th upscaled frame (DXUP reads the marker when it upscales first).
+    // The 120th upscaled frame (DXUP reads the marker when it upscales first;
+    // the motion vector replay's pipelines compile in the background, slowly
+    // while the suite runs in parallel).
     if (FILE* file = std::fopen(marker.c_str(), "w")) {
-      std::fputs("40\n", file);
+      std::fputs("120\n", file);
       std::fclose(file);
     }
     struct Cleanup {
@@ -27014,6 +27016,26 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       swapChain->Present(0, 0);
       if ((frame & 15) == 0)
         dumped = GetFileAttributesA(dumpPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+      // Diagnostics (DXUP_TEST_MENU): the in-game menu opened for a while
+      // after the dump, its status line on (dxup_menu_dump.txt saves it).
+      if (dumped && std::getenv("DXUP_TEST_MENU")) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
+        if (HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name)) {
+          if (auto* words = static_cast<std::atomic<uint32_t>*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 64))) {
+            words[10].store(1);       // menuOpen (after version, setMask, 8 values)
+            words[0].fetch_add(1);    // version
+            for (int i = 0; i < 60; i++) {
+              context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
+              swapChain->Present(0, 0);
+            }
+            words[10].store(0);
+            words[0].fetch_add(1);
+            UnmapViewOfFile(words);
+          }
+          CloseHandle(mapping);
+        }
+      }
     }
     swapChain.Reset();
     context->ClearState();
@@ -27782,7 +27804,7 @@ void main(uint2 id : SV_DispatchThreadID) {
       std::atomic<int32_t> cursor;
     };
     char name[64];
-    std::snprintf(name, sizeof(name), "Local\\DXUP.Live.%lu", GetCurrentProcessId());
+    std::snprintf(name, sizeof(name), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
     HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
     Block* block = mapping ? static_cast<Block*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block))) : nullptr;
     if (!block) {
