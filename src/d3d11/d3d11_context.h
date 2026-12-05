@@ -1423,6 +1423,9 @@ namespace dxup {
       if (!prepareRecorded(RecordOp::Draw, VertexCount, 1, StartVertexLocation, 0)) return;
       flushPendingBufferUpdates();
       rebindGraphicsDrawState();
+      // Full-screen passes: a TAA pass of the game's in a pixel shader?
+      if (VertexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto && !m_isDeferred)
+        observeAutoTaaDraw();
       m_backendCtx->draw(VertexCount, 1, StartVertexLocation, 0);
     }
 
@@ -1438,6 +1441,8 @@ namespace dxup {
       if (!prepareRecorded(RecordOp::DrawIndexed, IndexCount, 1, StartIndexLocation, BaseVertexLocation)) return;
       flushPendingBufferUpdates();
       rebindGraphicsDrawState();
+      if (IndexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto && !m_isDeferred)
+        observeAutoTaaDraw();
       m_backendCtx->drawIndexed(IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
     }
 
@@ -1661,6 +1666,60 @@ namespace dxup {
       bool     viewSizeFromTexture = false;
     };
 
+    // d3d11.upscalerAuto: a full-screen draw's pixel shader textures and
+    // render targets (AutoTaa::observeDraw).
+    void observeAutoTaaDraw() {
+      if (!m_autoTaa)
+        m_autoTaa = std::make_unique<AutoTaa>();
+      if (m_autoTaa->state() != AutoTaa::State::Searching || m_autoTaa->sawDrawTaa())
+        return;
+      auto* ps = static_cast<D3D11PixelShader*>(m_state.ps.shader);
+      IBackendShader* shader = ps ? ps->GetBackendShader() : nullptr;
+      if (!shader || !m_state.om.renderTargets[0])
+        return;
+      AutoTaa::TextureUse srvs[16];
+      AutoTaa::TextureUse rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      size_t srvCount = 0, rtvCount = 0;
+      auto describe = [](ID3D11Resource* resource, DXGI_FORMAT format, UINT slot, AutoTaa::TextureUse& use) {
+        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+        if (!resource)
+          return false;
+        resource->GetType(&dim);
+        if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+          return false;
+        D3D11_TEXTURE2D_DESC desc = {};
+        static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+        use.resource = resource;
+        use.viewFormat = format;
+        use.width = desc.Width;
+        use.height = desc.Height;
+        use.slot = slot;
+        use.depth = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+        return true;
+      };
+      const UINT srvEnd = (std::min)(m_state.ps.srvSlotEnd, UINT(16));
+      for (UINT slot = 0; slot < srvEnd; slot++) {
+        auto* view = static_cast<D3D11ShaderResourceView*>(m_state.ps.srvs[slot]);
+        if (!view)
+          continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+        view->GetDesc(&desc);
+        if (describe(view->GetResourceRaw(), desc.Format, slot, srvs[srvCount]))
+          srvCount++;
+      }
+      for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++) {
+        auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[slot]);
+        if (!view)
+          continue;
+        D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+        view->GetDesc(&desc);
+        if (describe(view->GetResourceRaw(), desc.Format, slot, rtvs[rtvCount]))
+          rtvCount++;
+      }
+      if (srvCount >= 2 && rtvCount)
+        m_autoTaa->observeDraw(shader->getBytecodeHash(), srvs, srvCount, rtvs, rtvCount);
+    }
+
     // d3d11.upscalerAuto: the dispatch's textures and, while the detector
     // samples, its constant buffers as the worker sees them.
     void observeAutoTaa() {
@@ -1799,6 +1858,8 @@ namespace dxup {
         if (upscalerNow()) {
           if (m_gameTaaReplaced)
             mode = UpscalerMode::GameTaa;
+          else if (!m_injectTaa && m_autoTaa && m_autoTaa->sawDrawTaa())
+            mode = UpscalerMode::GameTaaKept;
           else if (m_injectTaa)
             mode = m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling() ? UpscalerMode::Own
                  : m_injectTaa->state() == InjectTaa::State::Calibrating ? UpscalerMode::MeasuringCamera
@@ -6808,7 +6869,10 @@ namespace dxup {
         setInjectJitter(false);
       }
       if (upscalerNow() && !m_isDeferred) {
-        if (m_injectTaa && !m_overrides.upscalerInject && m_autoTaa && m_autoTaa->state() != AutoTaa::State::Searching) {
+        // (A pixel shader TAA pass counts too: DXUP does not replace those
+        // yet, but two TAAs on top of each other are worse than one.)
+        if (m_injectTaa && !m_overrides.upscalerInject && m_autoTaa
+         && (m_autoTaa->state() != AutoTaa::State::Searching || m_autoTaa->sawDrawTaa())) {
           // The game has a TAA pass after all (d3d11.upscalerAuto found it).
           if (m_injectViewportJittered)
             setInjectJitter(false);

@@ -275,7 +275,37 @@ namespace dxup {
     }
     // A pass that could be the game's TAA showed (or was found).
     bool sawTaa() const {
-      return m_state != State::Searching || m_everCandidate;
+      return m_state != State::Searching || m_everCandidate || m_sawDrawTaa;
+    }
+    // A pixel shader TAA pass showed (which DXUP does not replace yet).
+    bool sawDrawTaa() const { return m_sawDrawTaa; }
+
+    // Full-screen draws while searching: a pixel shader that reads back, in
+    // the next frame, the color target it wrote (its history) together with
+    // a velocity texture is a TAA pass too (Unity's, some engines' own).
+    // DXUP does not replace those yet; seen in 10 frames, its own TAA stays
+    // off (two of them on top of each other only blur and shimmer).
+    void observeDraw(uint64_t hash, const TextureUse* srvs, size_t srvCount, const TextureUse* rtvs, size_t rtvCount) {
+      if (m_state != State::Searching || !hash || !rtvCount || m_sawDrawTaa)
+        return;
+      auto& written = m_drawWrittenNow[hash];
+      for (size_t i = 0; i < rtvCount; i++) {
+        if (isColorFormat(rtvs[i].viewFormat))
+          written.insert(rtvs[i].resource);
+      }
+      auto previous = m_drawWrittenBefore.find(hash);
+      if (previous == m_drawWrittenBefore.end())
+        return;
+      bool history = false, velocity = false;
+      for (size_t i = 0; i < srvCount; i++) {
+        // The history: as large as a target it writes (not a 1x1 exposure).
+        if (previous->second.count(srvs[i].resource) && isColorFormat(srvs[i].viewFormat)
+         && srvs[i].width * 2 >= rtvs[0].width && srvs[i].height * 2 >= rtvs[0].height)
+          history = true;
+        velocity |= isVelocityFormat(srvs[i].viewFormat);
+      }
+      if (history && velocity)
+        m_drawFeedbackNow.insert(hash);
     }
     // While calibrating: the pass whose velocity is measured, and where the
     // worker adds the measurements.
@@ -482,6 +512,17 @@ namespace dxup {
       m_writtenNow.clear();
       m_candidatesNow.clear();
       m_dispatchIndex = 0;
+      for (uint64_t hash : m_drawFeedbackNow) {
+        if (++m_drawFeedbackFrames[hash] >= 10 && !m_sawDrawTaa) {
+          m_sawDrawTaa = true;
+          m_everCandidate = true;
+          logMessage(LogLevel::Warn, "upscalerAuto: a pixel shader TAA pass %016llx (it reads back its own output with a "
+            "velocity texture) - not replaced yet, DXUP's own TAA stays off", static_cast<unsigned long long>(hash));
+        }
+      }
+      m_drawWrittenBefore.swap(m_drawWrittenNow);
+      m_drawWrittenNow.clear();
+      m_drawFeedbackNow.clear();
     }
 
     void endSampleFrame() {
@@ -718,6 +759,11 @@ namespace dxup {
     bool     m_logged = false;
     bool     m_floatVelocity = false;
     bool     m_everCandidate = false;
+    // Pixel shader TAA passes (observeDraw).
+    std::unordered_map<uint64_t, std::unordered_set<ID3D11Resource*>> m_drawWrittenNow, m_drawWrittenBefore;
+    std::unordered_set<uint64_t> m_drawFeedbackNow;
+    std::unordered_map<uint64_t, uint32_t> m_drawFeedbackFrames;
+    bool     m_sawDrawTaa = false;
     uint32_t m_searchFrames = 0;
     std::shared_ptr<d3d12::VelocityCalibration> m_calibration;
     uint32_t m_calibrationFrames = 0;

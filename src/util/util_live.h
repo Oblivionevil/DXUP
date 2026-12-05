@@ -57,6 +57,7 @@ namespace dxup {
     MeasuringCamera,   // DXUP's own: measuring the camera
     Own,               // DXUP's own temporal anti-aliasing runs
     LookingForTaa,     // looking for a TAA pass of the game's
+    GameTaaKept,       // the game's TAA (a pixel shader pass, not replaced yet) runs
   };
 
   // The process's block (zeroed by Windows: nothing set); null when shared
