@@ -2985,8 +2985,9 @@ namespace dxup::d3d12 {
     D3D12_VIEWPORT d3d12Viewports[kMaxViewports] = {};
     count = (std::min)(count, uint32_t(kMaxViewports));
     for (uint32_t i = 0; i < count; i++) {
-      d3d12Viewports[i].TopLeftX = viewports[i].x;
-      d3d12Viewports[i].TopLeftY = viewports[i].y;
+      // (Deferred contexts' scene draws: the frame's jitter.)
+      d3d12Viewports[i].TopLeftX = viewports[i].x + m_viewportShift[0];
+      d3d12Viewports[i].TopLeftY = viewports[i].y + m_viewportShift[1];
       d3d12Viewports[i].Width    = viewports[i].width;
       d3d12Viewports[i].Height   = viewports[i].height;
       d3d12Viewports[i].MinDepth = viewports[i].minDepth;

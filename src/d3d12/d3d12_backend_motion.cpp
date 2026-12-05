@@ -93,6 +93,9 @@ float2 main(In i) : SV_Target {
         m_pendingUploads.push_back(std::move(upload));
       m_motionHeldUploads[1].swap(m_motionHeldUploads[0]);
       m_motionHeldUploads[0].clear();
+      m_motionHeldLists[1].swap(m_motionHeldLists[0]);
+      m_motionHeldLists[0].clear();
+      m_deferredInjectHeld = false;
       m_motionHeldBytes[1] = m_motionHeldBytes[0];
       m_motionHeldBytes[0] = 0;
       m_motionFrame = frame;
@@ -127,6 +130,9 @@ float2 main(In i) : SV_Target {
         m_pendingUploads.push_back(std::move(upload));
       held.clear();
     }
+    m_motionHeldLists[0].clear();
+    m_motionHeldLists[1].clear();
+    m_deferredInjectHeld = false;
     m_motionHeldBytes[0] = m_motionHeldBytes[1] = 0;
     m_motionDraws[0].clear();
     m_motionDraws[1].clear();
@@ -134,6 +140,63 @@ float2 main(In i) : SV_Target {
     m_motionHold = false;
     m_motionFrame = UINT64_MAX;
     m_motionIdleFrames = 0;
+  }
+
+  void D3D12BackendContext::beginDeferredInject(std::shared_ptr<DeferredInjectTable> table) {
+    ContextLock ctxLock(*this);
+    m_deferredInject = std::move(table);
+    m_deferredInjectHeld = false;
+  }
+
+  void D3D12BackendContext::deferredInjectMarker(uint64_t serial, uint32_t index) {
+    ContextLock ctxLock(*this);
+    // Another list's markers (one nested in this list) are not this table's.
+    const DeferredInjectTable* table = m_deferredInject.get();
+    if (!table || table->serial != serial || index >= table->decisions.size())
+      return;
+    const DeferredInjectDecision& decision = table->decisions[index];
+    for (const auto& fn : decision.before)
+      fn(this);
+    if (decision.jittered)
+      setViewportShift(decision.jitter[0], decision.jitter[1]);
+    else
+      setViewportShift(0.0f, 0.0f);
+    if (decision.capture) {
+      setDrawCapture(true, decision.frame);
+      // The list's own buffers (its constants) stay until the draws were
+      // drawn again.
+      if (!m_deferredInjectHeld && table->list) {
+        m_motionHeldLists[0].push_back(table->list);
+        m_deferredInjectHeld = true;
+      }
+    } else if (m_drawCapture) {
+      m_drawCapture = false;
+    }
+  }
+
+  void D3D12BackendContext::endDeferredInject(bool capture, uint64_t frame) {
+    ContextLock ctxLock(*this);
+    m_deferredInject.reset();
+    setViewportShift(0.0f, 0.0f);
+    if (capture)
+      setDrawCapture(true, frame);
+    else
+      m_drawCapture = false;
+  }
+
+  void D3D12BackendContext::setViewportShift(float x, float y) {
+    if (x == m_viewportShift[0] && y == m_viewportShift[1])
+      return;
+    const float dx = x - m_viewportShift[0];
+    const float dy = y - m_viewportShift[1];
+    m_viewportShift[0] = x;
+    m_viewportShift[1] = y;
+    for (uint32_t i = 0; i < m_trackedViewportCount; i++) {
+      m_trackedViewports[i].TopLeftX += dx;
+      m_trackedViewports[i].TopLeftY += dy;
+    }
+    if (m_trackedViewportCount)
+      m_cmdList->RSSetViewports(m_trackedViewportCount, m_trackedViewports);
   }
 
   bool D3D12BackendContext::holdForMotion(Rc<IBackendBuffer>& buffer) {

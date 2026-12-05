@@ -9,6 +9,7 @@
 #include "d3d11_view_validation.h"
 #include "d3d11_shader_validation.h"
 #include "d3d11_shared_resource.h"
+#include "d3d11_inject_events.h"
 
 #include <d3d11_4.h>
 #include <intrin.h>
@@ -3360,6 +3361,9 @@ namespace dxup {
     const Rc<IBackendCommandList>& GetBackendCommandList() const { return m_commands; }
     const std::vector<RecordedDiscard>& GetDiscards() const { return m_discards; }
     const std::vector<RecordedMsaaUse>& GetMsaaUses() const { return m_msaaUses; }
+    // The upscaler's view of the list's draws (d3d11_inject_events.h).
+    const std::shared_ptr<const RecordedInjectEvents>& GetInjectEvents() const { return m_injectEvents; }
+    void SetInjectEvents(std::shared_ptr<const RecordedInjectEvents> events) { m_injectEvents = std::move(events); }
 
   private:
     std::atomic<ULONG> m_refCount;
@@ -3367,6 +3371,7 @@ namespace dxup {
     Rc<IBackendCommandList> m_commands;
     std::vector<RecordedDiscard> m_discards;
     std::vector<RecordedMsaaUse> m_msaaUses;
+    std::shared_ptr<const RecordedInjectEvents> m_injectEvents;
     ComPrivateData     m_privateData;
   };
 

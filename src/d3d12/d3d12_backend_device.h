@@ -348,6 +348,11 @@ namespace dxup::d3d12 {
     // into the buffer's memory in place (copies, updates without a new
     // slice): last frame's constants are where they were while it stands.
     uint64_t replayId() const { return m_replayId; }
+    // New memory of the same buffer (renamed): the same number.
+    void inheritReplayId(const IBackendBuffer* from) {
+      if (from)
+        m_replayId = static_cast<const D3D12BackendBuffer*>(from)->m_replayId;
+    }
     uint32_t inPlaceWrites = 0;
 
     D3D12_RESOURCE_STATES getCurrentState() const { return m_sharedState ? *m_sharedState : m_currentState; }

@@ -179,7 +179,11 @@ comparisons. Transparencies (particles, glass, fog) get a reactive mask: DXUP
 copies the scene before its first transparent draw and marks where the frame
 differs from that copy, so DLSS, FSR, XeSS and DXUP's own upscaler lean on the
 current frame there instead of smearing the history (a deferred renderer's
-lights, which read its G-buffer, do not count as transparencies).
+lights, which read its G-buffer, do not count as transparencies). Scenes drawn
+with 4x MSAA (resolved before post-processing) and scenes recorded into
+deferred contexts' command lists (games that draw with several threads) work
+the same way: DXUP looks at a list's draws when the list runs and jitters and
+records them at their place in it.
 
 With DXUP's own TAA, `d3d11.upscalerQuality = quality|balanced|
 performance|ultra` makes the game render smaller (FidelityFX's size for the

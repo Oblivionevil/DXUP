@@ -1424,8 +1424,12 @@ namespace dxup {
       flushPendingBufferUpdates();
       rebindGraphicsDrawState();
       // Full-screen passes: a TAA pass of the game's in a pixel shader?
-      if (VertexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto && !m_isDeferred)
-        observeAutoTaaDraw();
+      if (VertexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto) {
+        if (m_isDeferred)
+          recordInjectTaaUses(VertexCount);
+        else
+          observeAutoTaaDraw();
+      }
       m_backendCtx->draw(VertexCount, 1, StartVertexLocation, 0);
     }
 
@@ -1441,8 +1445,12 @@ namespace dxup {
       if (!prepareRecorded(RecordOp::DrawIndexed, IndexCount, 1, StartIndexLocation, BaseVertexLocation)) return;
       flushPendingBufferUpdates();
       rebindGraphicsDrawState();
-      if (IndexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto && !m_isDeferred)
-        observeAutoTaaDraw();
+      if (IndexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto) {
+        if (m_isDeferred)
+          recordInjectTaaUses(IndexCount);
+        else
+          observeAutoTaaDraw();
+      }
       m_backendCtx->drawIndexed(IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
     }
 
@@ -1642,6 +1650,8 @@ namespace dxup {
       flushPendingBufferUpdates();
       if (m_injectTaa)
         injectObserveDispatch();
+      else if (injectRecording())
+        recordInjectDispatch();
       rebindComputeDispatchState();
       if (upscalerNow() && m_overrides.upscalerAuto && !m_isDeferred)
         observeAutoTaa();
@@ -2075,16 +2085,20 @@ namespace dxup {
       return uint32_t(liveInt(LiveSetting::Upscaler, int32_t(m_overrides.upscaler)));
     }
 
+    void ensureInjectTaa() {
+      if (m_injectTaa)
+        return;
+      m_injectTaa = std::make_unique<InjectTaa>();
+      logMessage(LogLevel::Warn, "upscalerInject: looking for the scene");
+      // d3d11.upscalerQuality: the render size's share of the output, and
+      // as many jitter phases as cover each output pixel.
+      static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+      const float ratio = kRatios[(std::min)(m_overrides.upscalerQuality, 4u)];
+      m_injectTaa->setJitterPhases(uint32_t(8.0f * ratio * ratio + 0.5f));
+    }
+
     void injectObserveDraw() {
-      if (!m_injectTaa) {
-        m_injectTaa = std::make_unique<InjectTaa>();
-        logMessage(LogLevel::Warn, "upscalerInject: looking for the scene");
-        // d3d11.upscalerQuality: the render size's share of the output, and
-        // as many jitter phases as cover each output pixel.
-        static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
-        const float ratio = kRatios[(std::min)(m_overrides.upscalerQuality, 4u)];
-        m_injectTaa->setJitterPhases(uint32_t(8.0f * ratio * ratio + 0.5f));
-      }
+      ensureInjectTaa();
       if (m_injectTaa->state() == InjectTaa::State::Failed) {
         if (m_injectViewportJittered)
           setInjectJitter(false);
@@ -2092,14 +2106,22 @@ namespace dxup {
         return;
       }
       injectTrace("draw");
+      fillInjectEvent(m_injectScratch);
+      injectObserveEvent(m_injectScratch, nullptr);
+    }
+
+    // The bound draw state as the upscaler looks at it (and as deferred
+    // contexts record it, recordInjectEvent).
+    void fillInjectEvent(RecordedInjectEvent& e) const {
+      e.kind = RecordedInjectEvent::Kind::Draw;
       auto* dsvView = static_cast<D3D11DepthStencilView*>(m_state.om.depthStencilView);
+      e.depth = dsvView ? dsvView->GetResourceRaw() : nullptr;
+      for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+        auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[i]);
+        e.targets[i] = view ? view->GetResourceRaw() : nullptr;
+      }
       auto* rtv = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[0]);
-      // The frame without its interface: the back buffer before the first
-      // blended draw into it after the upscaler's place (post-processing
-      // writes it opaque, the interface blends). For d3d11.upscalerQuality
-      // and frame generation.
-      if ((m_overrides.upscalerQuality != 0 || m_overrides.frameGeneration) && m_injectTaa->inserted())
-        watchHudless(rtv);
+      e.swapChainTarget = rtv && isSwapChainView(rtv);
       // The default state: depth test LESS, depth writes on.
       D3D11_DEPTH_STENCIL_DESC ds = {};
       ds.DepthEnable = TRUE;
@@ -2107,9 +2129,44 @@ namespace dxup {
       ds.DepthFunc = D3D11_COMPARISON_LESS;
       if (m_state.om.depthStencilState)
         m_state.om.depthStencilState->GetDesc(&ds);
-      const bool greater = ds.DepthFunc == D3D11_COMPARISON_GREATER || ds.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL;
-      const bool scene = m_injectTaa->observeDraw(dsvView ? dsvView->GetResourceRaw() : nullptr,
-        rtv ? rtv->GetResourceRaw() : nullptr, ds.DepthEnable != FALSE, greater);
+      e.depthEnable = ds.DepthEnable != FALSE;
+      e.depthWrite = ds.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
+      e.depthFunc = ds.DepthFunc;
+      D3D11_BLEND_DESC blend = {};
+      if (m_state.om.blendState)
+        m_state.om.blendState->GetDesc(&blend);
+      e.blend = blend.RenderTarget[0].BlendEnable != FALSE;
+      e.hash = 0;
+      if (auto* ps = static_cast<D3D11PixelShader*>(m_state.ps.shader))
+        e.hash = ps->GetBackendShader() ? ps->GetBackendShader()->getBytecodeHash() : 0;
+      else if (auto* vs = static_cast<D3D11VertexShader*>(m_state.vs.shader))
+        e.hash = vs->GetBackendShader() ? vs->GetBackendShader()->getBytecodeHash() : 0;
+      e.reads.clear();
+      for (UINT word = 0; word < 2; word++) {
+        for (uint64_t bits = m_state.ps.srvMask[word]; bits; bits &= bits - 1) {
+          if (ID3D11Resource* resource = m_state.ps.srvResources[word * 64 + lowestSetBit(bits)])
+            e.reads.push_back(resource);
+        }
+      }
+    }
+
+    static bool eventReads(const RecordedInjectEvent& e, ID3D11Resource* resource) {
+      return resource && std::find(e.reads.begin(), e.reads.end(), resource) != e.reads.end();
+    }
+
+    // A draw as the upscaler sees it: the immediate context's own (decision
+    // null: jitter and capture go to the bound state at once) or one a
+    // command list recorded (what it gets goes into the decision, DXUP's
+    // backend work into m_injectSink).
+    void injectObserveEvent(const RecordedInjectEvent& e, d3d12::D3D12BackendContext::DeferredInjectDecision* decision) {
+      // The frame without its interface: the back buffer before the first
+      // blended draw into it after the upscaler's place (post-processing
+      // writes it opaque, the interface blends). For d3d11.upscalerQuality
+      // and frame generation.
+      if ((m_overrides.upscalerQuality != 0 || m_overrides.frameGeneration) && m_injectTaa->inserted())
+        watchHudless(e.targets[0], e.swapChainTarget, e.blend);
+      const bool greater = e.depthFunc == D3D11_COMPARISON_GREATER || e.depthFunc == D3D11_COMPARISON_GREATER_EQUAL;
+      const bool scene = m_injectTaa->observeDraw(e.depth, e.targets[0], e.depthEnable, greater);
       if (scene) {
         m_injectTaa->noteSceneDraw();
         // Scene-depth draws after the upscaler (interface) are not jittered,
@@ -2117,38 +2174,307 @@ namespace dxup {
         // geometry again (Trine 4's glow mask) and match the jittered depth
         // only with the same jitter (else the test fails on part of the
         // pixels, a different part each frame: flickering glow).
-        const bool equalDepth = ds.DepthFunc == D3D11_COMPARISON_EQUAL || ds.DepthFunc == D3D11_COMPARISON_LESS_EQUAL
-          || ds.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL;
+        const bool equalDepth = e.depthFunc == D3D11_COMPARISON_EQUAL || e.depthFunc == D3D11_COMPARISON_LESS_EQUAL
+          || e.depthFunc == D3D11_COMPARISON_GREATER_EQUAL;
         const bool jitter = (m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling())
-          && (!m_injectTaa->inserted() || (equalDepth && !(rtv && isSwapChainView(rtv))))
+          && (!m_injectTaa->inserted() || (equalDepth && !e.swapChainTarget))
           && m_injectReady->load(std::memory_order_relaxed);
-        if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
-          setInjectJitter(jitter);
         // Recorded for the motion of moving objects: the jittered scene
         // draws before the upscaler's place (while the camera is measured
         // too: it is measured against them).
         const bool calibrating = m_injectTaa->state() == InjectTaa::State::Calibrating;
-        setInjectCapture((jitter || calibrating) && !m_injectTaa->inserted());
+        const bool capture = (jitter || calibrating) && !m_injectTaa->inserted();
+        if (decision) {
+          decision->jittered = jitter;
+          if (jitter)
+            injectJitterValue(decision->jitter);
+          decision->capture = capture;
+          decision->frame = m_injectTaa->frame();
+        } else {
+          if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
+            setInjectJitter(jitter);
+          setInjectCapture(capture);
+        }
         if (jitter && !m_injectTaa->inserted())
-          injectWatchTransparency(ds, rtv);
-        if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())
-          snapshotInjectCameras(wanted);
+          injectWatchTransparency(e);
+        if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted()) {
+          if (decision) {
+            for (const auto& camera : e.cameras) {
+              if ((wanted & (1u << camera.first)) && camera.first < taa_inject::CameraStore::kSlots) {
+                m_injectTaa->cameras()->put(camera.first, m_injectTaa->frame(), camera.second);
+                m_injectTaa->cameraSlotTaken(camera.first);
+              }
+            }
+          } else {
+            snapshotInjectCameras(wanted);
+          }
+        }
         return;
       }
-      setInjectCapture(false);
+      if (!decision) {
+        setInjectCapture(false);
+        if (m_injectViewportJittered)
+          setInjectJitter(false);
+      }
+      ID3D11Resource* color = m_injectTaa->color();
+      if (m_injectTaa->wantsColorReads() && eventReads(e, color))
+        m_injectTaa->noteColorRead(e.hash);
+      if (m_injectTaa->wantsLitWrites() && e.targets[0] && !e.swapChainTarget && eventReads(e, color))
+        m_injectTaa->noteLitWrite(injectLitTarget(e.targets[0], color));
+      if (m_injectTaa->beforeOtherEvent(e.hash))
+        runInjectedPass();
+    }
+
+    // A dispatch a command list recorded.
+    void injectObserveRecordedDispatch(const RecordedInjectEvent& e) {
+      ID3D11Resource* color = m_injectTaa->color();
+      if (m_injectTaa->wantsColorReads() && eventReads(e, color))
+        m_injectTaa->noteColorRead(e.hash);
+      if (m_injectTaa->wantsLitWrites() && e.uav0 && eventReads(e, color))
+        m_injectTaa->noteLitWrite(injectLitTarget(e.uav0, color));
+      if (m_injectTaa->beforeOtherEvent(e.hash))
+        runInjectedPass();
+    }
+
+    // Backend work of the upscaler's: in order now, or (while a command
+    // list's events are looked at) at the recorded draw's place.
+    void injectOnBackend(std::function<void(IBackendContext*)> fn) {
+      if (m_injectSink)
+        m_injectSink->push_back(std::move(fn));
+      else
+        m_backendCtx->executeOnBackend(std::move(fn));
+    }
+
+    // The game's TAA pass took over (d3d11.upscalerAuto found one, also a
+    // pixel shader pass: two TAAs on top of each other are worse than one).
+    bool injectTakenOver() {
+      if (!m_injectTaa || m_overrides.upscalerInject || !m_autoTaa
+       || (m_autoTaa->state() == AutoTaa::State::Searching && !m_autoTaa->sawDrawTaa()))
+        return false;
       if (m_injectViewportJittered)
         setInjectJitter(false);
-      uint64_t hash = 0;
-      if (auto* ps = static_cast<D3D11PixelShader*>(m_state.ps.shader))
-        hash = ps->GetBackendShader() ? ps->GetBackendShader()->getBytecodeHash() : 0;
-      else if (auto* vs = static_cast<D3D11VertexShader*>(m_state.vs.shader))
-        hash = vs->GetBackendShader() ? vs->GetBackendShader()->getBytecodeHash() : 0;
-      if (m_injectTaa->wantsColorReads() && readsResource(m_state.ps, m_injectTaa->color()))
-        m_injectTaa->noteColorRead(hash);
-      if (m_injectTaa->wantsLitWrites() && rtv && !isSwapChainView(rtv) && readsResource(m_state.ps, m_injectTaa->color()))
-        m_injectTaa->noteLitWrite(injectLitTarget(rtv->GetResourceRaw(), m_injectTaa->color()));
-      if (m_injectTaa->beforeOtherEvent(hash))
-        runInjectedPass();
+      setInjectCapture(false);
+      m_injectTaa.reset();
+      logMessage(LogLevel::Warn, "upscalerInject: the game's TAA pass takes over");
+      return true;
+    }
+
+    // ---- Deferred contexts: their draws for the upscaler ----
+
+    // Whether this deferred context records what the upscaler needs.
+    bool injectRecording() const {
+      return m_isDeferred && upscalerNow() && (m_overrides.upscalerAuto || m_overrides.upscalerInject);
+    }
+
+    RecordedInjectEvent& newInjectEvent() {
+      if (!m_injectEvents) {
+        static std::atomic<uint64_t> s_serial{ 0 };
+        m_injectEvents = std::make_shared<RecordedInjectEvents>();
+        m_injectEvents->serial = ++s_serial;
+        m_injectListCameras = 0;
+      }
+      m_injectEvents->events.emplace_back();
+      return m_injectEvents->events.back();
+    }
+
+    // The marker of the last event: the decision taken when the list runs
+    // is applied here.
+    void injectEventMarker() {
+      const uint64_t serial = m_injectEvents->serial;
+      const uint32_t index = uint32_t(m_injectEvents->events.size() - 1);
+      m_backendCtx->executeOnBackend([serial, index](IBackendContext* backend) {
+        static_cast<d3d12::D3D12BackendContext*>(backend)->deferredInjectMarker(serial, index);
+      });
+    }
+
+    void recordInjectDraw() {
+      RecordedInjectEvent& e = newInjectEvent();
+      fillInjectEvent(e);
+      // The camera: the vertex shader constants of the list's first draw
+      // with the depth test binding each slot (the immediate context takes
+      // those it looks for from them).
+      if (e.depth && e.depthEnable) {
+        for (UINT slot = 0; slot < taa_inject::CameraStore::kSlots; slot++) {
+          if ((m_injectListCameras & (1u << slot)) || !m_state.vs.constantBuffers[slot])
+            continue;
+          std::vector<uint8_t> bytes;
+          if (injectCameraBytes(slot, bytes)) {
+            m_injectListCameras |= 1u << slot;
+            e.cameras.emplace_back(uint8_t(slot), std::move(bytes));
+          }
+        }
+      }
+      injectEventMarker();
+    }
+
+    static bool describeTextureUse(ID3D11Resource* resource, DXGI_FORMAT format, UINT slot, RecordedTextureUse& use) {
+      D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      if (!resource)
+        return false;
+      resource->GetType(&dim);
+      if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return false;
+      D3D11_TEXTURE2D_DESC desc = {};
+      static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+      use.resource = resource;
+      use.viewFormat = format;
+      use.width = desc.Width;
+      use.height = desc.Height;
+      use.slot = slot;
+      use.depth = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+      return true;
+    }
+
+    // A full-screen draw's textures, for the search for a game's TAA.
+    void recordInjectTaaUses(UINT count) {
+      if (!m_injectEvents || m_injectEvents->events.empty() || count > 6)
+        return;
+      RecordedInjectEvent& e = m_injectEvents->events.back();
+      e.vertexCount = count;
+      const UINT srvEnd = (std::min)(m_state.ps.srvSlotEnd, UINT(16));
+      for (UINT slot = 0; slot < srvEnd; slot++) {
+        auto* view = static_cast<D3D11ShaderResourceView*>(m_state.ps.srvs[slot]);
+        if (!view)
+          continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+        view->GetDesc(&desc);
+        RecordedTextureUse use;
+        if (describeTextureUse(view->GetResourceRaw(), desc.Format, slot, use))
+          e.srvUses.push_back(use);
+      }
+      for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; slot++) {
+        auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[slot]);
+        if (!view)
+          continue;
+        D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+        view->GetDesc(&desc);
+        RecordedTextureUse use;
+        if (describeTextureUse(view->GetResourceRaw(), desc.Format, slot, use))
+          e.targetUses.push_back(use);
+      }
+    }
+
+    void recordInjectDispatch() {
+      RecordedInjectEvent& e = newInjectEvent();
+      e.kind = RecordedInjectEvent::Kind::Dispatch;
+      auto* cs = static_cast<D3D11ComputeShader*>(m_state.cs.shader);
+      e.hash = cs && cs->GetBackendShader() ? cs->GetBackendShader()->getBytecodeHash() : 0;
+      for (UINT word = 0; word < 2; word++) {
+        for (uint64_t bits = m_state.cs.srvMask[word]; bits; bits &= bits - 1) {
+          if (ID3D11Resource* resource = m_state.cs.srvResources[word * 64 + lowestSetBit(bits)])
+            e.reads.push_back(resource);
+        }
+      }
+      if (m_state.cs.uavs[0]) {
+        ComPtr<ID3D11Resource> uavResource;
+        m_state.cs.uavs[0]->GetResource(uavResource.GetAddressOf());
+        e.uav0 = uavResource.Get();
+      }
+      if (m_overrides.upscalerAuto) {
+        const UINT srvEnd = (std::min)(m_state.cs.srvSlotEnd, UINT(D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT_MAX));
+        for (UINT slot = 0; slot < srvEnd; slot++) {
+          auto* view = static_cast<D3D11ShaderResourceView*>(m_state.cs.srvs[slot]);
+          if (!view)
+            continue;
+          D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+          view->GetDesc(&desc);
+          RecordedTextureUse use;
+          if (describeTextureUse(view->GetResourceRaw(), desc.Format, slot, use))
+            e.srvUses.push_back(use);
+        }
+        const UINT uavEnd = (std::min)(m_state.cs.uavSlotEnd, UINT(D3D11_1_UAV_SLOT_COUNT_MAX));
+        for (UINT slot = 0; slot < uavEnd; slot++) {
+          auto* view = static_cast<D3D11UnorderedAccessView*>(m_state.cs.uavs[slot]);
+          if (!view)
+            continue;
+          D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {};
+          view->GetDesc(&desc);
+          RecordedTextureUse use;
+          if (describeTextureUse(view->GetResourceRaw(), desc.Format, slot, use))
+            e.targetUses.push_back(use);
+        }
+      }
+      injectEventMarker();
+    }
+
+    void recordInjectDepthClear(ID3D11Resource* depth, float value) {
+      RecordedInjectEvent& e = newInjectEvent();
+      e.kind = RecordedInjectEvent::Kind::ClearDepth;
+      e.depth = depth;
+      e.clearDepth = value;
+    }
+
+    // ExecuteCommandList on the immediate context: the list's events as if
+    // they were this context's draws, in order; what each gets goes to the
+    // worker with the list (null: nothing to do).
+    std::shared_ptr<d3d12::D3D12BackendContext::DeferredInjectTable> runRecordedInjectEvents(
+        const RecordedInjectEvents& events, const Rc<IBackendCommandList>& list) {
+      // (Forced MSAA keeps its own copies of the scene: not with lists.)
+      if (m_isDeferred || !upscalerNow() || m_device->HasForcedMsaa())
+        return nullptr;
+      auto table = std::make_shared<d3d12::D3D12BackendContext::DeferredInjectTable>();
+      table->serial = events.serial;
+      table->list = list;
+      table->decisions.resize(events.events.size());
+      bool used = false;
+      for (size_t index = 0; index < events.events.size(); index++) {
+        const RecordedInjectEvent& e = events.events[index];
+        if (e.kind == RecordedInjectEvent::Kind::ClearDepth) {
+          if (m_depthClears.size() > 64)
+            m_depthClears.clear();
+          m_depthClears[e.depth] = e.clearDepth;
+          continue;
+        }
+        if (m_overrides.upscalerAuto)
+          observeAutoTaaEvent(e);
+        if (e.kind == RecordedInjectEvent::Kind::Dispatch) {
+          if (!m_injectTaa || m_injectTaa->state() == InjectTaa::State::Failed)
+            continue;
+          m_injectSink = &table->decisions[index].before;
+          injectObserveRecordedDispatch(e);
+          m_injectSink = nullptr;
+          used = true;
+          continue;
+        }
+        if (injectTakenOver() || !(m_injectTaa || m_overrides.upscalerInject || injectWanted()))
+          continue;
+        ensureInjectTaa();
+        if (m_injectTaa->state() == InjectTaa::State::Failed)
+          continue;
+        m_injectSink = &table->decisions[index].before;
+        injectObserveEvent(e, &table->decisions[index]);
+        m_injectSink = nullptr;
+        used = true;
+      }
+      return used ? table : nullptr;
+    }
+
+    // A recorded full-screen draw or dispatch for d3d11.upscalerAuto (a TAA
+    // pass of the game's in a command list keeps DXUP's own TAA off).
+    void observeAutoTaaEvent(const RecordedInjectEvent& e) {
+      if (e.srvUses.empty() || e.targetUses.empty())
+        return;
+      if (!m_autoTaa)
+        m_autoTaa = std::make_unique<AutoTaa>();
+      if (m_autoTaa->state() != AutoTaa::State::Searching)
+        return;
+      std::vector<AutoTaa::TextureUse> srvs(e.srvUses.size()), targets(e.targetUses.size());
+      auto convert = [](const RecordedTextureUse& from, AutoTaa::TextureUse& to) {
+        to.resource = from.resource;
+        to.viewFormat = from.viewFormat;
+        to.width = from.width;
+        to.height = from.height;
+        to.slot = from.slot;
+        to.depth = from.depth;
+      };
+      for (size_t i = 0; i < srvs.size(); i++)
+        convert(e.srvUses[i], srvs[i]);
+      for (size_t i = 0; i < targets.size(); i++)
+        convert(e.targetUses[i], targets[i]);
+      if (e.kind == RecordedInjectEvent::Kind::Dispatch)
+        m_autoTaa->observeDispatch(e.hash, srvs.data(), srvs.size(), targets.data(), targets.size());
+      else if (!m_autoTaa->sawDrawTaa() && srvs.size() >= 2)
+        m_autoTaa->observeDraw(e.hash, srvs.data(), srvs.size(), targets.data(), targets.size());
     }
 
     // The target a pass reading the scene color writes (its render target
@@ -2217,14 +2543,15 @@ namespace dxup {
       D3D11_BLEND_DESC blend = {};
       if (m_state.om.blendState)
         m_state.om.blendState->GetDesc(&blend);
-      if (!blend.RenderTarget[0].BlendEnable)
+      watchHudless(rtv->GetResourceRaw(), true, blend.RenderTarget[0].BlendEnable != FALSE);
+    }
+    void watchHudless(ID3D11Resource* target, bool swapChainTarget, bool blend) {
+      if (m_injectHudlessTaken || !target || !swapChainTarget || !blend)
         return;
       m_injectHudlessTaken = true;
-      ComPtr<ID3D11Resource> resource;
-      rtv->GetResource(resource.GetAddressOf());
-      readForcedMsaa(resource.Get());
-      if (IBackendImage* image = getBackendImage(resource.Get()))
-        m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
+      readForcedMsaa(target);
+      if (IBackendImage* image = getBackendImage(target))
+        injectOnBackend([image](IBackendContext* backend) {
           static_cast<d3d12::D3D12BackendContext*>(backend)->captureHudless(image);
         });
     }
@@ -2237,35 +2564,28 @@ namespace dxup {
     // scene color after it makes the copy stale (a forward renderer's decals
     // between its opaque draws); the next transparent draw copies again, at
     // most four times a frame.
-    void injectWatchTransparency(const D3D11_DEPTH_STENCIL_DESC& ds, D3D11RenderTargetView* rtv) {
-      ID3D11Resource* target = rtv ? rtv->GetResourceRaw() : nullptr;
+    void injectWatchTransparency(const RecordedInjectEvent& e) {
+      ID3D11Resource* target = e.targets[0];
       if (!target)
         return;
-      if (ds.DepthEnable && ds.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL) {
-        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
-          auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[i]);
-          ID3D11Resource* resource = view ? view->GetResourceRaw() : nullptr;
+      if (e.depthEnable && e.depthWrite) {
+        for (ID3D11Resource* resource : e.targets) {
           if (resource && m_injectSceneTargets.size() < 8
            && std::find(m_injectSceneTargets.begin(), m_injectSceneTargets.end(), resource) == m_injectSceneTargets.end())
             m_injectSceneTargets.push_back(resource);
         }
         if (m_injectOpaqueTaken && target == m_injectTaa->color()) {
           m_injectOpaqueTaken = false;
-          m_backendCtx->executeOnBackend([](IBackendContext* backend) {
+          injectOnBackend([](IBackendContext* backend) {
             static_cast<d3d12::D3D12BackendContext*>(backend)->dropOpaqueScene();
           });
         }
         return;
       }
-      if (m_injectOpaqueTaken || m_injectOpaqueCaptures >= 4 || target != m_injectTaa->color())
-        return;
-      D3D11_BLEND_DESC blend = {};
-      if (m_state.om.blendState)
-        m_state.om.blendState->GetDesc(&blend);
-      if (!blend.RenderTarget[0].BlendEnable)
+      if (m_injectOpaqueTaken || m_injectOpaqueCaptures >= 4 || target != m_injectTaa->color() || !e.blend)
         return;
       for (ID3D11Resource* resource : m_injectSceneTargets) {
-        if (resource != target && readsResource(m_state.ps, resource))
+        if (resource != target && eventReads(e, resource))
           return;
       }
       IBackendImage* image = getBackendImage(target);
@@ -2273,7 +2593,7 @@ namespace dxup {
         return;
       m_injectOpaqueTaken = true;
       m_injectOpaqueCaptures++;
-      m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
+      injectOnBackend([image](IBackendContext* backend) {
         static_cast<d3d12::D3D12BackendContext*>(backend)->captureOpaqueScene(image);
       });
     }
@@ -2305,6 +2625,15 @@ namespace dxup {
       });
     }
 
+    // This frame's jitter in render pixels. d3d11.upscalerJitterScale
+    // scales the shift too (the upscaler is told the same; 0 turns DXUP's
+    // jitter off for diagnostics).
+    void injectJitterValue(float jitter[2]) {
+      m_injectTaa->jitter(jitter);
+      jitter[0] *= m_overrides.upscalerJitterScale[0];
+      jitter[1] *= m_overrides.upscalerJitterScale[1];
+    }
+
     // The bound viewports, shifted by this frame's jitter or not.
     void setInjectJitter(bool on) {
       if (!on)
@@ -2316,13 +2645,8 @@ namespace dxup {
       if (!m_state.rs.numViewports)
         return;
       float jitter[2] = {};
-      if (on) {
-        // d3d11.upscalerJitterScale scales the shift too (the upscaler is
-        // told the same; 0 turns DXUP's jitter off for diagnostics).
-        m_injectTaa->jitter(jitter);
-        jitter[0] *= m_overrides.upscalerJitterScale[0];
-        jitter[1] *= m_overrides.upscalerJitterScale[1];
-      }
+      if (on)
+        injectJitterValue(jitter);
       Viewport viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX];
       for (UINT i = 0; i < m_state.rs.numViewports; i++) {
         const auto& viewport = m_state.rs.viewports[i];
@@ -2346,13 +2670,23 @@ namespace dxup {
       }
     }
     bool snapshotInjectCamera(UINT slot) {
+      std::vector<uint8_t> bytes;
+      if (!injectCameraBytes(slot, bytes))
+        return false;
+      m_injectTaa->cameras()->put(slot, m_injectTaa->frame(), std::move(bytes));
+      return true;
+    }
+    bool injectCameraBytes(UINT slot, std::vector<uint8_t>& bytes) const {
       auto* buffer = static_cast<D3D11Buffer*>(m_state.vs.constantBuffers[slot]);
       if (!buffer)
         return false;
-      const uint8_t* data = buffer->GetShadowData();
-      uint64_t dataSize = buffer->GetShadowSize();
+      auto* backendBuffer = static_cast<d3d12::D3D12BackendBuffer*>(getBackendBuffer(buffer));
+      // A deferred context's own contents (WRITE_DISCARD in the list) are
+      // not the buffer's copy.
+      const bool listContents = backendBuffer && backendBuffer != buffer->GetBackendBuffer();
+      const uint8_t* data = listContents ? nullptr : buffer->GetShadowData();
+      uint64_t dataSize = listContents ? 0 : buffer->GetShadowSize();
       if (!data) {
-        auto* backendBuffer = static_cast<d3d12::D3D12BackendBuffer*>(getBackendBuffer(buffer));
         data = backendBuffer ? static_cast<const uint8_t*>(backendBuffer->getPersistentMappedData()) : nullptr;
         if (data) {
           const BufferDesc& desc = backendBuffer->getDesc();
@@ -2366,7 +2700,7 @@ namespace dxup {
       uint64_t size = (std::min)(dataSize - offset, uint64_t(4096));
       if (count)
         size = (std::min)(size, uint64_t(count));
-      m_injectTaa->cameras()->put(slot, m_injectTaa->frame(), std::vector<uint8_t>(data + offset, data + offset + size));
+      bytes.assign(data + offset, data + offset + size);
       return true;
     }
 
@@ -2545,7 +2879,7 @@ namespace dxup {
         auto ready = m_injectReady;
         auto probe = m_injectTaa->stillProbe();
         const bool probeFrame = m_injectTaa->stillProbeFrame();
-        m_backendCtx->executeOnBackend([colorImage, colorFormat, depthImage, request, ready, probe, probeFrame, atPresent](IBackendContext* backend) {
+        injectOnBackend([colorImage, colorFormat, depthImage, request, ready, probe, probeFrame, atPresent](IBackendContext* backend) {
           auto* d3d12Backend = static_cast<d3d12::D3D12BackendContext*>(backend);
           if (probeFrame && probe)
             d3d12Backend->calibrateCamera(colorImage, colorFormat, depthImage, DXGI_FORMAT_UNKNOWN, 0, nullptr, probe, 0);
@@ -2563,7 +2897,7 @@ namespace dxup {
           m_injectPreparedFor = color;
           d3d12::UpscaleRequest prepare = request;
           prepare.prepareOnly = true;
-          m_backendCtx->executeOnBackend([colorImage, prepare](IBackendContext* backend) {
+          injectOnBackend([colorImage, prepare](IBackendContext* backend) {
             static_cast<d3d12::D3D12BackendContext*>(backend)->runInjectedUpscaler(colorImage, prepare);
           });
         }
@@ -2572,7 +2906,7 @@ namespace dxup {
           return;
         auto calibration = m_injectTaa->calibration();
         const uint32_t generation = calibration->generation;   // written on this thread only
-        m_backendCtx->executeOnBackend([colorImage, colorFormat, depthImage, cameras, frame, candidates, calibration, generation](IBackendContext* backend) {
+        injectOnBackend([colorImage, colorFormat, depthImage, cameras, frame, candidates, calibration, generation](IBackendContext* backend) {
           std::vector<uint8_t> current, previous;
           float rows[d3d12::kCameraCandidates][16] = {};
           const size_t count = (std::min)(candidates.size(), size_t(d3d12::kCameraCandidates));
@@ -2591,7 +2925,7 @@ namespace dxup {
       const taa_inject::Candidate camera = m_injectTaa->camera();
       auto ready = m_injectReady;
       auto infinite = m_injectTaa->depthInfinite();
-      m_backendCtx->executeOnBackend([colorImage, request, cameras, frame, camera, ready, atPresent, infinite](IBackendContext* backend) mutable {
+      injectOnBackend([colorImage, request, cameras, frame, camera, ready, atPresent, infinite](IBackendContext* backend) mutable {
         std::vector<uint8_t> current, previous;
         if (!cameras->pair(camera.slot, frame, current, previous)
          || !taa_inject::clipToPrevClip(current, previous, camera.offset, camera.layout, request.clipRows)) {
@@ -2788,6 +3122,8 @@ namespace dxup {
       // lights its G-buffer with them) and may be the upscaler's place.
       if (m_injectTaa)
         injectObserveDispatch();
+      else if (injectRecording())
+        recordInjectDispatch();
       rebindComputeDispatchState();
       IBackendBuffer* backendBuf = getBackendBuffer(pBufferForArgs);
       if (backendBuf)
@@ -2851,6 +3187,9 @@ namespace dxup {
            && srvUavDefaultBuffer) {
             if (auto* backendDevice = m_device->GetBackendDevice()) {
               auto renamedBuffer = backendDevice->createBuffer(&bufferDesc, nullptr);
+              // The same buffer for DXUP's motion vectors.
+              if (renamedBuffer)
+                static_cast<d3d12::D3D12BackendBuffer*>(renamedBuffer.get())->inheritReplayId(trackedBuffer->GetBackendBuffer());
               if (renamedBuffer) {
                 IBackendBuffer* newBackendBuffer = renamedBuffer.get();
                 m_backendCtx->updateBuffer(newBackendBuffer, 0, size, pSrcData);
@@ -3317,6 +3656,9 @@ namespace dxup {
           if (!discardedData) {
             if (auto* backendDevice = m_device->GetBackendDevice()) {
               auto renamedBuffer = backendDevice->createBuffer(&bufferDesc, nullptr);
+              // The same buffer for DXUP's motion vectors.
+              if (renamedBuffer)
+                static_cast<d3d12::D3D12BackendBuffer*>(renamedBuffer.get())->inheritReplayId(trackedBuffer->GetBackendBuffer());
               if (renamedBuffer) {
                 if (m_isDeferred) {
                   // Other contexts keep seeing the old contents until the
@@ -3664,11 +4006,16 @@ namespace dxup {
       if (!ClearFlags) return;
       // The depth a buffer is cleared to tells its direction (0: inverted),
       // for upscalers that take a game's TAA inputs (d3d11.upscalerAuto).
-      if ((ClearFlags & D3D11_CLEAR_DEPTH) && m_overrides.upscaler && !m_isDeferred) {
+      if ((ClearFlags & D3D11_CLEAR_DEPTH) && m_overrides.upscaler) {
         if (ID3D11Resource* cleared = view->GetResourceRaw()) {
-          if (m_depthClears.size() > 64)
-            m_depthClears.clear();
-          m_depthClears[cleared] = Depth;
+          if (m_isDeferred) {
+            if (injectRecording())
+              recordInjectDepthClear(cleared, Depth);
+          } else {
+            if (m_depthClears.size() > 64)
+              m_depthClears.clear();
+            m_depthClears[cleared] = Depth;
+          }
         }
       }
       if (m_device->diagTraceDraws.load(std::memory_order_relaxed)) {
@@ -3967,8 +4314,12 @@ namespace dxup {
       auto commands = m_backendCtx->finishCommandList();
       if (!commands)
         return E_FAIL;
-      *ppCommandList = new D3D11CommandList(m_device, std::move(commands), std::move(m_recordedDiscards),
+      auto* list = new D3D11CommandList(m_device, std::move(commands), std::move(m_recordedDiscards),
         std::move(m_recordedMsaaUses));
+      if (m_injectEvents)
+        list->SetInjectEvents(std::move(m_injectEvents));
+      m_injectEvents.reset();
+      *ppCommandList = list;
       m_recordedDiscards.clear();
       m_recordedMsaaUses.clear();
       m_bufferOverrides.clear();
@@ -3999,8 +4350,24 @@ namespace dxup {
         return;
 
       flushPendingBufferUpdates();
+      // The upscaler looks at the list's draws as if they were this
+      // context's; what each gets runs at its place in the list.
+      std::shared_ptr<d3d12::D3D12BackendContext::DeferredInjectTable> injectTable;
+      if (const auto& events = cmdList->GetInjectEvents())
+        injectTable = runRecordedInjectEvents(*events, commands);
+      if (injectTable)
+        m_backendCtx->executeOnBackend([injectTable](IBackendContext* backend) {
+          static_cast<d3d12::D3D12BackendContext*>(backend)->beginDeferredInject(injectTable);
+        });
       beginForcedMsaaCommandList(cmdList->GetMsaaUses());
       m_backendCtx->executeCommandList(commands);
+      if (injectTable) {
+        const bool capture = m_injectCapture;
+        const uint64_t frame = m_injectCaptureFrame;
+        m_backendCtx->executeOnBackend([capture, frame](IBackendContext* backend) {
+          static_cast<d3d12::D3D12BackendContext*>(backend)->endDeferredInject(capture, frame);
+        });
+      }
       // The list set its own scissor rects.
       invalidateSentScissors();
       endForcedMsaaCommandList(cmdList->GetMsaaUses());
@@ -4045,6 +4412,9 @@ namespace dxup {
         reapplyBackendState();
       else
         ClearState();
+      // Our viewports again with the frame's jitter.
+      if (m_injectViewportJittered && !m_isDeferred)
+        setInjectJitter(true);
     }
 
     // ============================================================
@@ -4851,6 +5221,13 @@ namespace dxup {
     FILE*    m_injectTraceFile = nullptr;
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
     bool     m_injectCapture = false;        // the backend records scene draws (setInjectCapture)
+    RecordedInjectEvent m_injectScratch;     // the bound draw as the upscaler looks at it
+    // Deferred contexts: the list's draws for the upscaler (recordInjectDraw)
+    // and the vertex shader constant slots taken for the camera.
+    std::shared_ptr<RecordedInjectEvents> m_injectEvents;
+    uint32_t m_injectListCameras = 0;
+    // A command list's events looked at: DXUP's backend work for the event.
+    std::vector<std::function<void(IBackendContext*)>>* m_injectSink = nullptr;
     uint32_t m_upscalerFrames = 0;           // frames presented with an upscaler and no injected one
     bool     m_gameTaaReplaced = false;      // this frame (dispatchUpscaler)
     bool     m_injectOpaqueTaken = false;    // this frame's opaque part copied (injectWatchTransparency)
@@ -6894,19 +7271,10 @@ namespace dxup {
         setInjectJitter(false);
       }
       if (upscalerNow() && !m_isDeferred) {
-        // (A pixel shader TAA pass counts too: DXUP does not replace those
-        // yet, but two TAAs on top of each other are worse than one.)
-        if (m_injectTaa && !m_overrides.upscalerInject && m_autoTaa
-         && (m_autoTaa->state() != AutoTaa::State::Searching || m_autoTaa->sawDrawTaa())) {
-          // The game has a TAA pass after all (d3d11.upscalerAuto found it).
-          if (m_injectViewportJittered)
-            setInjectJitter(false);
-          setInjectCapture(false);
-          m_injectTaa.reset();
-          logMessage(LogLevel::Warn, "upscalerInject: the game's TAA pass takes over");
-        } else if (m_injectTaa || m_overrides.upscalerInject || injectWanted()) {
+        if (!injectTakenOver() && (m_injectTaa || m_overrides.upscalerInject || injectWanted()))
           injectObserveDraw();
-        }
+      } else if (injectRecording()) {
+        recordInjectDraw();
       }
       if (m_device->HasForcedMsaa()) {
         readForcedMsaaShaderResources(ShaderStage::Vertex, m_state.vs);

@@ -398,6 +398,28 @@ namespace dxup::d3d12 {
     // it. dropOpaqueScene: an opaque draw came after it.
     void captureOpaqueScene(IBackendImage* color);
     void dropOpaqueScene();
+    // Command lists of deferred contexts: the front end decides when a list
+    // runs (ExecuteCommandList) what each draw it recorded gets (the frame's
+    // jitter, capture for moving objects, DXUP's passes before it); markers
+    // the list recorded with its draws apply that on the worker.
+    struct DeferredInjectDecision {
+      float    jitter[2] = {};
+      bool     jittered = false;
+      bool     capture = false;
+      uint64_t frame = 0;
+      std::vector<std::function<void(IBackendContext*)>> before;
+    };
+    struct DeferredInjectTable {
+      uint64_t                            serial = 0;   // the recording the markers carry
+      std::vector<DeferredInjectDecision> decisions;    // one per marker
+      Rc<IBackendCommandList>             list;         // held while its draws are drawn again
+    };
+    void beginDeferredInject(std::shared_ptr<DeferredInjectTable> table);
+    void deferredInjectMarker(uint64_t serial, uint32_t index);
+    // After the list: no shift, capture as the immediate context has it.
+    void endDeferredInject(bool capture, uint64_t frame);
+    // Added to every viewport set from now on (and to the bound ones).
+    void setViewportShift(float x, float y);
     // At Present: the frame without its interface at presentImage's size for
     // frame generation (null: none this frame); kept until the frame after.
     ID3D12Resource* takeFrameGenerationHudless(IBackendImage* presentImage);
@@ -1536,6 +1558,11 @@ namespace dxup::d3d12 {
     std::vector<MotionDraw>      m_motionDraws[2];      // this frame's, the frame before's
     std::vector<D3D12UploadSuballocator::Slice> m_motionHeld[2];
     std::vector<Rc<IBackendBuffer>> m_motionHeldUploads[2];
+    // Command lists whose draws were captured (their own constants).
+    std::vector<Rc<IBackendCommandList>> m_motionHeldLists[2];
+    std::shared_ptr<DeferredInjectTable> m_deferredInject;
+    bool                         m_deferredInjectHeld = false;
+    float                        m_viewportShift[2] = {};
     uint64_t                     m_motionHeldBytes[2] = {};
     std::vector<std::pair<uint32_t, uint32_t>> m_motionPairs;   // this frame's draw, last frame's
     static constexpr uint32_t    kMotionSrvDescriptors = 16384;

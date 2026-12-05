@@ -537,6 +537,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_motion_objects", &Dx11TestApp::testUpscalerMotionObjects},
         {"upscaler_motion_stress", &Dx11TestApp::testUpscalerMotionStress},
         {"upscaler_motion_msaa", &Dx11TestApp::testUpscalerMotionMsaa},
+        {"upscaler_motion_deferred", &Dx11TestApp::testUpscalerMotionDeferred},
+        {"upscaler_motion_deferred_all", &Dx11TestApp::testUpscalerMotionDeferredAll},
         {"upscaler_pixel_shader_taa", &Dx11TestApp::testUpscalerPixelShaderTaa},
         {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
@@ -11442,6 +11444,28 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         return false;
       }
       return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child msaa", error);
+    }
+
+    // The same scene recorded into a deferred context's command list and run
+    // on the immediate context (games that draw with several threads): DXUP
+    // looks at the list's draws when it runs, jitters and captures them at
+    // their place.
+    bool testUpscalerMotionDeferred(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child deferred", error);
+    }
+
+    // The whole frame, post-processing too, in one command list: DXUP's
+    // upscaler goes in inside the list (at the post-processing's draw).
+    bool testUpscalerMotionDeferredAll(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child deferred_all", error);
     }
 
     // A game whose TAA is a pixel shader pass (history ping-pong, a velocity
@@ -26852,7 +26876,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
 
   // See testUpscalerMotionObjects. Returns 0 or the failed check. Prints the
   // mean motion error on the scene and on the camera-fixed object.
-  int runUpscalerMotionChild(bool stress, bool msaa) {
+  int runUpscalerMotionChild(bool stress, bool msaa, bool deferred, bool deferredAll) {
     char dllPath[MAX_PATH] = {};
     HMODULE module = GetModuleHandleA("d3d11.dll");
     if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
@@ -27156,68 +27180,75 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     // A sawtooth: about 0.9 pixels a frame to the right, back every 30.
     auto boneAt = [](uint32_t frame) { return 0.01f * float(frame % 30) - 0.15f; };
     D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+    ComPtr<ID3D11DeviceContext> deferredContext;
+    if (deferred && FAILED(device->CreateDeferredContext(0, deferredContext.GetAddressOf())))
+      return 11;
     bool dumped = false;
     for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
       float viewProj[16];
       viewProjAt(float(frame), viewProj);
       D3D11_MAPPED_SUBRESOURCE mapped = {};
-      context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+      // deferred: the scene recorded into a command list (games that draw
+      // with several threads), run on the immediate context before the
+      // post-processing.
+      ID3D11DeviceContext* sc = deferred ? deferredContext.Get() : context.Get();
+      sc->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
       std::memcpy(mapped.pData, viewProj, 64);
-      context->Unmap(camera.Get(), 0);
-      context->Map(weapon.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+      sc->Unmap(camera.Get(), 0);
+      sc->Map(weapon.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
       std::memcpy(mapped.pData, proj, 64);
       std::memcpy(static_cast<uint8_t*>(mapped.pData) + 64, weaponRect, 16);
-      context->Unmap(weapon.Get(), 0);
+      sc->Unmap(weapon.Get(), 0);
       const float sky[4] = { 0.2f, 0.3f, 0.5f, 1.0f };
-      context->ClearRenderTargetView(sceneRtv.Get(), sky);
-      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-      context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
-      context->RSSetViewports(1, &viewport);
-      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      context->PSSetShader(scenePs.Get(), nullptr, 0);
-      context->VSSetShader(sceneVs.Get(), nullptr, 0);
-      context->VSSetConstantBuffers(0, 1, camera.GetAddressOf());
+      sc->ClearRenderTargetView(sceneRtv.Get(), sky);
+      sc->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+      sc->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
+      sc->RSSetViewports(1, &viewport);
+      sc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      sc->PSSetShader(scenePs.Get(), nullptr, 0);
+      sc->VSSetShader(sceneVs.Get(), nullptr, 0);
+      sc->VSSetConstantBuffers(0, 1, camera.GetAddressOf());
       for (int i = 0; i < 12; i++)
-        context->DrawInstanced(36, 9, 0, 0);
-      context->VSSetShader(weaponVs.Get(), nullptr, 0);
-      context->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
+        sc->DrawInstanced(36, 9, 0, 0);
+      sc->VSSetShader(weaponVs.Get(), nullptr, 0);
+      sc->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
       if (msaa) {
-        context->Draw(6, 0);
+        sc->Draw(6, 0);
       } else {
         ID3D11RenderTargetView* targets[2] = { sceneRtv.Get(), gbufferRtv.Get() };
-        context->OMSetRenderTargets(2, targets, dsv.Get());
-        context->Draw(6, 0);
-        context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
+        sc->OMSetRenderTargets(2, targets, dsv.Get());
+        sc->Draw(6, 0);
+        sc->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
       }
       {
         float constants[20];
         std::memcpy(constants, proj, 64);
         std::memcpy(constants + 16, skinnedRect, 16);
-        context->Map(skinned.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        sc->Map(skinned.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         std::memcpy(mapped.pData, constants, sizeof(constants));
-        context->Unmap(skinned.Get(), 0);
+        sc->Unmap(skinned.Get(), 0);
         const float bone[16] = { boneAt(frame), 0.0f, 0.0f, 0.0f };
-        context->Map(bones.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        sc->Map(bones.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         std::memcpy(mapped.pData, bone, sizeof(bone));
-        context->Unmap(bones.Get(), 0);
+        sc->Unmap(bones.Get(), 0);
         const float marker[4] = { 0.001f + float(frame) / 1000.0f, 0.0f, 0.0f, 0.0f };
-        context->Map(markerCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        sc->Map(markerCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         std::memcpy(mapped.pData, marker, sizeof(marker));
-        context->Unmap(markerCb.Get(), 0);
-        context->VSSetShader(skinnedVs.Get(), nullptr, 0);
-        context->VSSetConstantBuffers(1, 1, skinned.GetAddressOf());
-        context->VSSetShaderResources(0, 1, bonesView.GetAddressOf());
-        context->Draw(6, 0);
+        sc->Unmap(markerCb.Get(), 0);
+        sc->VSSetShader(skinnedVs.Get(), nullptr, 0);
+        sc->VSSetConstantBuffers(1, 1, skinned.GetAddressOf());
+        sc->VSSetShaderResources(0, 1, bonesView.GetAddressOf());
+        sc->Draw(6, 0);
         ID3D11ShaderResourceView* noView = nullptr;
-        context->VSSetShaderResources(0, 1, &noView);
-        context->VSSetShader(markerVs.Get(), nullptr, 0);
-        context->VSSetConstantBuffers(2, 1, markerCb.GetAddressOf());
-        context->OMSetDepthStencilState(alwaysDepth.Get(), 0);
-        context->Draw(6, 0);
-        context->OMSetDepthStencilState(nullptr, 0);
+        sc->VSSetShaderResources(0, 1, &noView);
+        sc->VSSetShader(markerVs.Get(), nullptr, 0);
+        sc->VSSetConstantBuffers(2, 1, markerCb.GetAddressOf());
+        sc->OMSetDepthStencilState(alwaysDepth.Get(), 0);
+        sc->Draw(6, 0);
+        sc->OMSetDepthStencilState(nullptr, 0);
       }
       if (stress)
-        context->VSSetShader(weaponVs.Get(), nullptr, 0);
+        sc->VSSetShader(weaponVs.Get(), nullptr, 0);
       for (uint32_t k = 0; stress && k < kSegmentGrid * kSegmentGrid; k++) {
         const uint32_t column = k % kSegmentGrid, row = k / kSegmentGrid;
         float constants[20];
@@ -27232,55 +27263,69 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
           ComPtr<ID3D11Buffer> fresh;
           if (FAILED(device->CreateBuffer(&once, &initial, fresh.GetAddressOf())))
             return 10;
-          context->VSSetConstantBuffers(1, 1, fresh.GetAddressOf());
-          context->Draw(6, 0);
+          sc->VSSetConstantBuffers(1, 1, fresh.GetAddressOf());
+          sc->Draw(6, 0);
           continue;
         }
-        context->Map(segments.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        sc->Map(segments.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         std::memcpy(mapped.pData, constants, sizeof(constants));
-        context->Unmap(segments.Get(), 0);
-        context->VSSetConstantBuffers(1, 1, segments.GetAddressOf());
-        context->Draw(6, 0);
+        sc->Unmap(segments.Get(), 0);
+        sc->VSSetConstantBuffers(1, 1, segments.GetAddressOf());
+        sc->Draw(6, 0);
       }
       // The light over everything (depth tested, not written, added).
       if (!msaa) {
-        context->VSSetShader(copyVs.Get(), nullptr, 0);
-        context->PSSetShader(lightPs.Get(), nullptr, 0);
-        context->PSSetShaderResources(0, 1, gbufferSrv.GetAddressOf());
-        context->OMSetDepthStencilState(particleDepth.Get(), 0);
-        context->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
-        context->Draw(3, 0);
+        sc->VSSetShader(copyVs.Get(), nullptr, 0);
+        sc->PSSetShader(lightPs.Get(), nullptr, 0);
+        sc->PSSetShaderResources(0, 1, gbufferSrv.GetAddressOf());
+        sc->OMSetDepthStencilState(particleDepth.Get(), 0);
+        sc->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
+        sc->Draw(3, 0);
         ID3D11ShaderResourceView* noView = nullptr;
-        context->PSSetShaderResources(0, 1, &noView);
+        sc->PSSetShaderResources(0, 1, &noView);
       }
       // The particles last, as transparencies come.
-      context->VSSetShader(weaponVs.Get(), nullptr, 0);
-      context->PSSetShader(particlePs.Get(), nullptr, 0);
-      context->OMSetDepthStencilState(particleDepth.Get(), 0);
-      context->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
+      sc->VSSetShader(weaponVs.Get(), nullptr, 0);
+      sc->PSSetShader(particlePs.Get(), nullptr, 0);
+      sc->OMSetDepthStencilState(particleDepth.Get(), 0);
+      sc->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
       for (const auto& rect : particleRects) {
         float constants[20];
         std::memcpy(constants, proj, 64);
         std::memcpy(constants + 16, rect, 16);
-        context->Map(particleCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        sc->Map(particleCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         std::memcpy(mapped.pData, constants, sizeof(constants));
-        context->Unmap(particleCb.Get(), 0);
-        context->VSSetConstantBuffers(1, 1, particleCb.GetAddressOf());
-        context->Draw(6, 0);
+        sc->Unmap(particleCb.Get(), 0);
+        sc->VSSetConstantBuffers(1, 1, particleCb.GetAddressOf());
+        sc->Draw(6, 0);
       }
-      context->OMSetDepthStencilState(nullptr, 0);
-      context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+      sc->OMSetDepthStencilState(nullptr, 0);
+      sc->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+      if (deferred && !deferredAll) {
+        ComPtr<ID3D11CommandList> list;
+        if (FAILED(deferredContext->FinishCommandList(FALSE, list.GetAddressOf())))
+          return 11;
+        context->ExecuteCommandList(list.Get(), FALSE);
+      }
       // Post-processing: the scene onto the back buffer (a multisampled one
       // resolved first).
+      // (deferred_all: in the same list, DXUP's upscaler goes in inside it.)
+      ID3D11DeviceContext* pc = deferredAll ? deferredContext.Get() : context.Get();
       if (msaa)
-        context->ResolveSubresource(sceneResolved.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R11G11B10_FLOAT);
-      context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
-      context->VSSetShader(copyVs.Get(), nullptr, 0);
-      context->PSSetShader(copyPs.Get(), nullptr, 0);
-      context->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
-      context->Draw(3, 0);
+        pc->ResolveSubresource(sceneResolved.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R11G11B10_FLOAT);
+      pc->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
+      pc->VSSetShader(copyVs.Get(), nullptr, 0);
+      pc->PSSetShader(copyPs.Get(), nullptr, 0);
+      pc->PSSetShaderResources(0, 1, sceneSrv.GetAddressOf());
+      pc->Draw(3, 0);
       ID3D11ShaderResourceView* noSrv = nullptr;
-      context->PSSetShaderResources(0, 1, &noSrv);
+      pc->PSSetShaderResources(0, 1, &noSrv);
+      if (deferredAll) {
+        ComPtr<ID3D11CommandList> list;
+        if (FAILED(deferredContext->FinishCommandList(FALSE, list.GetAddressOf())))
+          return 11;
+        context->ExecuteCommandList(list.Get(), FALSE);
+      }
       swapChain->Present(0, 0);
       if ((frame & 15) == 0)
         dumped = GetFileAttributesA(dumpPath.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -29815,7 +29860,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--pstaa-child") == 0)
     return runPixelShaderTaaChild(argc > 2 && std::strcmp(argv[2], "known") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-motion-child") == 0)
-    return runUpscalerMotionChild(argc > 2 && std::strcmp(argv[2], "stress") == 0, argc > 2 && std::strcmp(argv[2], "msaa") == 0);
+    return runUpscalerMotionChild(argc > 2 && std::strcmp(argv[2], "stress") == 0, argc > 2 && std::strcmp(argv[2], "msaa") == 0,
+      argc > 2 && (std::strcmp(argv[2], "deferred") == 0 || std::strcmp(argv[2], "deferred_all") == 0),
+      argc > 2 && std::strcmp(argv[2], "deferred_all") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-inject-child") == 0)
     return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u, argc > 3 && std::strcmp(argv[3], "hud") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)
