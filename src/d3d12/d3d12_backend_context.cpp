@@ -2052,6 +2052,7 @@ namespace dxup::d3d12 {
       m_currentSrvResources[stageIdx][slot] = nullptr;
       m_srvBindingSerial++;
       m_srvImageViews[stageIdx][slot] = nullptr;
+      m_srvBufferViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVImage %s[%u]=null", shaderStageName(stage), slot);
       markSrvStageDirty(stageIdx);
@@ -2070,6 +2071,7 @@ namespace dxup::d3d12 {
       m_currentSrvResources[stageIdx][slot] = nullptr;
       m_srvBindingSerial++;
       m_srvImageViews[stageIdx][slot] = nullptr;
+      m_srvBufferViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVImage %s[%u]=nullHandle", shaderStageName(stage), slot);
       markSrvStageDirty(stageIdx);
@@ -2106,6 +2108,7 @@ namespace dxup::d3d12 {
     m_currentSrvResources[stageIdx][slot] = d3d12Image->getResource();
     m_srvBindingSerial++;
     m_srvImageViews[stageIdx][slot] = d3d12View;
+    m_srvBufferViews[stageIdx][slot] = nullptr;
     m_currentSrvFormats[stageIdx][slot] = trackedFormat;
     DXUP_RECENT_OP(
       "BindSRVImage %s[%u] res=%p view=%p viewFmt=%u imgFmt=%u size=%ux%u mip=%u+%u layer=%u+%u usage=0x%x",
@@ -2171,6 +2174,7 @@ namespace dxup::d3d12 {
       m_currentSrvResources[stageIdx][slot] = nullptr;
       m_srvBindingSerial++;
       m_srvImageViews[stageIdx][slot] = nullptr;
+      m_srvBufferViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVBuffer %s[%u]=null", shaderStageName(stage), slot);
       markSrvStageDirty(stageIdx);
@@ -2189,6 +2193,7 @@ namespace dxup::d3d12 {
       m_currentSrvResources[stageIdx][slot] = nullptr;
       m_srvBindingSerial++;
       m_srvImageViews[stageIdx][slot] = nullptr;
+      m_srvBufferViews[stageIdx][slot] = nullptr;
       m_currentSrvFormats[stageIdx][slot] = DXGI_FORMAT_UNKNOWN;
       DXUP_RECENT_OP("BindSRVBuffer %s[%u]=nullHandle", shaderStageName(stage), slot);
       markSrvStageDirty(stageIdx);
@@ -2220,6 +2225,7 @@ namespace dxup::d3d12 {
     m_currentSrvResources[stageIdx][slot] = d3d12Buffer->getResource();
     m_srvBindingSerial++;
     m_srvImageViews[stageIdx][slot] = nullptr;
+    m_srvBufferViews[stageIdx][slot] = d3d12View;
     m_currentSrvFormats[stageIdx][slot] = viewDesc.format;
     DXUP_RECENT_OP(
       "BindSRVBuffer %s[%u] res=%p view=%p fmt=%u raw=%u offset=%llu size=%llu",
@@ -2942,6 +2948,7 @@ namespace dxup::d3d12 {
         m_currentSrvResources[stage][slot] = nullptr;
         m_currentSrvFormats[stage][slot] = DXGI_FORMAT_UNKNOWN;
         m_srvImageViews[stage][slot] = nullptr;
+        m_srvBufferViews[stage][slot] = nullptr;
       }
       for (uint32_t slot = 0; slot < m_uavBindingEnd[stage]; slot++) {
         m_uavBindings[stage][slot] = {};
@@ -5446,6 +5453,8 @@ namespace dxup::d3d12 {
   void D3D12BackendContext::retainTemporaryBuffer(Rc<IBackendBuffer> buffer) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
+    if (buffer && holdForMotion(buffer))
+      return;
     if (buffer) {
       m_pendingUploadBytes += buffer->getDesc().size;
       m_pendingUploads.push_back(std::move(buffer));

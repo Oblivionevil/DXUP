@@ -178,6 +178,16 @@ namespace dxup::d3d12 {
       }
 
       reflection->Release();
+      // The code's declarations count too: shaders DXUP rewrote (a motion
+      // vector copy declares more slots) keep the reflection data they had.
+      uint32_t declared[4] = {};
+      if (shaderDesc.BoundResources
+       && dxbc::declaredSlotCounts(bytecode, bytecodeSize, declared[0], declared[1], declared[2], declared[3])) {
+        limits.cbvCount = (std::max)(limits.cbvCount, declared[0]);
+        limits.srvCount = (std::max)(limits.srvCount, declared[1]);
+        limits.samplerCount = (std::max)(limits.samplerCount, declared[2]);
+        limits.uavCount = (std::max)(limits.uavCount, declared[3]);
+      }
 
       // The declared dimensions, interned: pipelines compare the pointers.
       std::array<uint8_t, 192> dimensions;
@@ -5229,6 +5239,15 @@ namespace dxup::d3d12 {
       }
       source->nullVertexSlot = nullVertexSlot;
       source->constantSlots = source->vs ? dxbc::constantBufferSlotMask(source->vs->data(), source->vs->size()) : 0;
+      uint64_t srvMask[2] = {};
+      uint32_t declared[4] = {};
+      if (source->vs && dxbc::shaderResourceSlots(source->vs->data(), source->vs->size(), srvMask)
+       && dxbc::declaredSlotCounts(source->vs->data(), source->vs->size(), declared[0], declared[1], declared[2], declared[3])) {
+        source->srvSlots = uint32_t(srvMask[0] & 0xffff);
+        source->replayable = !declared[2] && !declared[3] && !(srvMask[0] >> 16) && !srvMask[1];
+      } else {
+        source->replayable = false;
+      }
       source->fill = psoDesc.RasterizerState.FillMode;
       source->cull = psoDesc.RasterizerState.CullMode;
       source->frontCounterClockwise = psoDesc.RasterizerState.FrontCounterClockwise;

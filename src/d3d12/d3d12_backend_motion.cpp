@@ -53,6 +53,7 @@ float2 main(In i) : SV_Target {
 
     constexpr uint32_t kRootReplayConstants = kMaxConstantBuffers;
     constexpr uint32_t kRootDepthTable = kMaxConstantBuffers + 1;
+    constexpr uint32_t kRootSrvTable = kMaxConstantBuffers + 2;
     constexpr size_t kMaxMotionDraws = kSmallAddressSpace ? 8192 : 32768;
     // Slices held for last frame's constants, at most.
     constexpr uint64_t kMaxMotionHeldBytes = kSmallAddressSpace ? (64ull << 20) : (512ull << 20);
@@ -77,12 +78,19 @@ float2 main(In i) : SV_Target {
       // the frame just before), and what was given up two frames ago goes.
       const bool next = m_motionFrame != UINT64_MAX && frame == m_motionFrame + 1;
       std::swap(m_motionDraws[0], m_motionDraws[1]);
+      std::swap(m_motionSrvHeaps[0], m_motionSrvHeaps[1]);
+      m_motionSrvUsed[1] = m_motionSrvUsed[0];
+      m_motionSrvUsed[0] = 0;
       m_motionDraws[0].clear();
       if (!next)
         m_motionDraws[1].clear();
       m_pendingSlices.insert(m_pendingSlices.end(), m_motionHeld[1].begin(), m_motionHeld[1].end());
       m_motionHeld[1].swap(m_motionHeld[0]);
       m_motionHeld[0].clear();
+      for (auto& upload : m_motionHeldUploads[1])
+        m_pendingUploads.push_back(std::move(upload));
+      m_motionHeldUploads[1].swap(m_motionHeldUploads[0]);
+      m_motionHeldUploads[0].clear();
       m_motionHeldBytes[1] = m_motionHeldBytes[0];
       m_motionHeldBytes[0] = 0;
       m_motionFrame = frame;
@@ -112,12 +120,27 @@ float2 main(In i) : SV_Target {
       m_pendingSlices.insert(m_pendingSlices.end(), held.begin(), held.end());
       held.clear();
     }
+    for (auto& held : m_motionHeldUploads) {
+      for (auto& upload : held)
+        m_pendingUploads.push_back(std::move(upload));
+      held.clear();
+    }
     m_motionHeldBytes[0] = m_motionHeldBytes[1] = 0;
     m_motionDraws[0].clear();
     m_motionDraws[1].clear();
+    m_motionSrvUsed[0] = m_motionSrvUsed[1] = 0;
     m_motionHold = false;
     m_motionFrame = UINT64_MAX;
     m_motionIdleFrames = 0;
+  }
+
+  bool D3D12BackendContext::holdForMotion(Rc<IBackendBuffer>& buffer) {
+    if (!m_motionHold || !buffer)
+      return false;
+    m_motionHeldBytes[0] += buffer->getDesc().size;
+    m_motionHeldUploads[0].push_back(std::move(buffer));
+    checkMotionHold();
+    return true;
   }
 
   void D3D12BackendContext::retireSlice(const D3D12UploadSuballocator::Slice& slice) {
@@ -127,12 +150,16 @@ float2 main(In i) : SV_Target {
     }
     m_motionHeld[0].push_back(slice);
     m_motionHeldBytes[0] += m_device->getUploadSuballocator().sliceSize(slice.sizeClass);
+    checkMotionHold();
+  }
+
+  void D3D12BackendContext::checkMotionHold() {
     // Too much held (a game that renames more than expected): nothing is
     // drawn again until it starts anew.
     if (m_motionHeldBytes[0] + m_motionHeldBytes[1] > kMaxMotionHeldBytes) {
       static bool warned = false;
       if (!warned)
-        logMessage(LogLevel::Warn, "upscaler motion: more than %llu MB of constants held, objects' motion off for a frame",
+        logMessage(LogLevel::Warn, "upscaler motion: more than %llu MB held for last frame's constants, objects' motion off for a frame",
           static_cast<unsigned long long>(kMaxMotionHeldBytes >> 20));
       warned = true;
       releaseMotionHold();
@@ -147,7 +174,8 @@ float2 main(In i) : SV_Target {
       return;
     const auto& source = m_boundGfxPipeline->motionSource();
     auto& draws = m_motionDraws[0];
-    if (!source || draws.size() >= kMaxMotionDraws || m_trackedViewportCount == 0 || (indexed && !m_trackedIBBound))
+    if (!source || !source->replayable || draws.size() >= kMaxMotionDraws || m_trackedViewportCount == 0
+     || (indexed && !m_trackedIBBound))
       return;
     MotionDraw draw;
     uint64_t key = source->stateHash;
@@ -195,6 +223,49 @@ float2 main(In i) : SV_Target {
       draw.cbWrites[slot] = binding.buffer ? binding.buffer->inPlaceWrites : 0;
       key = mix(key, (binding.buffer ? binding.buffer->replayId() : 0) * 16 + slot);
     }
+    // Buffer views (bones of skinned meshes): their descriptors copied as
+    // they are now, the buffers' identity in the key.
+    if (source->srvSlots) {
+      uint32_t count = 0;
+      for (uint32_t slot = 0; slot < 16; slot++) {
+        if (source->srvSlots & (1u << slot))
+          count = slot + 1;
+      }
+      auto* device = m_device->getDevice();
+      if (!m_motionSrvHeaps[0]) {
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heapDesc.NumDescriptors = kMotionSrvDescriptors;
+        for (auto& heap : m_motionSrvHeaps) {
+          if (!heap && FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap))))
+            return;
+        }
+      }
+      if (m_motionSrvUsed[0] + count > kMotionSrvDescriptors)
+        return;
+      D3D12_CPU_DESCRIPTOR_HANDLE first = m_motionSrvHeaps[0]->GetCPUDescriptorHandleForHeapStart();
+      first.ptr += SIZE_T(m_motionSrvUsed[0]) * m_cbvSrvUavDescSize;
+      uint32_t writes = 0;
+      for (uint32_t bits = source->srvSlots; bits; bits &= bits - 1) {
+        const uint32_t slot = lowestSetBit(bits);
+        const DescriptorSlot& binding = m_srvBindings[vs][slot];
+        D3D12BackendBufferView* view = m_srvBufferViews[vs][slot];
+        if (!binding.bound || !binding.handle.ptr || !view || !view->getBuffer())
+          return;   // textures and unbound slots: not drawn again
+        auto* buffer = static_cast<D3D12BackendBuffer*>(view->getBuffer());
+        D3D12_CPU_DESCRIPTOR_HANDLE copy = first;
+        copy.ptr += SIZE_T(slot) * m_cbvSrvUavDescSize;
+        device->CopyDescriptorsSimple(1, copy, binding.handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // The view, not the buffer: a WRITE_DISCARD of a buffer with views
+        // gives it a new buffer, the view stays.
+        key = mix(key, view->replayId() * 64 + 32 + slot);
+        writes = writes * 31 + buffer->inPlaceWrites + 1;
+      }
+      draw.srvFirst = m_motionSrvUsed[0];
+      draw.srvCount = count;
+      draw.srvWrites = writes;
+      m_motionSrvUsed[0] += count;
+    }
     draw.key = key;
     draw.source = source;
     draws.push_back(std::move(draw));
@@ -207,7 +278,8 @@ float2 main(In i) : SV_Target {
     entry = std::make_unique<MotionVs>();
     entry->source = source.vs;
     MotionVs& vs = *entry;
-    if (!dxbc::buildMotionVertexShader(source.vs->data(), source.vs->size(), vs.shader) || vs.shader.usesResources)
+    if (!dxbc::buildMotionVertexShader(source.vs->data(), source.vs->size(), vs.shader) || vs.shader.usesResources
+     || vs.shader.srvSlots != source.srvSlots)
       return entry.get();
     // The pixel shader with its inputs where this vertex shader writes the
     // position and last frame's position.
@@ -289,7 +361,7 @@ float2 main(In i) : SV_Target {
     if (!m_motionRootSignature) {
       // b0-b13 for the vertex shader (its slots and last frame's), the
       // replay constants and the scene depth for the pixel shader.
-      D3D12_ROOT_PARAMETER params[kMaxConstantBuffers + 2] = {};
+      D3D12_ROOT_PARAMETER params[kMaxConstantBuffers + 3] = {};
       for (uint32_t i = 0; i < kMaxConstantBuffers; i++) {
         params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[i].Descriptor.ShaderRegister = i;
@@ -305,8 +377,16 @@ float2 main(In i) : SV_Target {
       params[kRootDepthTable].DescriptorTable.NumDescriptorRanges = 1;
       params[kRootDepthTable].DescriptorTable.pDescriptorRanges = &range;
       params[kRootDepthTable].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+      // The vertex shader's buffer views: this frame's, then last frame's.
+      D3D12_DESCRIPTOR_RANGE srvRange = {};
+      srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+      srvRange.NumDescriptors = UINT_MAX;
+      params[kRootSrvTable].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+      params[kRootSrvTable].DescriptorTable.NumDescriptorRanges = 1;
+      params[kRootSrvTable].DescriptorTable.pDescriptorRanges = &srvRange;
+      params[kRootSrvTable].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
       D3D12_ROOT_SIGNATURE_DESC rootDesc = {};
-      rootDesc.NumParameters = kMaxConstantBuffers + 2;
+      rootDesc.NumParameters = kMaxConstantBuffers + 3;
       rootDesc.pParameters = params;
       rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
       ComPtr<ID3DBlob> serialized, errors;
@@ -367,7 +447,7 @@ float2 main(In i) : SV_Target {
     for (const auto& pair : m_motionPairs) {
       const MotionDraw& c = current[pair.first];
       const MotionDraw& p = previous[pair.second];
-      bool valid = true;
+      bool valid = c.srvCount == p.srvCount && c.srvWrites == p.srvWrites;
       for (uint32_t bits = c.source->constantSlots & ((1u << kMaxConstantBuffers) - 1); bits && valid; bits &= bits - 1) {
         const uint32_t slot = lowestSetBit(bits);
         valid = c.cbWrites[slot] == p.cbWrites[slot];
@@ -413,10 +493,37 @@ float2 main(In i) : SV_Target {
     D3D12_VIEWPORT boundViewport = {};
     D3D12_RECT boundScissor = { -1, -1, -1, -1 };
     D3D12_GPU_VIRTUAL_ADDRESS boundCb[kMaxConstantBuffers] = {};
+    uint32_t drawn = 0;
     for (const auto& pair : m_motionPairs) {
       const MotionDraw& c = current[pair.first];
       const MotionDraw& p = previous[pair.second];
       const MotionVs* vs = motionVertexShader(*c.source);
+      // Buffer views: this frame's copies, last frame's after them (the
+      // motion vertex shader reads those at slot + srvOffset).
+      if (c.srvCount) {
+        if (c.srvCount != vs->shader.srvOffset || !m_motionSrvHeaps[0] || !m_motionSrvHeaps[1]
+         || m_cbvSrvUavHeapOffset + 2 * c.srvCount + 256 > m_cbvSrvUavPartitionEndCached)
+          continue;   // no room: the camera motion stays
+        uint32_t offset = 0;
+        const D3D12_CPU_DESCRIPTOR_HANDLE table = allocateShaderVisibleRange(2 * c.srvCount, offset);
+        const D3D12_CPU_DESCRIPTOR_HANDLE now = m_motionSrvHeaps[0]->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_CPU_DESCRIPTOR_HANDLE before = m_motionSrvHeaps[1]->GetCPUDescriptorHandleForHeapStart();
+        for (uint32_t bits = c.source->srvSlots; bits; bits &= bits - 1) {
+          const uint32_t slot = lowestSetBit(bits);
+          D3D12_CPU_DESCRIPTOR_HANDLE dst = table, src = now;
+          dst.ptr += SIZE_T(slot) * m_cbvSrvUavDescSize;
+          src.ptr += SIZE_T(c.srvFirst + slot) * m_cbvSrvUavDescSize;
+          m_device->getDevice()->CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+          dst.ptr += SIZE_T(c.srvCount) * m_cbvSrvUavDescSize;
+          src = before;
+          src.ptr += SIZE_T(p.srvFirst + slot) * m_cbvSrvUavDescSize;
+          m_device->getDevice()->CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += uint64_t(offset) * m_cbvSrvUavDescSize;
+        m_cmdList->SetGraphicsRootDescriptorTable(kRootSrvTable, gpu);
+      }
+      drawn++;
       ID3D12PipelineState* pso = motionPipeline(*c.source, *vs)->pso.Get();
       if (pso != boundPso) {
         m_cmdList->SetPipelineState(pso);
@@ -466,7 +573,7 @@ float2 main(In i) : SV_Target {
         m_cmdList->DrawInstanced(c.count, c.instances, c.first, c.firstInstance);
       }
     }
-    m_motionReplayed = uint32_t(m_motionPairs.size());
+    m_motionReplayed = drawn;
     static bool logged = false;
     if (!logged)
       logMessage(LogLevel::Warn, "upscaler motion: moving objects from %u of %zu scene draws drawn again",

@@ -10744,11 +10744,13 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
       static const char* kVs = R"(
 cbuffer Camera : register(b0) { row_major float4x4 viewProj; };
 cbuffer Object : register(b1) { row_major float4x4 world; float4 offsets[4]; float4 tint; };
+Buffer<float4> bones : register(t1);
 struct VSOut { float4 pos : SV_Position; float4 color : COLOR0; float2 uv : TEXCOORD0; };
 VSOut main(float3 p : POSITION, uint id : SV_VertexID) {
   VSOut o;
   float4 w = mul(float4(p, 1.0f), world);
   w.xy += offsets[id & 3].xy;
+  w.xyz += bones.Load(id & 3).xyz;
   float4 pick[3];
   pick[0] = w.yzwx; pick[1] = w; pick[2] = w.zwxy;
   w.xyz += pick[id % 3].xyz * 0.01f;
@@ -10772,10 +10774,11 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
         error = "buildMotionVertexShader refused the shader";
         return false;
       }
-      if (motion.positionRegister != 0 || motion.previousRegister != 3 || motion.usedSlots != 3 || motion.usesResources) {
-        char text[128];
-        std::snprintf(text, sizeof(text), "unexpected motion shader: position o%u, previous o%u, slots 0x%x",
-          motion.positionRegister, motion.previousRegister, motion.usedSlots);
+      if (motion.positionRegister != 0 || motion.previousRegister != 3 || motion.usedSlots != 3 || motion.usesResources
+       || motion.srvSlots != 2 || motion.srvOffset != 2) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "unexpected motion shader: position o%u, previous o%u, slots 0x%x, resources 0x%x + %u",
+          motion.positionRegister, motion.previousRegister, motion.usedSlots, motion.srvSlots, motion.srvOffset);
         error = text;
         return false;
       }
@@ -10819,6 +10822,15 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
         object[frame].tint[3] = 0.75f;
       }
       const float points[4][3] = { { -0.6f, -0.5f, 0.0f }, { 0.4f, -0.3f, 0.2f }, { -0.2f, 0.5f, -0.1f }, { 0.6f, 0.3f, 0.1f } };
+      // Bone offsets read from a buffer (as skinned meshes read their bones).
+      float bones[2][4][4] = {};
+      for (int frame = 0; frame < 2; frame++) {
+        for (int i = 0; i < 4; i++) {
+          bones[frame][i][0] = 0.02f * float(i + 1) * (frame ? 1.0f : -1.0f);
+          bones[frame][i][1] = 0.015f * float(3 - i) * (frame ? -1.0f : 1.0f);
+          bones[frame][i][2] = 0.1f * float(frame);
+        }
+      }
       // The shader's maths on the CPU.
       auto transform = [&](int frame, uint32_t id, float clip[4]) {
         const float* m = object[frame].world;
@@ -10827,6 +10839,8 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
           w[j] = points[id][0] * m[j] + points[id][1] * m[4 + j] + points[id][2] * m[8 + j] + m[12 + j];
         w[0] += object[frame].offsets[id & 3][0];
         w[1] += object[frame].offsets[id & 3][1];
+        for (int j = 0; j < 3; j++)
+          w[j] += bones[frame][id & 3][j];
         const int s = int(id % 3);
         const float picked[3] = { w[(0 + (s == 0 ? 1 : s == 1 ? 0 : 2)) % 4], w[(1 + (s == 0 ? 1 : s == 1 ? 0 : 2)) % 4],
                                   w[(2 + (s == 0 ? 1 : s == 1 ? 0 : 2)) % 4] };
@@ -10880,6 +10894,20 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
         data.pSysMem = &object[frame];
         ok = ok && SUCCEEDED(m_device->CreateBuffer(&desc, &data, objectCb[frame].GetAddressOf()));
       }
+      ComPtr<ID3D11Buffer> boneBuffers[2];
+      ComPtr<ID3D11ShaderResourceView> boneViews[2];
+      for (int frame = 0; frame < 2 && ok; frame++) {
+        D3D11_BUFFER_DESC boneDesc = {};
+        boneDesc.ByteWidth = sizeof(bones[frame]);
+        boneDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA boneData = { bones[frame] };
+        D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc = {};
+        viewDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        viewDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        viewDesc.Buffer.NumElements = 4;
+        ok = SUCCEEDED(m_device->CreateBuffer(&boneDesc, &boneData, boneBuffers[frame].GetAddressOf()))
+          && SUCCEEDED(m_device->CreateShaderResourceView(boneBuffers[frame].Get(), &viewDesc, boneViews[frame].GetAddressOf()));
+      }
       if (!ok) {
         error = "buffer creation failed";
         return false;
@@ -10904,6 +10932,8 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
       m_context->VSSetConstantBuffers(1, 1, objectCb[0].GetAddressOf());
       m_context->VSSetConstantBuffers(motion.remap[0], 1, cameraCb[1].GetAddressOf());
       m_context->VSSetConstantBuffers(motion.remap[1], 1, objectCb[1].GetAddressOf());
+      m_context->VSSetShaderResources(1, 1, boneViews[0].GetAddressOf());
+      m_context->VSSetShaderResources(1 + motion.srvOffset, 1, boneViews[1].GetAddressOf());
       m_context->Draw(4, 0);
       m_context->CopyResource(staging[0].Get(), targets[0].Get());
       m_context->CopyResource(staging[1].Get(), targets[1].Get());
@@ -26656,6 +26686,37 @@ Out main(uint id : SV_VertexID) {
   return o;
 }
 )";
+    // A "skinned" quad: its place in view space moved by a bone read from a
+    // buffer view (as skinned meshes read their bones), renamed every frame.
+    static const char* kSkinnedVs = R"(
+cbuffer Weapon : register(b1) { row_major float4x4 proj; float4 rect; };
+Buffer<float4> bones : register(t0);
+struct Out { float4 position : SV_Position; float3 world : TEXCOORD0; };
+Out main(uint id : SV_VertexID) {
+  static const float2 corners[6] = { float2(0, 0), float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 1), float2(1, 0) };
+  const float2 c = corners[id];
+  const float4 bone = bones.Load(0);
+  const float3 viewPos = float3(lerp(rect.x, rect.z, c.x) + bone.x, lerp(rect.y, rect.w, c.y) + bone.y, 2.0f);
+  Out o;
+  o.world = float3(c * 5.0f, 1.0f);
+  o.position = mul(float4(viewPos, 1.0f), proj);
+  return o;
+}
+)";
+    // The frame's number in the depth of the top left 8 x 8 pixels (the dump
+    // has the depth, so the check knows which frame it got).
+    static const char* kMarkerVs = R"(
+cbuffer Marker : register(b2) { float4 marker; };
+struct Out { float4 position : SV_Position; float3 world : TEXCOORD0; };
+Out main(uint id : SV_VertexID) {
+  static const float2 corners[6] = { float2(0, 0), float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 1), float2(1, 0) };
+  const float2 c = corners[id] * (8.0f / 256.0f) * 2.0f;   // clockwise as the other quads
+  Out o;
+  o.world = float3(0.0f, 0.0f, 0.0f);
+  o.position = float4(-1.0f + c.x, 1.0f - 0.0625f + c.y, marker.x, 1.0f);
+  return o;
+}
+)";
     static const char* kScenePs = R"(
 float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target {
   float a = 0.5f + 0.5f * sin(world.x * 0.9f + world.y * 0.7f) * sin(world.z * 1.1f);
@@ -26666,12 +26727,16 @@ float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target
     ShaderCompiler compiler;
     std::string error;
     ComPtr<ID3DBlob> blob;
-    ComPtr<ID3D11VertexShader> sceneVs, weaponVs;
+    ComPtr<ID3D11VertexShader> sceneVs, weaponVs, skinnedVs, markerVs;
     ComPtr<ID3D11PixelShader> scenePs;
     if (!compiler.compile(kSceneVs, "main", "vs_5_0", blob, error)
      || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, sceneVs.GetAddressOf()))
      || !compiler.compile(kWeaponVs, "main", "vs_5_0", blob, error)
      || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, weaponVs.GetAddressOf()))
+     || !compiler.compile(kSkinnedVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, skinnedVs.GetAddressOf()))
+     || !compiler.compile(kMarkerVs, "main", "vs_5_0", blob, error)
+     || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, markerVs.GetAddressOf()))
      || !compiler.compile(kScenePs, "main", "ps_5_0", blob, error)
      || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, scenePs.GetAddressOf()))) {
       std::printf("%s\n", error.c_str());
@@ -26717,9 +26782,29 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, camera.GetAddressOf())))
       return 9;
     cbDesc.ByteWidth = 80;
-    ComPtr<ID3D11Buffer> segments;
+    ComPtr<ID3D11Buffer> segments, skinned, markerCb, bones;
+    ComPtr<ID3D11ShaderResourceView> bonesView;
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, weapon.GetAddressOf()))
-     || FAILED(device->CreateBuffer(&cbDesc, nullptr, segments.GetAddressOf())))
+     || FAILED(device->CreateBuffer(&cbDesc, nullptr, segments.GetAddressOf()))
+     || FAILED(device->CreateBuffer(&cbDesc, nullptr, skinned.GetAddressOf())))
+      return 9;
+    cbDesc.ByteWidth = 16;
+    D3D11_BUFFER_DESC boneDesc = { 64, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+    D3D11_SHADER_RESOURCE_VIEW_DESC boneView = {};
+    boneView.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    boneView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    boneView.Buffer.NumElements = 4;
+    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, markerCb.GetAddressOf()))
+     || FAILED(device->CreateBuffer(&boneDesc, nullptr, bones.GetAddressOf()))
+     || FAILED(device->CreateShaderResourceView(bones.Get(), &boneView, bonesView.GetAddressOf())))
+      return 9;
+    // The marker always lands (it writes its depth whatever is there).
+    D3D11_DEPTH_STENCIL_DESC alwaysDesc = {};
+    alwaysDesc.DepthEnable = TRUE;
+    alwaysDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    alwaysDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    ComPtr<ID3D11DepthStencilState> alwaysDepth;
+    if (FAILED(device->CreateDepthStencilState(&alwaysDesc, alwaysDepth.GetAddressOf())))
       return 9;
 
     auto multiply = [](const float* a, const float* b, float* out) {
@@ -26753,6 +26838,10 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     const float segmentsRect[4] = { -0.85f, -0.30f, -0.05f, 0.50f };
     const float segmentWidth = (segmentsRect[2] - segmentsRect[0]) / kSegmentGrid;
     const float segmentHeight = (segmentsRect[3] - segmentsRect[1]) / kSegmentGrid;
+    // The skinned quad: this rectangle moved by its bone (view space units).
+    const float skinnedRect[4] = { -0.80f, -0.90f, -0.30f, -0.45f };
+    // A sawtooth: about 0.9 pixels a frame to the right, back every 30.
+    auto boneAt = [](uint32_t frame) { return 0.01f * float(frame % 30) - 0.15f; };
     D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
     bool dumped = false;
     for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
@@ -26780,6 +26869,35 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       context->VSSetShader(weaponVs.Get(), nullptr, 0);
       context->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
       context->Draw(6, 0);
+      {
+        float constants[20];
+        std::memcpy(constants, proj, 64);
+        std::memcpy(constants + 16, skinnedRect, 16);
+        context->Map(skinned.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        std::memcpy(mapped.pData, constants, sizeof(constants));
+        context->Unmap(skinned.Get(), 0);
+        const float bone[16] = { boneAt(frame), 0.0f, 0.0f, 0.0f };
+        context->Map(bones.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        std::memcpy(mapped.pData, bone, sizeof(bone));
+        context->Unmap(bones.Get(), 0);
+        const float marker[4] = { 0.001f + float(frame) / 1000.0f, 0.0f, 0.0f, 0.0f };
+        context->Map(markerCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        std::memcpy(mapped.pData, marker, sizeof(marker));
+        context->Unmap(markerCb.Get(), 0);
+        context->VSSetShader(skinnedVs.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(1, 1, skinned.GetAddressOf());
+        context->VSSetShaderResources(0, 1, bonesView.GetAddressOf());
+        context->Draw(6, 0);
+        ID3D11ShaderResourceView* noView = nullptr;
+        context->VSSetShaderResources(0, 1, &noView);
+        context->VSSetShader(markerVs.Get(), nullptr, 0);
+        context->VSSetConstantBuffers(2, 1, markerCb.GetAddressOf());
+        context->OMSetDepthStencilState(alwaysDepth.Get(), 0);
+        context->Draw(6, 0);
+        context->OMSetDepthStencilState(nullptr, 0);
+      }
+      if (stress)
+        context->VSSetShader(weaponVs.Get(), nullptr, 0);
       for (uint32_t k = 0; stress && k < kSegmentGrid * kSegmentGrid; k++) {
         const uint32_t column = k % kSegmentGrid, row = k / kSegmentGrid;
         float constants[20];
@@ -26864,8 +26982,21 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     const float weaponRight = (weaponRect[2] * focal / 2.0f * 0.5f + 0.5f) * size - 2.0f;
     const float weaponTop = (0.5f - weaponRect[3] * focal / 2.0f * 0.5f) * size + 2.0f;
     const float weaponBottom = (0.5f - weaponRect[1] * focal / 2.0f * 0.5f) * size - 2.0f;
-    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0, segmentError = 0.0, freshError = 0.0;
-    uint32_t sceneCount = 0, weaponCount = 0, segmentCount = 0, freshCount = 0;
+    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0, segmentError = 0.0, freshError = 0.0, skinnedError = 0.0;
+    uint32_t sceneCount = 0, weaponCount = 0, segmentCount = 0, freshCount = 0, skinnedCount = 0;
+    // The frame the dump shows (the marker's depth), and where the skinned
+    // quad was then and in the frame before.
+    const uint32_t shownFrame = uint32_t((depthValues[size_t(2) * size + 2] - 0.001f) * 1000.0f + 0.5f);
+    if (std::getenv("DXUP_TEST_DEBUG"))
+      std::printf("  depth: marker %.4f, segments %.4f (z = 2 plane %.4f)\n", depthValues[size_t(2) * size + 2],
+        depthValues[size_t(100) * size + 70], farPlane / (farPlane - nearPlane) * (1.0f - nearPlane / 2.0f));
+    const float skinnedShift = boneAt(shownFrame), skinnedBefore = boneAt(shownFrame - 1);
+    const float pixelsPerUnit = focal / 2.0f * 0.5f * size;
+    const float skinnedLeft = (skinnedRect[0] + skinnedShift) * pixelsPerUnit + 0.5f * size;
+    const float skinnedRight = (skinnedRect[2] + skinnedShift) * pixelsPerUnit + 0.5f * size;
+    const float skinnedTop = 0.5f * size - skinnedRect[3] * pixelsPerUnit;
+    const float skinnedBottom = 0.5f * size - skinnedRect[1] * pixelsPerUnit;
+    const float skinnedMotion = (skinnedBefore - skinnedShift) * pixelsPerUnit;
     // The segments in pixels (view space at z = 2 to the screen).
     auto toPixelX = [&](float v) { return (v * focal / 2.0f * 0.5f + 0.5f) * size; };
     auto toPixelY = [&](float v) { return (0.5f - v * focal / 2.0f * 0.5f) * size; };
@@ -26882,8 +27013,17 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
           weaponCount++;
           continue;
         }
-        if (nearWeapon)
+        if (nearWeapon || (x < 12 && y < 12))
           continue;
+        // The skinned quad (where its pixels show it, jitter taken off).
+        const float sx = px - jitter[0], sy = py - jitter[1];
+        if (sx >= skinnedLeft - 4.0f && sx <= skinnedRight + 4.0f && sy >= skinnedTop - 4.0f && sy <= skinnedBottom + 4.0f) {
+          if (sx >= skinnedLeft + 2.0f && sx <= skinnedRight - 2.0f && sy >= skinnedTop + 2.0f && sy <= skinnedBottom - 2.0f) {
+            skinnedError += std::sqrt(double(mx - skinnedMotion) * (mx - skinnedMotion) + double(my) * my);
+            skinnedCount++;
+          }
+          continue;
+        }
         bool fresh = false;
         if (stress) {
           const float left = toPixelX(segmentsRect[0]), right = toPixelX(segmentsRect[2]);
@@ -26933,8 +27073,13 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         sceneCount++;
       }
     }
-    if (!sceneCount || !weaponCount || (stress && (!segmentCount || !freshCount)))
+    if (!sceneCount || !weaponCount || !skinnedCount || (stress && (!segmentCount || !freshCount)))
       return 23;
+    skinnedError /= skinnedCount;
+    std::printf("upscaler motion: frame %u, skinned quad (bone in a buffer view) moving %.3f px, %.3f px error\n",
+      shownFrame, skinnedMotion, skinnedError);
+    if (skinnedError > 0.1)
+      return 27;
     if (stress) {
       segmentError /= segmentCount;
       freshError /= freshCount;

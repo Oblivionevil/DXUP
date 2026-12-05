@@ -1349,23 +1349,27 @@ namespace dxup::d3d12::dxbc {
 
   // The result of buildMotionVertexShader: the vertex shader with its body
   // run twice, first with the constant buffers of slot remap[s] in place of
-  // slot s (DXUP binds last frame's contents there) and its outputs kept in
-  // temporaries, then as it was; the first run's position goes to output
-  // register previousRegister. positionRegister is the shader's SV_Position.
+  // slot s and the shader resources of slot t + srvOffset in place of t (DXUP
+  // binds last frame's there) and its outputs kept in temporaries, then as
+  // it was; the first run's position goes to output register
+  // previousRegister. positionRegister is the shader's SV_Position.
   struct MotionVertexShader {
     std::vector<uint8_t> code;
     uint32_t positionRegister = 0;
     uint32_t previousRegister = 0;
     uint32_t usedSlots = 0;            // constant buffer slots the shader declares
     uint8_t  remap[14] = {};           // slot -> the slot its last frame's contents are bound to
-    bool     usesResources = false;    // textures, buffers, samplers or UAVs declared
+    uint32_t srvSlots = 0;             // shader resource slots (below 16) the shader declares
+    uint32_t srvOffset = 0;            // last frame's resources: slot + srvOffset
+    bool     usesResources = false;    // samplers or UAVs declared (not drawn again)
   };
 
   // Copies an operand for the first run: temporaries moved up by `temps`,
   // indexable temporaries by `arrays`, outputs into temporaries from
   // `outputBase` on, constant buffers into their remapped slots.
   inline uint32_t rewriteMotionOperand(const uint32_t* t, uint32_t available, uint32_t temps, uint32_t arrays,
-                                       uint32_t outputBase, const uint8_t* remap, std::vector<uint32_t>& out) {
+                                       uint32_t outputBase, const uint8_t* remap, uint32_t srvOffset,
+                                       std::vector<uint32_t>& out) {
     const uint32_t length = operandLength(t, available);
     if (!length)
       return 0;
@@ -1404,20 +1408,23 @@ namespace dxup::d3d12::dxbc {
             if (value >= 14)
               return 0;
             value = remap[value];
+          } else if (type == 7) {
+            value += srvOffset;
           }
         }
         out.push_back(value);
       } else if (representation == 1 || representation == 4) {
-        if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 8))
+        if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 7 || type == 8))
           return 0;
         out.insert(out.end(), t + at, t + at + 2);
         at += 2;
-      } else if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 8)) {
+      } else if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 7 || type == 8)) {
         // A register picked by a register: not supported.
         return 0;
       }
       if (representation >= 2 && representation <= 4) {
-        const uint32_t relative = rewriteMotionOperand(t + at, length - at, temps, arrays, outputBase, remap, out);
+        const uint32_t relative = rewriteMotionOperand(t + at, length - at, temps, arrays, outputBase, remap, srvOffset,
+          out);
         if (!relative)
           return 0;
         at += relative;
@@ -1436,7 +1443,7 @@ namespace dxup::d3d12::dxbc {
     if (tokens[1] != tokens.size() || programType != 1 || major < 4 || major > 5 || (major == 5 && minor > 0))
       return false;
     // First pass: declarations, the code's extent, what may not be repeated.
-    uint32_t temps = 0, arrays = 0, usedSlots = 0;
+    uint32_t temps = 0, arrays = 0, usedSlots = 0, srvSlots = 0;
     size_t codeStart = 0, lastRet = 0;
     uint32_t returns = 0;
     size_t at = 2;
@@ -1456,7 +1463,11 @@ namespace dxup::d3d12::dxbc {
           usedSlots |= 1u << tokens[at + 2];
         else if (opcode == 0x59)
           return false;
-        else if (opcode == 0x58 || opcode == 0x5a || (opcode >= 0x9c && opcode <= 0x9e) || opcode == 0xa1 || opcode == 0xa2)
+        else if (opcode == 0x58 || opcode == 0xa1 || opcode == 0xa2) {
+          if (length < 3 || tokens[at + 2] >= 16)
+            return false;
+          srvSlots |= 1u << tokens[at + 2];
+        } else if (opcode == 0x5a || (opcode >= 0x9c && opcode <= 0x9e))
           result.usesResources = true;
       } else {
         if (!codeStart)
@@ -1493,6 +1504,12 @@ namespace dxup::d3d12::dxbc {
       remap[slot] = uint8_t(free);
       taken |= 1u << free;
     }
+    // Last frame's shader resources after the shader's.
+    uint32_t srvOffset = 0;
+    for (uint32_t slot = 0; slot < 16; slot++) {
+      if (srvSlots & (1u << slot))
+        srvOffset = slot + 1;
+    }
     const uint32_t outputBase = temps * 2;
     const uint32_t newTemps = outputBase + outputRegisters;
     if (newTemps > 4096)
@@ -1516,6 +1533,11 @@ namespace dxup::d3d12::dxbc {
           rewritten.insert(rewritten.end(), { tokens[at], tokens[at + 1] + arrays, tokens[at + 2], tokens[at + 3] });
         else if (opcode == 0x59)
           rewritten.insert(rewritten.end(), { tokens[at], tokens[at + 1], uint32_t(remap[tokens[at + 2]]), tokens[at + 3] });
+        else if (opcode == 0x58 || opcode == 0xa1 || opcode == 0xa2) {
+          const size_t copy = rewritten.size();
+          rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + at + length);
+          rewritten[copy + 2] += srvOffset;
+        }
       }
       at += length;
     }
@@ -1543,7 +1565,7 @@ namespace dxup::d3d12::dxbc {
       const uint32_t end = uint32_t(at + length);
       while (operandAt < end) {
         const uint32_t operandSize = rewriteMotionOperand(&tokens[operandAt], end - operandAt, temps, arrays,
-          outputBase, remap, rewritten);
+          outputBase, remap, srvOffset, rewritten);
         if (!operandSize)
           return false;
         operandAt += operandSize;
@@ -1563,6 +1585,8 @@ namespace dxup::d3d12::dxbc {
     std::memcpy(out.data(), rewritten.data(), out.size());
     result.usedSlots = usedSlots;
     std::memcpy(result.remap, remap, sizeof(remap));
+    result.srvSlots = srvSlots;
+    result.srvOffset = srvOffset;
     return true;
   }
 
@@ -1596,7 +1620,8 @@ namespace dxup::d3d12::dxbc {
 
   // The vertex shader's motion copy (see MotionVertexShader); false for
   // shaders it cannot make: no SV_Position, more than 7 constant buffers,
-  // shader model 5.1, early returns, subroutines, outputs picked by registers.
+  // shader resources in slots from 16, shader model 5.1, early returns,
+  // subroutines, outputs or resources picked by registers.
   inline bool buildMotionVertexShader(const void* code, size_t size, MotionVertexShader& result) {
     Signature signature;
     if (!readSignature(code, size, true, signature))

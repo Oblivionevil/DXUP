@@ -702,6 +702,9 @@ namespace dxup::d3d12 {
   IBackendBuffer* getCounterBuffer() const override { return m_counterBuffer.get(); }
     bool retargetBuffer(IBackendBuffer* buffer) override;
     uint64_t getDescriptorVersion() const override { return m_descriptorVersion; }
+    // Motion vectors: a number no other view gets (a view keeps it when its
+    // buffer is replaced by a WRITE_DISCARD).
+    uint64_t replayId() const { return m_replayId; }
 
 #ifdef _WIN32
     D3D12_CPU_DESCRIPTOR_HANDLE getSrvHandle() const { return m_srvHandle; }
@@ -714,6 +717,7 @@ namespace dxup::d3d12 {
 #endif
 
   private:
+    uint64_t                  m_replayId = nextBufferReplayId();
 #ifdef _WIN32
     void writeRawClearUav(D3D12BackendBuffer* buffer);
 #endif
@@ -896,6 +900,8 @@ namespace dxup::d3d12 {
     uint32_t                              vertexSlots = 0;     // vertex buffer slots the layout reads
     uint32_t                              nullVertexSlot = UINT32_MAX;
     uint32_t                              constantSlots = 0;   // constant buffer slots the shader declares
+    uint32_t                              srvSlots = 0;        // shader resource slots (below 16) it declares
+    bool                                  replayable = true;   // no samplers, UAVs, resources from slot 16
     D3D12_FILL_MODE                       fill = D3D12_FILL_MODE_SOLID;
     D3D12_CULL_MODE                       cull = D3D12_CULL_MODE_NONE;
     BOOL                                  frontCounterClockwise = FALSE;

@@ -659,6 +659,8 @@ namespace dxup::d3d12 {
     // The last restore left bound views out (index: compute).
     bool m_restorePartial[2] = {};
     std::array<std::array<D3D12BackendImageView*, kMaxShaderResources>, kShaderStages> m_srvImageViews = {};
+    // The bound buffer views (motion vectors: their buffers' identity).
+    std::array<std::array<D3D12BackendBufferView*, kMaxShaderResources>, kShaderStages> m_srvBufferViews = {};
     std::array<std::array<D3D12BackendImageView*, kMaxUAVs>, kShaderStages> m_uavImageViews = {};
     bool m_graphicsImageStatesDirty = false;
     bool m_computeImageStatesDirty = false;
@@ -1463,6 +1465,11 @@ namespace dxup::d3d12 {
       int32_t                   baseVertex = 0;
       D3D12_GPU_VIRTUAL_ADDRESS cb[kMaxConstantBuffers] = {};
       uint32_t                  cbWrites[kMaxConstantBuffers] = {};
+      // The vertex shader's buffer views as they were (copies of their
+      // descriptors in the frame's heap: slots 0 to the last one declared).
+      uint32_t                  srvFirst = 0;
+      uint32_t                  srvCount = 0;
+      uint32_t                  srvWrites = 0;   // the buffers' in-place writes, mixed
     };
     void captureDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t baseVertex,
                      uint32_t firstInstance);
@@ -1470,6 +1477,10 @@ namespace dxup::d3d12 {
     // list, or while motion vectors are made, two frames later (last frame's
     // constants are drawn again in this one).
     void retireSlice(const D3D12UploadSuballocator::Slice& slice);
+    // The same for buffers given up (WRITE_DISCARD of buffers with views
+    // gives them new ones): true when held.
+    bool holdForMotion(Rc<IBackendBuffer>& buffer);
+    void checkMotionHold();
     void releaseMotionHold();
     // Pairs this frame's draws with last frame's; the number that can be
     // drawn (their pipelines compiled). Then recordMotionReplay draws them
@@ -1498,8 +1509,12 @@ namespace dxup::d3d12 {
     D3D12BackendGraphicsPipeline* m_boundGfxPipeline = nullptr;
     std::vector<MotionDraw>      m_motionDraws[2];      // this frame's, the frame before's
     std::vector<D3D12UploadSuballocator::Slice> m_motionHeld[2];
+    std::vector<Rc<IBackendBuffer>> m_motionHeldUploads[2];
     uint64_t                     m_motionHeldBytes[2] = {};
     std::vector<std::pair<uint32_t, uint32_t>> m_motionPairs;   // this frame's draw, last frame's
+    static constexpr uint32_t    kMotionSrvDescriptors = 16384;
+    ComPtr<ID3D12DescriptorHeap> m_motionSrvHeaps[2];   // the draws' buffer views, as m_motionDraws
+    uint32_t                     m_motionSrvUsed[2] = {};
     std::vector<std::pair<uint64_t, uint32_t>> m_motionSort[2];
     ComPtr<ID3D12RootSignature>  m_motionRootSignature;
     ComPtr<ID3DBlob>             m_motionPixelShader;
