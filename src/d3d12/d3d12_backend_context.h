@@ -266,8 +266,12 @@ namespace dxup::d3d12 {
                         D3D12UploadSuballocator* owner = nullptr);
     // A renamed constant buffer about to be written by the GPU moves back to
     // a default slice holding its contents.
+    // Every GPU write of a buffer comes here (its memory changes in place).
     void prepareBufferGpuWrite(D3D12BackendBuffer* buffer) {
-      if (buffer && buffer->usesUploadSlice())
+      if (!buffer)
+        return;
+      buffer->inPlaceWrites++;
+      if (buffer->usesUploadSlice())
         moveToDefaultSlice(buffer);
     }
     void moveToDefaultSlice(D3D12BackendBuffer* buffer);
@@ -354,6 +358,15 @@ namespace dxup::d3d12 {
     // not (no upscaler for this kind): nothing is recorded then, and the
     // caller runs the game's own pass.
     bool runUpscaler(const UpscaleRequest& request);
+    // Motion vectors of moving objects (d3d12_backend_motion.cpp): while
+    // capture is on, the scene's draws are recorded; the upscaler draws the
+    // ones it finds again from the frame before into the motion texture,
+    // with last frame's constants as well. frame: the injected upscaler's
+    // frame number (a new one starts the frame's records).
+    void setDrawCapture(bool on, uint64_t frame);
+    // At each Present while the injected upscaler exists: without captures
+    // for a few frames the records and the memory held for them go.
+    void noteMotionFramePresented();
     // Adds this frame's reprojection errors (read back a few frames later)
     // to the calibration; keeps the color for the next frame's.
     void calibrateVelocity(D3D12BackendImage* color, DXGI_FORMAT colorFormat, D3D12BackendImage* velocity,
@@ -1429,6 +1442,71 @@ namespace dxup::d3d12 {
     bool createHudComposePass();
     uint32_t                    m_upscalerSettings = 0;
     bool ensureUpscaleTextures(uint32_t width, uint32_t height);
+    ComPtr<ID3D12DescriptorHeap> m_upscaleMotionRtvHeap;
+
+    // Motion vectors of moving objects (d3d12_backend_motion.cpp). A scene
+    // draw as captured: what drawing it again takes, and what finds it again
+    // in the next frame (key: pipeline state, buffers, arguments).
+    static constexpr uint32_t kMotionVertexBuffers = 8;
+    struct MotionDraw {
+      std::shared_ptr<const MotionSource> source;
+      uint64_t                  key = 0;
+      D3D12_VERTEX_BUFFER_VIEW  vbs[kMotionVertexBuffers] = {};
+      uint8_t                   vbSlots[kMotionVertexBuffers] = {};
+      uint8_t                   vbCount = 0;
+      bool                      indexed = false;
+      D3D12_INDEX_BUFFER_VIEW   ib = {};
+      D3D12_PRIMITIVE_TOPOLOGY  topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+      D3D12_VIEWPORT            viewport = {};
+      D3D12_RECT                scissor = {};
+      uint32_t                  count = 0, instances = 0, first = 0, firstInstance = 0;
+      int32_t                   baseVertex = 0;
+      D3D12_GPU_VIRTUAL_ADDRESS cb[kMaxConstantBuffers] = {};
+      uint32_t                  cbWrites[kMaxConstantBuffers] = {};
+    };
+    void captureDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int32_t baseVertex,
+                     uint32_t firstInstance);
+    // A buffer's slice it does not use any more: freed after the GPU ran the
+    // list, or while motion vectors are made, two frames later (last frame's
+    // constants are drawn again in this one).
+    void retireSlice(const D3D12UploadSuballocator::Slice& slice);
+    void releaseMotionHold();
+    // Pairs this frame's draws with last frame's; the number that can be
+    // drawn (their pipelines compiled). Then recordMotionReplay draws them
+    // into m_upscaleMotion (RENDER_TARGET), reading m_upscaleDepth through
+    // depthSrv (PIXEL_SHADER_RESOURCE).
+    uint32_t prepareMotionReplay();
+    void recordMotionReplay(D3D12_GPU_DESCRIPTOR_HANDLE depthSrv, DXGI_FORMAT depthFormat);
+    struct MotionVs {
+      bool                                        ok = false;
+      dxbc::MotionVertexShader                    shader;
+      std::shared_ptr<const std::vector<uint8_t>> code;     // shader.code, shared with compile jobs
+      std::shared_ptr<const std::vector<uint8_t>> ps;       // the pixel shader linked to it
+      std::shared_ptr<const std::vector<uint8_t>> source;   // keeps the map's key alive
+    };
+    struct MotionPso {
+      std::atomic<int>            state{ 0 };   // 0 compiling, 1 ready, 2 failed
+      ComPtr<ID3D12PipelineState> pso;
+    };
+    const MotionVs* motionVertexShader(const MotionSource& source);
+    MotionPso* motionPipeline(const MotionSource& source, const MotionVs& vs);
+    bool                         m_drawCapture = false;
+    bool                         m_motionHold = false;
+    bool                         m_motionCaptured = false;
+    uint32_t                     m_motionIdleFrames = 0;
+    uint64_t                     m_motionFrame = UINT64_MAX;
+    D3D12BackendGraphicsPipeline* m_boundGfxPipeline = nullptr;
+    std::vector<MotionDraw>      m_motionDraws[2];      // this frame's, the frame before's
+    std::vector<D3D12UploadSuballocator::Slice> m_motionHeld[2];
+    uint64_t                     m_motionHeldBytes[2] = {};
+    std::vector<std::pair<uint32_t, uint32_t>> m_motionPairs;   // this frame's draw, last frame's
+    std::vector<std::pair<uint64_t, uint32_t>> m_motionSort[2];
+    ComPtr<ID3D12RootSignature>  m_motionRootSignature;
+    ComPtr<ID3DBlob>             m_motionPixelShader;
+    bool                         m_motionFailed = false;
+    std::unordered_map<const std::vector<uint8_t>*, std::unique_ptr<MotionVs>> m_motionVertexShaders;
+    std::unordered_map<uint64_t, std::shared_ptr<MotionPso>> m_motionPipelines;
+    uint32_t                     m_motionReplayed = 0;   // draws drawn again last frame (diagnostics)
     // Everything a foreign library may have changed on the command list.
     void restoreAfterForeignCommands();
     // scaleImage: pass 0 scales, pass 1 sharpens (RCAS, also sharpenImage);

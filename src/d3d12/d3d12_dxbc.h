@@ -1344,4 +1344,392 @@ namespace dxup::d3d12::dxbc {
         && replaceChunk(code, size, codeType, newCode, out);
   }
 
+
+  // ---- Motion vectors: a vertex shader run with last frame's constants ----
+
+  // The result of buildMotionVertexShader: the vertex shader with its body
+  // run twice, first with the constant buffers of slot remap[s] in place of
+  // slot s (DXUP binds last frame's contents there) and its outputs kept in
+  // temporaries, then as it was; the first run's position goes to output
+  // register previousRegister. positionRegister is the shader's SV_Position.
+  struct MotionVertexShader {
+    std::vector<uint8_t> code;
+    uint32_t positionRegister = 0;
+    uint32_t previousRegister = 0;
+    uint32_t usedSlots = 0;            // constant buffer slots the shader declares
+    uint8_t  remap[14] = {};           // slot -> the slot its last frame's contents are bound to
+    bool     usesResources = false;    // textures, buffers, samplers or UAVs declared
+  };
+
+  // Copies an operand for the first run: temporaries moved up by `temps`,
+  // indexable temporaries by `arrays`, outputs into temporaries from
+  // `outputBase` on, constant buffers into their remapped slots.
+  inline uint32_t rewriteMotionOperand(const uint32_t* t, uint32_t available, uint32_t temps, uint32_t arrays,
+                                       uint32_t outputBase, const uint8_t* remap, std::vector<uint32_t>& out) {
+    const uint32_t length = operandLength(t, available);
+    if (!length)
+      return 0;
+    const uint32_t operand = t[0];
+    const uint32_t type = (operand >> 12) & 0xff;
+    if (type == 4 || type == 5) {
+      out.insert(out.end(), t, t + length);
+      return length;
+    }
+    uint32_t at = 1;
+    bool extended = (operand >> 31) != 0;
+    while (extended)
+      extended = (t[at++] >> 31) != 0;
+    const uint32_t dimensions = (operand >> 20) & 3;
+    uint32_t newOperand = operand;
+    if (type == 2) {
+      // o# with a constant index: r(outputBase + #).
+      if (dimensions != 1 || ((operand >> 22) & 7) != 0)
+        return 0;
+      newOperand = operand & ~(0xffu << 12);
+    }
+    out.push_back(newOperand);
+    out.insert(out.end(), t + 1, t + at);
+    for (uint32_t i = 0; i < dimensions; i++) {
+      const uint32_t representation = (operand >> (22 + 3 * i)) & 7;
+      if (representation == 0 || representation == 3) {
+        uint32_t value = t[at++];
+        if (i == 0) {
+          if (type == 0)
+            value += temps;
+          else if (type == 2)
+            value += outputBase;
+          else if (type == 3)
+            value += arrays;
+          else if (type == 8) {
+            if (value >= 14)
+              return 0;
+            value = remap[value];
+          }
+        }
+        out.push_back(value);
+      } else if (representation == 1 || representation == 4) {
+        if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 8))
+          return 0;
+        out.insert(out.end(), t + at, t + at + 2);
+        at += 2;
+      } else if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 8)) {
+        // A register picked by a register: not supported.
+        return 0;
+      }
+      if (representation >= 2 && representation <= 4) {
+        const uint32_t relative = rewriteMotionOperand(t + at, length - at, temps, arrays, outputBase, remap, out);
+        if (!relative)
+          return 0;
+        at += relative;
+      }
+    }
+    return length;
+  }
+
+  inline bool buildMotionVertexShaderCode(const uint8_t* data, uint32_t size, uint32_t positionRegister,
+                                          uint32_t outputRegisters, MotionVertexShader& result, std::vector<uint8_t>& out) {
+    if (size < 8 || (size & 3))
+      return false;
+    std::vector<uint32_t> tokens(size / 4);
+    std::memcpy(tokens.data(), data, size);
+    const uint32_t programType = tokens[0] >> 16, major = (tokens[0] >> 4) & 0xf, minor = tokens[0] & 0xf;
+    if (tokens[1] != tokens.size() || programType != 1 || major < 4 || major > 5 || (major == 5 && minor > 0))
+      return false;
+    // First pass: declarations, the code's extent, what may not be repeated.
+    uint32_t temps = 0, arrays = 0, usedSlots = 0;
+    size_t codeStart = 0, lastRet = 0;
+    uint32_t returns = 0;
+    size_t at = 2;
+    while (at < tokens.size()) {
+      const uint32_t opcode = tokens[at] & 0x7ff;
+      const uint32_t length = instructionLength(tokens, at);
+      if (!length)
+        return false;
+      if (isDeclaration(opcode)) {
+        if (codeStart)
+          return false;   // declarations amid the code
+        if (opcode == 0x68 && length >= 2)
+          temps = tokens[at + 1];
+        else if (opcode == 0x69 && length >= 4)
+          arrays = (std::max)(arrays, tokens[at + 1] + 1);
+        else if (opcode == 0x59 && length >= 3 && tokens[at + 2] < 14)
+          usedSlots |= 1u << tokens[at + 2];
+        else if (opcode == 0x59)
+          return false;
+        else if (opcode == 0x58 || opcode == 0x5a || (opcode >= 0x9c && opcode <= 0x9e) || opcode == 0xa1 || opcode == 0xa2)
+          result.usesResources = true;
+      } else {
+        if (!codeStart)
+          codeStart = at;
+        // call, callc, label, fcall, interfaces: not repeated.
+        if (opcode == 0x04 || opcode == 0x05 || opcode == 0x2c || opcode == 0x78)
+          return false;
+        if (opcode == 0x3e) {        // ret
+          returns++;
+          lastRet = at;
+        } else if (opcode == 0x3f) { // retc
+          return false;
+        }
+      }
+      at += length;
+    }
+    if (!codeStart)
+      return false;
+    // Only a ret at the very end (the code runs on after the first run).
+    if (returns > 1 || (returns == 1 && lastRet + instructionLength(tokens, lastRet) != tokens.size()))
+      return false;
+    const size_t codeEnd = returns ? lastRet : tokens.size();
+    // Last frame's constant buffers in free slots.
+    uint8_t remap[14] = {};
+    uint32_t taken = usedSlots;
+    for (uint32_t slot = 0; slot < 14; slot++) {
+      if (!(usedSlots & (1u << slot)))
+        continue;
+      uint32_t free = 0;
+      while (free < 14 && (taken & (1u << free)))
+        free++;
+      if (free >= 14)
+        return false;
+      remap[slot] = uint8_t(free);
+      taken |= 1u << free;
+    }
+    const uint32_t outputBase = temps * 2;
+    const uint32_t newTemps = outputBase + outputRegisters;
+    if (newTemps > 4096)
+      return false;
+
+    std::vector<uint32_t> rewritten;
+    rewritten.reserve(tokens.size() * 2 + 32);
+    rewritten.push_back(tokens[0]);
+    rewritten.push_back(0);
+    bool tempsDeclared = false;
+    at = 2;
+    while (at < codeStart) {
+      const uint32_t opcode = tokens[at] & 0x7ff;
+      const uint32_t length = instructionLength(tokens, at);
+      if (opcode == 0x68) {
+        rewritten.insert(rewritten.end(), { tokens[at], newTemps });
+        tempsDeclared = true;
+      } else {
+        rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + at + length);
+        if (opcode == 0x69)
+          rewritten.insert(rewritten.end(), { tokens[at], tokens[at + 1] + arrays, tokens[at + 2], tokens[at + 3] });
+        else if (opcode == 0x59)
+          rewritten.insert(rewritten.end(), { tokens[at], tokens[at + 1], uint32_t(remap[tokens[at + 2]]), tokens[at + 3] });
+      }
+      at += length;
+    }
+    if (!tempsDeclared)
+      rewritten.insert(rewritten.end(), { 0x68u | (2u << 24), newTemps });
+    // dcl_output o<previous>.xyzw
+    const uint32_t outputOperand = 2u | (0xfu << 4) | (2u << 12) | (1u << 20);
+    rewritten.insert(rewritten.end(), { 0x65u | (3u << 24), outputOperand, result.previousRegister });
+    // The first run, on last frame's constants, into temporaries.
+    at = codeStart;
+    while (at < codeEnd) {
+      const uint32_t length = instructionLength(tokens, at);
+      const uint32_t opcode = tokens[at] & 0x7ff;
+      if (opcode == 0x35) {
+        rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + at + length);
+        at += length;
+        continue;
+      }
+      const size_t start = rewritten.size();
+      uint32_t operandAt = uint32_t(at) + 1;
+      bool extended = (tokens[at] >> 31) != 0;
+      while (extended && operandAt < at + length)
+        extended = (tokens[operandAt++] >> 31) != 0;
+      rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + operandAt);
+      const uint32_t end = uint32_t(at + length);
+      while (operandAt < end) {
+        const uint32_t operandSize = rewriteMotionOperand(&tokens[operandAt], end - operandAt, temps, arrays,
+          outputBase, remap, rewritten);
+        if (!operandSize)
+          return false;
+        operandAt += operandSize;
+      }
+      if (rewritten.size() - start != length)
+        return false;
+      at += length;
+    }
+    // The shader as it was.
+    rewritten.insert(rewritten.end(), tokens.begin() + codeStart, tokens.begin() + codeEnd);
+    // mov o<previous>.xyzw, r<outputBase + position>.xyzw
+    rewritten.insert(rewritten.end(), { 0x36u | (5u << 24), outputOperand, result.previousRegister,
+                                        2u | (1u << 2) | (0xe4u << 4) | (1u << 20), outputBase + positionRegister });
+    rewritten.push_back(0x3eu | (1u << 24));
+    rewritten[1] = uint32_t(rewritten.size());
+    out.resize(rewritten.size() * 4);
+    std::memcpy(out.data(), rewritten.data(), out.size());
+    result.usedSlots = usedSlots;
+    std::memcpy(result.remap, remap, sizeof(remap));
+    return true;
+  }
+
+  // The constant buffer slots a shader declares (a bit per slot below 32);
+  // 0 when the code cannot be read.
+  inline uint32_t constantBufferSlotMask(const void* code, size_t size) {
+    const uint32_t codeTypes[] = { fourcc('S', 'H', 'E', 'X'), fourcc('S', 'H', 'D', 'R') };
+    uint32_t codeType = 0, codeSize = 0;
+    const uint8_t* codeData = nullptr;
+    if (!findChunk(code, size, codeTypes, 2, codeType, codeData, codeSize) || codeSize < 8 || (codeSize & 3))
+      return 0;
+    std::vector<uint32_t> tokens(codeSize / 4);
+    std::memcpy(tokens.data(), codeData, codeSize);
+    if (tokens[1] != tokens.size())
+      return 0;
+    uint32_t mask = 0;
+    size_t at = 2;
+    while (at < tokens.size()) {
+      const uint32_t opcode = tokens[at] & 0x7ff;
+      const uint32_t length = instructionLength(tokens, at);
+      if (!length)
+        return 0;
+      if (opcode == 0x59 && length >= 3 && tokens[at + 2] < 32)
+        mask |= 1u << tokens[at + 2];
+      else if (!isDeclaration(opcode))
+        break;
+      at += length;
+    }
+    return mask;
+  }
+
+  // The vertex shader's motion copy (see MotionVertexShader); false for
+  // shaders it cannot make: no SV_Position, more than 7 constant buffers,
+  // shader model 5.1, early returns, subroutines, outputs picked by registers.
+  inline bool buildMotionVertexShader(const void* code, size_t size, MotionVertexShader& result) {
+    Signature signature;
+    if (!readSignature(code, size, true, signature))
+      return false;
+    bool havePosition = false;
+    uint32_t highest = 0;
+    for (const auto& element : signature.elements) {
+      if (element.systemValue == 1 && !havePosition) {
+        result.positionRegister = element.reg;
+        havePosition = true;
+      }
+      highest = (std::max)(highest, element.reg);
+    }
+    // Shader model 4 has 16 output registers, 5 has 32.
+    const int type = programType(code, size);
+    const uint32_t codeTypes[] = { fourcc('S', 'H', 'E', 'X'), fourcc('S', 'H', 'D', 'R') };
+    uint32_t codeType = 0, codeSize = 0;
+    const uint8_t* codeData = nullptr;
+    if (!havePosition || type != 1 || !findChunk(code, size, codeTypes, 2, codeType, codeData, codeSize) || codeSize < 4)
+      return false;
+    const uint32_t limit = ((readU32(codeData) >> 4) & 0xf) >= 5 ? 32u : 16u;
+    if (signature.elements.empty() || highest + 1 >= limit)
+      return false;
+    result.previousRegister = highest + 1;
+    SignatureElement previous;
+    previous.name = "DXUP_PREVPOS";
+    previous.componentType = 3;
+    previous.reg = result.previousRegister;
+    previous.mask = 0xf;
+    previous.rwMask = 0;
+    signature.elements.push_back(previous);
+    std::vector<uint8_t> newCode, withSignature;
+    return buildMotionVertexShaderCode(codeData, codeSize, result.positionRegister, highest + 1, result, newCode)
+        && replaceChunk(code, size, signature.chunk, writeSignature(signature), withSignature)
+        && replaceChunk(withSignature.data(), withSignature.size(), codeType, newCode, result.code);
+  }
+
+  // A pixel shader whose inputs read other registers: input register i of
+  // the code (and its signature) becomes map[i]. For DXUP's own pixel
+  // shaders, linked by register to a game's vertex shader.
+  inline uint32_t remapInputOperand(const uint32_t* t, uint32_t available, const uint32_t* map, std::vector<uint32_t>& out) {
+    const uint32_t length = operandLength(t, available);
+    if (!length)
+      return 0;
+    const uint32_t operand = t[0];
+    const uint32_t type = (operand >> 12) & 0xff;
+    if (type == 4 || type == 5) {
+      out.insert(out.end(), t, t + length);
+      return length;
+    }
+    uint32_t at = 1;
+    bool extended = (operand >> 31) != 0;
+    while (extended)
+      extended = (t[at++] >> 31) != 0;
+    out.insert(out.end(), t, t + at);
+    const uint32_t dimensions = (operand >> 20) & 3;
+    for (uint32_t i = 0; i < dimensions; i++) {
+      const uint32_t representation = (operand >> (22 + 3 * i)) & 7;
+      if (representation == 0 || representation == 3) {
+        const uint32_t value = t[at++];
+        out.push_back(type == 1 && i == 0 && value < 32 ? map[value] : value);
+      } else if (representation == 1 || representation == 4) {
+        out.insert(out.end(), t + at, t + at + 2);
+        at += 2;
+      }
+      if (representation >= 2 && representation <= 4) {
+        const uint32_t relative = remapInputOperand(t + at, length - at, map, out);
+        if (!relative)
+          return 0;
+        at += relative;
+      }
+    }
+    return length;
+  }
+
+  inline bool remapPixelInputs(const void* code, size_t size, const uint32_t map[32], std::vector<uint8_t>& out) {
+    Signature signature;
+    if (!readSignature(code, size, false, signature))
+      return false;
+    for (auto& element : signature.elements) {
+      if (element.reg < 32)
+        element.reg = map[element.reg];
+    }
+    const uint32_t codeTypes[] = { fourcc('S', 'H', 'E', 'X'), fourcc('S', 'H', 'D', 'R') };
+    uint32_t codeType = 0, codeSize = 0;
+    const uint8_t* codeData = nullptr;
+    if (!findChunk(code, size, codeTypes, 2, codeType, codeData, codeSize) || codeSize < 8 || (codeSize & 3))
+      return false;
+    std::vector<uint32_t> tokens(codeSize / 4);
+    std::memcpy(tokens.data(), codeData, codeSize);
+    std::vector<uint32_t> rewritten = { tokens[0], 0 };
+    size_t at = 2;
+    while (at < tokens.size()) {
+      const uint32_t length = instructionLength(tokens, at);
+      if (!length)
+        return false;
+      if ((tokens[at] & 0x7ff) == 0x35) {
+        rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + at + length);
+        at += length;
+        continue;
+      }
+      const uint32_t opcode = tokens[at] & 0x7ff;
+      // Declarations other than of pixel shader inputs as they are; the
+      // input declarations' first operand remapped (a system value may follow).
+      const bool inputDeclaration = opcode == 0x62 || opcode == 0x63 || opcode == 0x64;
+      if (isDeclaration(opcode) && !inputDeclaration) {
+        rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + at + length);
+        at += length;
+        continue;
+      }
+      uint32_t operandAt = uint32_t(at) + 1;
+      bool extended = (tokens[at] >> 31) != 0;
+      while (extended && operandAt < at + length)
+        extended = (tokens[operandAt++] >> 31) != 0;
+      rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + operandAt);
+      const uint32_t end = uint32_t(at + length);
+      while (operandAt < end) {
+        const uint32_t operandSize = remapInputOperand(&tokens[operandAt], end - operandAt, map, rewritten);
+        if (!operandSize)
+          return false;
+        operandAt += operandSize;
+        if (inputDeclaration) {
+          rewritten.insert(rewritten.end(), tokens.begin() + operandAt, tokens.begin() + end);
+          operandAt = end;
+        }
+      }
+      at += length;
+    }
+    rewritten[1] = uint32_t(rewritten.size());
+    std::vector<uint8_t> newCode(rewritten.size() * 4), withSignature;
+    std::memcpy(newCode.data(), rewritten.data(), newCode.size());
+    return replaceChunk(code, size, signature.chunk, writeSignature(signature), withSignature)
+        && replaceChunk(withSignature.data(), withSignature.size(), codeType, newCode, out);
+  }
+
 }

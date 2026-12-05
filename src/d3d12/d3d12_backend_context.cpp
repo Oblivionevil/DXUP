@@ -3088,6 +3088,7 @@ namespace dxup::d3d12 {
       gfxPipeline = m_device->resolvePipeline(gfxPipeline);
     ContextLock ctxLock(*this);
     m_graphicsPipelineFailed = !gfxPipeline;
+    m_boundGfxPipeline = gfxPipeline;
     if (!gfxPipeline)
       return;
     m_pipelineColorWrites = gfxPipeline->colorWrites();
@@ -3217,6 +3218,8 @@ namespace dxup::d3d12 {
     ContextLock ctxLock(*this);
     if (m_graphicsPipelineFailed)
       return m_device->noteFailedPipelineDraw();
+    if (m_drawCapture)
+      captureDraw(false, vertexCount, instanceCount, firstVertex, 0, firstInstance);
     if (accessTracking())
       trackCommand(false);
     if (m_gpuProfiler.capturing())
@@ -3299,6 +3302,8 @@ namespace dxup::d3d12 {
     ContextLock ctxLock(*this);
     if (m_graphicsPipelineFailed)
       return m_device->noteFailedPipelineDraw();
+    if (m_drawCapture)
+      captureDraw(true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
     if (accessTracking())
       trackCommand(false);
     if (m_gpuProfiler.capturing())
@@ -5187,6 +5192,7 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
     if (!dst || !view) return;
+    static_cast<D3D12BackendBuffer*>(dst)->inPlaceWrites++;
     IBackendBuffer* counterBuf = view->getCounterBuffer();
     if (!counterBuf) {
       logMessage(LogLevel::Warn, "copyStructureCount: view has no counter buffer");
@@ -5363,7 +5369,7 @@ namespace dxup::d3d12 {
                                            D3D12UploadSuballocator* owner) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
-    m_pendingSlices.push_back(buffer->replaceSlice(slice, owner));
+    retireSlice(buffer->replaceSlice(slice, owner));
     if ((buffer->getDesc().bindFlags & BindFlags::ConstantBuffer) != BindFlags::None)
       rebindConstantBuffer(buffer);
 #else
@@ -5384,7 +5390,7 @@ namespace dxup::d3d12 {
     }
     ID3D12Resource* source = buffer->getResource();
     const uint64_t sourceOffset = buffer->getOffset();
-    m_pendingSlices.push_back(buffer->replaceSlice(slice, &allocator));
+    retireSlice(buffer->replaceSlice(slice, &allocator));
     transitionResource(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
     flushBarriers();
     const bool paused = pausePredication();
@@ -6225,6 +6231,8 @@ namespace dxup::d3d12 {
     const bool cpuWritableBuffer = dstDesc.usage == ResourceUsage::Dynamic;
     if (!cpuWritableBuffer)
       prepareBufferGpuWrite(d3d12Buffer);
+    else
+      d3d12Buffer->inPlaceWrites++;
     if (cpuWritableBuffer) {
       void* mappedData = d3d12Buffer->getPersistentMappedData();
       const bool persistentMap = mappedData != nullptr;

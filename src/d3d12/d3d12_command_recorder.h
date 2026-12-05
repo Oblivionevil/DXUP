@@ -172,6 +172,18 @@ namespace dxup::d3d12 {
       });
     }
 
+    void SetGraphicsRoot32BitConstants(UINT index, UINT count, const void* data, UINT offset) {
+      m_recorded = true;
+      if (!m_deferred)
+        return m_list->SetGraphicsRoot32BitConstants(index, count, data, offset);
+      encode(bytes(static_cast<const uint32_t*>(data), count), [&](unsigned char* extra) {
+        const uint32_t* d = copy(extra, static_cast<const uint32_t*>(data), count);
+        return [index, count, d, offset](ID3D12GraphicsCommandList* l) {
+          l->SetGraphicsRoot32BitConstants(index, count, d, offset);
+        };
+      });
+    }
+
     void SetGraphicsRootConstantBufferView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) {
       m_recorded = true;
       if (!m_deferred)

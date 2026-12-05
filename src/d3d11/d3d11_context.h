@@ -1803,6 +1803,10 @@ namespace dxup {
         m_injectTaa->endFrame();
         m_injectHudlessTaken = false;
       }
+      if (m_injectCaptureUsed)
+        m_backendCtx->executeOnBackend([](IBackendContext* backend) {
+          static_cast<d3d12::D3D12BackendContext*>(backend)->noteMotionFramePresented();
+        });
     }
 
     // ---- Draw history (glitch reports) ----
@@ -2002,6 +2006,7 @@ namespace dxup {
       if (m_injectTaa->state() == InjectTaa::State::Failed) {
         if (m_injectViewportJittered)
           setInjectJitter(false);
+        setInjectCapture(false);
         return;
       }
       injectTrace("draw");
@@ -2048,10 +2053,14 @@ namespace dxup {
           && m_injectReady->load(std::memory_order_relaxed);
         if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
           setInjectJitter(jitter);
+        // Recorded for the motion of moving objects: the jittered scene
+        // draws before the upscaler's place.
+        setInjectCapture(jitter && !m_injectTaa->inserted());
         if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())
           snapshotInjectCameras(wanted);
         return;
       }
+      setInjectCapture(false);
       if (m_injectViewportJittered)
         setInjectJitter(false);
       uint64_t hash = 0;
@@ -2123,8 +2132,24 @@ namespace dxup {
         runInjectedPass();
     }
 
+    // The backend records the scene's draws for the motion of moving objects
+    // (D3D12BackendContext::setDrawCapture), frame by frame.
+    void setInjectCapture(bool on) {
+      const uint64_t frame = m_injectTaa ? m_injectTaa->frame() : 0;
+      if (on == m_injectCapture && (!on || frame == m_injectCaptureFrame))
+        return;
+      m_injectCapture = on;
+      m_injectCaptureFrame = frame;
+      m_injectCaptureUsed |= on;
+      m_backendCtx->executeOnBackend([on, frame](IBackendContext* backend) {
+        static_cast<d3d12::D3D12BackendContext*>(backend)->setDrawCapture(on, frame);
+      });
+    }
+
     // The bound viewports, shifted by this frame's jitter or not.
     void setInjectJitter(bool on) {
+      if (!on)
+        setInjectCapture(false);
       // The viewports change behind applyRasterizerScissorState's back.
       invalidateSentScissors();
       m_injectViewportJittered = on;
@@ -4653,6 +4678,9 @@ namespace dxup {
     uint64_t m_injectTraceCalls = 0;
     FILE*    m_injectTraceFile = nullptr;
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
+    bool     m_injectCapture = false;        // the backend records scene draws (setInjectCapture)
+    bool     m_injectCaptureUsed = false;
+    uint64_t m_injectCaptureFrame = 0;
     // The depth each depth buffer was last cleared to (immediate context,
     // with an upscaler): its direction (resources as identities only).
     std::unordered_map<ID3D11Resource*, float> m_depthClears;
@@ -6689,6 +6717,7 @@ namespace dxup {
           // The game has a TAA pass after all (d3d11.upscalerAuto found it).
           if (m_injectViewportJittered)
             setInjectJitter(false);
+          setInjectCapture(false);
           m_injectTaa.reset();
           logMessage(LogLevel::Warn, "upscalerInject: the game's TAA pass takes over");
         } else if (m_injectTaa || m_overrides.upscalerInject || (m_autoTaa && m_autoTaa->noTaaFor(1800))) {

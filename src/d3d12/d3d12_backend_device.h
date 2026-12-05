@@ -241,6 +241,11 @@ namespace dxup::d3d12 {
     std::array<std::vector<Slice>, kMaxClassCount> m_returned;
   };
 
+  inline uint64_t nextBufferReplayId() {
+    static std::atomic<uint64_t> next{ 1 };
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+
   // ============================================================
   // D3D12 Backend Buffer
   // ============================================================
@@ -338,6 +343,13 @@ namespace dxup::d3d12 {
     }
     void* getPersistentMappedData() const { return m_persistentMappedData; }
 
+    // DXUP's motion vectors (d3d12_backend_motion.cpp) tell buffers apart by
+    // a number no other buffer gets, and count the recording thread's writes
+    // into the buffer's memory in place (copies, updates without a new
+    // slice): last frame's constants are where they were while it stands.
+    uint64_t replayId() const { return m_replayId; }
+    uint32_t inPlaceWrites = 0;
+
     D3D12_RESOURCE_STATES getCurrentState() const { return m_sharedState ? *m_sharedState : m_currentState; }
     void setCurrentState(D3D12_RESOURCE_STATES state) {
       if (m_sharedState)
@@ -410,6 +422,7 @@ namespace dxup::d3d12 {
     uint8_t*                  m_lastUpdateSlice = nullptr;
     std::atomic<bool>         m_renameBlocked{ false };
 #endif
+    uint64_t                  m_replayId = nextBufferReplayId();
     BufferDesc                m_desc;
   };
 
@@ -869,6 +882,29 @@ namespace dxup::d3d12 {
   // ============================================================
   // D3D12 Backend Graphics Pipeline
   // ============================================================
+#ifdef _WIN32
+  // What DXUP's motion vector pass (d3d12_backend_motion.cpp) needs to draw
+  // a pipeline's geometry again: its vertex shader as the pipeline runs it
+  // (without masked outputs), the input layout and how it rasterizes. Only
+  // pipelines of a vertex and a pixel shader have one.
+  struct MotionSource {
+    std::shared_ptr<const std::vector<uint8_t>> vs;
+    uint64_t                              vsHash = 0;          // of the shader and the layout
+    uint64_t                              stateHash = 0;       // and of the state below
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    std::deque<std::string>               names;               // the elements' semantic names
+    uint32_t                              vertexSlots = 0;     // vertex buffer slots the layout reads
+    uint32_t                              nullVertexSlot = UINT32_MAX;
+    uint32_t                              constantSlots = 0;   // constant buffer slots the shader declares
+    D3D12_FILL_MODE                       fill = D3D12_FILL_MODE_SOLID;
+    D3D12_CULL_MODE                       cull = D3D12_CULL_MODE_NONE;
+    BOOL                                  frontCounterClockwise = FALSE;
+    BOOL                                  depthClip = TRUE;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE         topologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE    stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+  };
+#endif
+
   class D3D12BackendGraphicsPipeline final : public IBackendPipeline {
   public:
     D3D12BackendGraphicsPipeline(
@@ -907,10 +943,15 @@ namespace dxup::d3d12 {
     uint8_t colorWrites() const { return m_colorWrites; }
     bool depthWrites() const { return m_depthWrites; }
     bool stencilWrites() const { return m_stencilWrites; }
+#ifdef _WIN32
+    const std::shared_ptr<const MotionSource>& motionSource() const { return m_motionSource; }
+    void setMotionSource(std::shared_ptr<const MotionSource> source) { m_motionSource = std::move(source); }
+#endif
 
   private:
 #ifdef _WIN32
     friend class D3D12BackendDevice;
+    std::shared_ptr<const MotionSource> m_motionSource;
     // Pending pipelines: what to compile (until it is compiled, under
     // m_resolveMutex), and the compiled pipeline, kept by the device's cache.
     bool                         m_pending = false;
@@ -1196,6 +1237,11 @@ namespace dxup::d3d12 {
     // 64 KB of zeros: unbound constant buffers read 0 in D3D11.
     // (Kept: draws ask for it, a call into D3D12 each time.)
     D3D12_GPU_VIRTUAL_ADDRESS getZeroConstantBufferAddress() const { return m_zeroConstantBufferAddress; }
+    // Motion vectors (d3d12_backend_motion.cpp): one copy of each vertex
+    // shader the pipelines' motion sources share, and work for the compiler
+    // threads (false: none takes it).
+    std::shared_ptr<const std::vector<uint8_t>> motionShaderCode(const void* code, size_t size);
+    bool compileInBackground(std::function<void()> fn);
     // Null views of each resource dimension a shader declares (index as in
     // ShaderResourceLimits::dimensions): unbound slots read 0 in D3D11, and
     // D3D12 needs the null view to match the declaration. The default
@@ -1602,6 +1648,8 @@ namespace dxup::d3d12 {
     std::shared_ptr<OwnedGraphicsPipelineDesc> ownPipelineDesc(const GraphicsPipelineDesc& desc);
     std::shared_ptr<const PatchedStages> patchStages(const GraphicsPipelineDesc& desc, const uint8_t* outputMasks);
     static constexpr size_t kPatchedStageBudget = kSmallAddressSpace ? (8u << 20) : (64u << 20);
+    std::mutex m_motionCodeMutex;
+    std::unordered_map<uint64_t, std::weak_ptr<const std::vector<uint8_t>>> m_motionCode;
     std::mutex m_patchMutex;
     std::unordered_map<PatchKey, std::shared_ptr<const PatchedStages>, PatchKeyHash> m_patchedStages;
     size_t m_patchedStageBytes = 0;   // under m_patchMutex

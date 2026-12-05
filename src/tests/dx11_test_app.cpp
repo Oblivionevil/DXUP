@@ -13,6 +13,7 @@
 #include <d3dcompiler.h>
 #include <d3d10_1.h>
 
+#include "../d3d12/d3d12_dxbc.h"
 #include "../d3d12/d3d12_rcas_shader.h"
 
 #include <algorithm>
@@ -525,6 +526,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"render_scale", &Dx11TestApp::testRenderScale},
         {"sdr_gamma", &Dx11TestApp::testSdrGamma},
         {"rcas_reference", &Dx11TestApp::testRcasReference},
+        {"dxbc_double_body", &Dx11TestApp::testDxbcDoubleBody},
         {"sharpen_present", &Dx11TestApp::testSharpenPresent},
         {"optiscaler_load", &Dx11TestApp::testOptiScalerLoad},
         {"always_on_top", &Dx11TestApp::testAlwaysOnTop},
@@ -10733,6 +10735,236 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
     // sharpening after dxgi.upscale) against AMD's RCAS on the CPU: edges,
     // noise, flat areas and values near 0 and 1, at two strengths. Every
     // pixel within one step of the reference, and the edges sharper.
+    // The motion copy of a vertex shader (d3d12_dxbc.h buildMotionVertexShader):
+    // drawn with this frame's constants in their slots and last frame's in
+    // the remapped ones, its extra output must be the position last frame's
+    // constants give (CPU reference) while the shader's own outputs stay.
+    bool testDxbcDoubleBody(std::string& error) {
+      static const char* kVs = R"(
+cbuffer Camera : register(b0) { row_major float4x4 viewProj; };
+cbuffer Object : register(b1) { row_major float4x4 world; float4 offsets[4]; float4 tint; };
+struct VSOut { float4 pos : SV_Position; float4 color : COLOR0; float2 uv : TEXCOORD0; };
+VSOut main(float3 p : POSITION, uint id : SV_VertexID) {
+  VSOut o;
+  float4 w = mul(float4(p, 1.0f), world);
+  w.xy += offsets[id & 3].xy;
+  float4 pick[3];
+  pick[0] = w.yzwx; pick[1] = w; pick[2] = w.zwxy;
+  w.xyz += pick[id % 3].xyz * 0.01f;
+  o.pos = mul(w, viewProj);
+  o.color = float4(float(id + 1), tint.yzw);
+  o.uv = w.xy;
+  return o;
+}
+)";
+      static const char* kPs = R"(
+struct PSIn { float4 pos : SV_Position; float4 color : COLOR0; float2 uv : TEXCOORD0; float4 prev : DXUP_PREVPOS; };
+void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 = i.prev; o1 = i.color; }
+)";
+      ShaderCompiler compiler;
+      ComPtr<ID3DBlob> vsBlob, psBlob;
+      if (!compiler.compile(kVs, "main", "vs_5_0", vsBlob, error)
+       || !compiler.compile(kPs, "main", "ps_5_0", psBlob, error))
+        return false;
+      dxup::d3d12::dxbc::MotionVertexShader motion;
+      if (!dxup::d3d12::dxbc::buildMotionVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), motion)) {
+        error = "buildMotionVertexShader refused the shader";
+        return false;
+      }
+      if (motion.positionRegister != 0 || motion.previousRegister != 3 || motion.usedSlots != 3 || motion.usesResources) {
+        char text[128];
+        std::snprintf(text, sizeof(text), "unexpected motion shader: position o%u, previous o%u, slots 0x%x",
+          motion.positionRegister, motion.previousRegister, motion.usedSlots);
+        error = text;
+        return false;
+      }
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      ComPtr<ID3D11InputLayout> layout;
+      const D3D11_INPUT_ELEMENT_DESC elements[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+      };
+      if (FAILED(m_device->CreateVertexShader(motion.code.data(), motion.code.size(), nullptr, vs.GetAddressOf()))
+       || FAILED(m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps.GetAddressOf()))
+       || FAILED(m_device->CreateInputLayout(elements, 1, motion.code.data(), motion.code.size(), layout.GetAddressOf()))) {
+        error = "creating the motion vertex shader failed";
+        return false;
+      }
+
+      struct Camera { float viewProj[16]; };
+      struct Object { float world[16]; float offsets[4][4]; float tint[4]; };
+      auto translation = [](float* m, float x, float y, float z, float scale) {
+        const float values[16] = { scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, x, y, z, 1 };
+        std::memcpy(m, values, sizeof(values));
+      };
+      auto projection = [](float* m, float sx, float sy, float shiftX) {
+        // clip = (sx x + shiftX z, sy y, 0.5 z + 0.1, z)
+        const float values[16] = { sx, 0, 0, 0, 0, sy, 0, 0, shiftX, 0, 0.5f, 1, 0, 0, 0.1f, 0 };
+        std::memcpy(m, values, sizeof(values));
+      };
+      Camera camera[2] = {};
+      Object object[2] = {};
+      projection(camera[0].viewProj, 1.0f, 1.0f, 0.0f);
+      projection(camera[1].viewProj, 1.1f, 0.9f, 0.05f);
+      translation(object[0].world, 0.1f, -0.05f, 2.0f, 1.0f);
+      translation(object[1].world, -0.2f, 0.15f, 2.5f, 1.2f);
+      for (int frame = 0; frame < 2; frame++) {
+        for (int i = 0; i < 4; i++) {
+          object[frame].offsets[i][0] = 0.05f * float(i) * (frame ? -1.0f : 1.0f);
+          object[frame].offsets[i][1] = 0.03f * float(i + frame);
+        }
+        object[frame].tint[1] = 0.25f;
+        object[frame].tint[2] = 0.5f;
+        object[frame].tint[3] = 0.75f;
+      }
+      const float points[4][3] = { { -0.6f, -0.5f, 0.0f }, { 0.4f, -0.3f, 0.2f }, { -0.2f, 0.5f, -0.1f }, { 0.6f, 0.3f, 0.1f } };
+      // The shader's maths on the CPU.
+      auto transform = [&](int frame, uint32_t id, float clip[4]) {
+        const float* m = object[frame].world;
+        float w[4];
+        for (int j = 0; j < 4; j++)
+          w[j] = points[id][0] * m[j] + points[id][1] * m[4 + j] + points[id][2] * m[8 + j] + m[12 + j];
+        w[0] += object[frame].offsets[id & 3][0];
+        w[1] += object[frame].offsets[id & 3][1];
+        const int s = int(id % 3);
+        const float picked[3] = { w[(0 + (s == 0 ? 1 : s == 1 ? 0 : 2)) % 4], w[(1 + (s == 0 ? 1 : s == 1 ? 0 : 2)) % 4],
+                                  w[(2 + (s == 0 ? 1 : s == 1 ? 0 : 2)) % 4] };
+        for (int j = 0; j < 3; j++)
+          w[j] += picked[j] * 0.01f;
+        const float* v = camera[frame].viewProj;
+        for (int j = 0; j < 4; j++)
+          clip[j] = w[0] * v[j] + w[1] * v[4 + j] + w[2] * v[8 + j] + w[3] * v[12 + j];
+      };
+
+      const UINT size = 64;
+      D3D11_TEXTURE2D_DESC texDesc = {};
+      texDesc.Width = size;
+      texDesc.Height = size;
+      texDesc.MipLevels = 1;
+      texDesc.ArraySize = 1;
+      texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+      texDesc.SampleDesc.Count = 1;
+      texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      ComPtr<ID3D11Texture2D> targets[2], staging[2];
+      ComPtr<ID3D11RenderTargetView> rtvs[2];
+      for (int i = 0; i < 2; i++) {
+        texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        texDesc.Usage = D3D11_USAGE_DEFAULT;
+        texDesc.CPUAccessFlags = 0;
+        if (FAILED(m_device->CreateTexture2D(&texDesc, nullptr, targets[i].GetAddressOf()))
+         || FAILED(m_device->CreateRenderTargetView(targets[i].Get(), nullptr, rtvs[i].GetAddressOf()))) {
+          error = "target creation failed";
+          return false;
+        }
+        texDesc.BindFlags = 0;
+        texDesc.Usage = D3D11_USAGE_STAGING;
+        texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(m_device->CreateTexture2D(&texDesc, nullptr, staging[i].GetAddressOf()))) {
+          error = "staging creation failed";
+          return false;
+        }
+      }
+      ComPtr<ID3D11Buffer> vb, cameraCb[2], objectCb[2];
+      D3D11_BUFFER_DESC desc = {};
+      desc.ByteWidth = sizeof(points);
+      desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+      D3D11_SUBRESOURCE_DATA data = { points };
+      bool ok = SUCCEEDED(m_device->CreateBuffer(&desc, &data, vb.GetAddressOf()));
+      desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      for (int frame = 0; frame < 2 && ok; frame++) {
+        desc.ByteWidth = sizeof(Camera);
+        data.pSysMem = &camera[frame];
+        ok = SUCCEEDED(m_device->CreateBuffer(&desc, &data, cameraCb[frame].GetAddressOf()));
+        desc.ByteWidth = sizeof(Object);
+        data.pSysMem = &object[frame];
+        ok = ok && SUCCEEDED(m_device->CreateBuffer(&desc, &data, objectCb[frame].GetAddressOf()));
+      }
+      if (!ok) {
+        error = "buffer creation failed";
+        return false;
+      }
+      m_context->ClearState();
+      const float zero[4] = {};
+      m_context->ClearRenderTargetView(rtvs[0].Get(), zero);
+      m_context->ClearRenderTargetView(rtvs[1].Get(), zero);
+      const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+      m_context->RSSetViewports(1, &viewport);
+      ID3D11RenderTargetView* views[2] = { rtvs[0].Get(), rtvs[1].Get() };
+      m_context->OMSetRenderTargets(2, views, nullptr);
+      m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+      m_context->IASetInputLayout(layout.Get());
+      const UINT stride = 12, offset = 0;
+      m_context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
+      m_context->VSSetShader(vs.Get(), nullptr, 0);
+      m_context->PSSetShader(ps.Get(), nullptr, 0);
+      // This frame's constants (index 0) in their slots, last frame's (1) where
+      // the motion shader reads them.
+      m_context->VSSetConstantBuffers(0, 1, cameraCb[0].GetAddressOf());
+      m_context->VSSetConstantBuffers(1, 1, objectCb[0].GetAddressOf());
+      m_context->VSSetConstantBuffers(motion.remap[0], 1, cameraCb[1].GetAddressOf());
+      m_context->VSSetConstantBuffers(motion.remap[1], 1, objectCb[1].GetAddressOf());
+      m_context->Draw(4, 0);
+      m_context->CopyResource(staging[0].Get(), targets[0].Get());
+      m_context->CopyResource(staging[1].Get(), targets[1].Get());
+      m_context->ClearState();
+      D3D11_MAPPED_SUBRESOURCE mapped[2] = {};
+      if (FAILED(m_context->Map(staging[0].Get(), 0, D3D11_MAP_READ, 0, &mapped[0]))) {
+        error = "map failed";
+        return false;
+      }
+      if (FAILED(m_context->Map(staging[1].Get(), 0, D3D11_MAP_READ, 0, &mapped[1]))) {
+        m_context->Unmap(staging[0].Get(), 0);
+        error = "map failed";
+        return false;
+      }
+      bool found[4] = {};
+      char text[256] = {};
+      for (UINT y = 0; y < size && !text[0]; y++) {
+        const float* prev = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped[0].pData) + size_t(y) * mapped[0].RowPitch);
+        const float* color = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped[1].pData) + size_t(y) * mapped[1].RowPitch);
+        for (UINT x = 0; x < size && !text[0]; x++) {
+          const float marker = color[x * 4];
+          if (marker == 0.0f)
+            continue;
+          const int id = int(marker + 0.5f) - 1;
+          if (id < 0 || id > 3 || found[id] || color[x * 4 + 1] != 0.25f || color[x * 4 + 3] != 0.75f) {
+            std::snprintf(text, sizeof(text), "pixel %u,%u: unexpected colour %.3f %.3f %.3f %.3f", x, y,
+              double(marker), double(color[x * 4 + 1]), double(color[x * 4 + 2]), double(color[x * 4 + 3]));
+            break;
+          }
+          found[id] = true;
+          float current[4], previous[4];
+          transform(0, uint32_t(id), current);
+          transform(1, uint32_t(id), previous);
+          const float px = (current[0] / current[3] * 0.5f + 0.5f) * float(size);
+          const float py = (0.5f - current[1] / current[3] * 0.5f) * float(size);
+          if (std::fabs(px - (float(x) + 0.5f)) > 1.0f || std::fabs(py - (float(y) + 0.5f)) > 1.0f) {
+            std::snprintf(text, sizeof(text), "vertex %d drawn at %u,%u, expected near %.2f,%.2f", id, x, y, double(px), double(py));
+            break;
+          }
+          for (int c = 0; c < 4; c++) {
+            if (std::fabs(prev[x * 4 + c] - previous[c]) > 1e-4f * (1.0f + std::fabs(previous[c]))) {
+              std::snprintf(text, sizeof(text), "vertex %d: previous position %.5f %.5f %.5f %.5f, expected %.5f %.5f %.5f %.5f",
+                id, double(prev[x * 4]), double(prev[x * 4 + 1]), double(prev[x * 4 + 2]), double(prev[x * 4 + 3]),
+                double(previous[0]), double(previous[1]), double(previous[2]), double(previous[3]));
+              break;
+            }
+          }
+        }
+      }
+      m_context->Unmap(staging[0].Get(), 0);
+      m_context->Unmap(staging[1].Get(), 0);
+      for (int i = 0; i < 4 && !text[0]; i++) {
+        if (!found[i])
+          std::snprintf(text, sizeof(text), "vertex %d not drawn", i);
+      }
+      if (text[0]) {
+        error = text;
+        return false;
+      }
+      return true;
+    }
+
     bool testRcasReference(std::string& error) {
       const UINT size = 32;
       std::vector<uint8_t> input(size * size * 4);

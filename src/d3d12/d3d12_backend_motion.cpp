@@ -1,0 +1,473 @@
+// Motion vectors of moving objects for the injected upscaler. The camera
+// pass (d3d12_backend_upscale.cpp, kMotionShader) knows only the camera's
+// motion; objects that move on their own, animated characters, the weapon
+// in front of the camera move differently. While the scene is drawn, its
+// draws are recorded (captureDraw); at the upscaler each draw found again
+// from the frame before is drawn once more into the motion texture, with a
+// copy of its vertex shader that also computes last frame's position from
+// last frame's constants (dxbc::buildMotionVertexShader). Where the drawn
+// geometry is what the scene shows (its depth matches the scene's), the
+// motion is the difference of the two positions; elsewhere the camera
+// motion stays.
+//
+// Last frame's constants must still be in memory: constant buffers are
+// renamed for every update (a new slice), and while motion vectors are made
+// the slices a buffer gives up are held two frames (retireSlice). Buffers
+// written in place (GPU copies) lose last frame's contents: their draws are
+// left to the camera motion.
+
+#include "d3d12_backend_context.h"
+
+#include <algorithm>
+#include <cstring>
+
+#ifdef _WIN32
+#include <d3dcompiler.h>
+#include <intrin.h>
+#endif
+
+namespace dxup::d3d12 {
+
+#ifdef _WIN32
+
+  namespace {
+
+    // Last frame's position (from the motion vertex shader) minus this
+    // frame's (the pixel), in render pixels: the record's viewport (with the
+    // frame's jitter) maps both, so the jitter falls out. Fragments whose
+    // depth is not the scene's (hidden, or where an alpha test cut a hole)
+    // are left to what is there.
+    const char kMotionReplayShader[] = R"(
+Texture2D<float> sceneDepth : register(t0);
+cbuffer Replay : register(b0) { float4 viewport; float absTolerance; float relTolerance; float2 pad; };
+struct In { float4 pos : SV_Position; float4 prev : DXUP_PREVPOS; };
+float2 main(In i) : SV_Target {
+  const float depth = sceneDepth.Load(int3(i.pos.xy, 0));
+  if (abs(i.pos.z - depth) > absTolerance + relTolerance * abs(depth) || !(i.prev.w > 1e-7f))
+    discard;
+  const float2 ndc = i.prev.xy / i.prev.w;
+  return viewport.xy + float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f) * viewport.zw - i.pos.xy;
+}
+)";
+
+    constexpr uint32_t kRootReplayConstants = kMaxConstantBuffers;
+    constexpr uint32_t kRootDepthTable = kMaxConstantBuffers + 1;
+    constexpr size_t kMaxMotionDraws = kSmallAddressSpace ? 8192 : 32768;
+    // Slices held for last frame's constants, at most.
+    constexpr uint64_t kMaxMotionHeldBytes = kSmallAddressSpace ? (64ull << 20) : (512ull << 20);
+
+    inline uint32_t lowestSetBit(uint32_t bits) {
+      unsigned long index = 0;
+      _BitScanForward(&index, bits);
+      return uint32_t(index);
+    }
+
+    inline uint64_t mix(uint64_t h, uint64_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      return h * 0x100000001b3ull;
+    }
+
+  }
+
+  void D3D12BackendContext::setDrawCapture(bool on, uint64_t frame) {
+    ContextLock ctxLock(*this);
+    if (on && frame != m_motionFrame) {
+      // A new frame: this frame's draws become last frame's (if they are of
+      // the frame just before), and what was given up two frames ago goes.
+      const bool next = m_motionFrame != UINT64_MAX && frame == m_motionFrame + 1;
+      std::swap(m_motionDraws[0], m_motionDraws[1]);
+      m_motionDraws[0].clear();
+      if (!next)
+        m_motionDraws[1].clear();
+      m_pendingSlices.insert(m_pendingSlices.end(), m_motionHeld[1].begin(), m_motionHeld[1].end());
+      m_motionHeld[1].swap(m_motionHeld[0]);
+      m_motionHeld[0].clear();
+      m_motionHeldBytes[1] = m_motionHeldBytes[0];
+      m_motionHeldBytes[0] = 0;
+      m_motionFrame = frame;
+    }
+    if (on) {
+      m_motionHold = true;
+      m_motionCaptured = true;
+    }
+    m_drawCapture = on;
+  }
+
+  void D3D12BackendContext::noteMotionFramePresented() {
+    ContextLock ctxLock(*this);
+    if (!m_motionHold)
+      return;
+    if (m_motionCaptured) {
+      m_motionCaptured = false;
+      m_motionIdleFrames = 0;
+      return;
+    }
+    if (++m_motionIdleFrames >= 3)
+      releaseMotionHold();
+  }
+
+  void D3D12BackendContext::releaseMotionHold() {
+    for (auto& held : m_motionHeld) {
+      m_pendingSlices.insert(m_pendingSlices.end(), held.begin(), held.end());
+      held.clear();
+    }
+    m_motionHeldBytes[0] = m_motionHeldBytes[1] = 0;
+    m_motionDraws[0].clear();
+    m_motionDraws[1].clear();
+    m_motionHold = false;
+    m_motionFrame = UINT64_MAX;
+    m_motionIdleFrames = 0;
+  }
+
+  void D3D12BackendContext::retireSlice(const D3D12UploadSuballocator::Slice& slice) {
+    if (!m_motionHold) {
+      m_pendingSlices.push_back(slice);
+      return;
+    }
+    m_motionHeld[0].push_back(slice);
+    m_motionHeldBytes[0] += m_device->getUploadSuballocator().sliceSize(slice.sizeClass);
+    // Too much held (a game that renames more than expected): nothing is
+    // drawn again until it starts anew.
+    if (m_motionHeldBytes[0] + m_motionHeldBytes[1] > kMaxMotionHeldBytes) {
+      static bool warned = false;
+      if (!warned)
+        logMessage(LogLevel::Warn, "upscaler motion: more than %llu MB of constants held, objects' motion off for a frame",
+          static_cast<unsigned long long>(kMaxMotionHeldBytes >> 20));
+      warned = true;
+      releaseMotionHold();
+    }
+  }
+
+  void D3D12BackendContext::captureDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t first,
+                                        int32_t baseVertex, uint32_t firstInstance) {
+    // Draws that leave the scene's depth as it is cannot be told apart
+    // from what they cover.
+    if (!m_pipelineDepthWrites || !m_boundGfxPipeline || m_isComputePipeline || !count || !instances)
+      return;
+    const auto& source = m_boundGfxPipeline->motionSource();
+    auto& draws = m_motionDraws[0];
+    if (!source || draws.size() >= kMaxMotionDraws || m_trackedViewportCount == 0 || (indexed && !m_trackedIBBound))
+      return;
+    MotionDraw draw;
+    uint64_t key = source->stateHash;
+    for (uint32_t bits = source->vertexSlots; bits; bits &= bits - 1) {
+      const uint32_t slot = lowestSetBit(bits);
+      if (draw.vbCount == kMotionVertexBuffers)
+        return;
+      const D3D12_VERTEX_BUFFER_VIEW view = m_trackedVBs[slot].bound ? m_trackedVBs[slot].view : D3D12_VERTEX_BUFFER_VIEW{};
+      draw.vbSlots[draw.vbCount] = uint8_t(slot);
+      draw.vbs[draw.vbCount++] = view;
+      key = mix(key, view.BufferLocation);
+      key = mix(key, (uint64_t(view.StrideInBytes) << 32) | slot);
+    }
+    draw.indexed = indexed;
+    if (indexed) {
+      draw.ib = m_trackedIB;
+      key = mix(key, draw.ib.BufferLocation ^ uint64_t(draw.ib.Format));
+    }
+    draw.topology = m_trackedTopology;
+    draw.viewport = m_trackedViewports[0];
+    draw.scissor = m_trackedScissorCount ? m_trackedScissors[0]
+      : D3D12_RECT{ 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+    draw.count = count;
+    draw.instances = instances;
+    draw.first = first;
+    draw.firstInstance = firstInstance;
+    draw.baseVertex = baseVertex;
+    key = mix(key, (uint64_t(count) << 32) | instances);
+    key = mix(key, (uint64_t(first) << 32) | uint32_t(baseVertex));
+    key = mix(key, (uint64_t(firstInstance) << 32) | uint32_t(draw.topology));
+    key = mix(key, (uint64_t(uint32_t(draw.viewport.Width)) << 32) | uint32_t(draw.viewport.Height));
+    // Constant buffers by buffer, not by place: buffers renamed every frame
+    // are the same buffer, rings of constants too.
+    constexpr uint32_t vs = static_cast<uint32_t>(ShaderStage::Vertex);
+    const ShaderResourceLimits* limits = activeResourceLimits(vs);
+    const uint32_t icbSlot = limits && limits->icbAddress ? limits->icbSlot : UINT32_MAX;
+    for (uint32_t bits = source->constantSlots & ((1u << kMaxConstantBuffers) - 1); bits; bits &= bits - 1) {
+      const uint32_t slot = lowestSetBit(bits);
+      if (slot == icbSlot) {
+        draw.cb[slot] = limits->icbAddress;
+        continue;
+      }
+      const CbvSlot& binding = m_cbvBindings[vs][slot];
+      draw.cb[slot] = binding.bound ? binding.gpuAddress : 0;
+      draw.cbWrites[slot] = binding.buffer ? binding.buffer->inPlaceWrites : 0;
+      key = mix(key, (binding.buffer ? binding.buffer->replayId() : 0) * 16 + slot);
+    }
+    draw.key = key;
+    draw.source = source;
+    draws.push_back(std::move(draw));
+  }
+
+  const D3D12BackendContext::MotionVs* D3D12BackendContext::motionVertexShader(const MotionSource& source) {
+    auto& entry = m_motionVertexShaders[source.vs.get()];
+    if (entry)
+      return entry.get();
+    entry = std::make_unique<MotionVs>();
+    entry->source = source.vs;
+    MotionVs& vs = *entry;
+    if (!dxbc::buildMotionVertexShader(source.vs->data(), source.vs->size(), vs.shader) || vs.shader.usesResources)
+      return entry.get();
+    // The pixel shader with its inputs where this vertex shader writes the
+    // position and last frame's position.
+    uint32_t map[32];
+    for (uint32_t i = 0; i < 32; i++)
+      map[i] = i;
+    map[0] = vs.shader.positionRegister;
+    map[1] = vs.shader.previousRegister;
+    std::vector<uint8_t> ps;
+    if (!m_motionPixelShader || !dxbc::remapPixelInputs(m_motionPixelShader->GetBufferPointer(),
+          m_motionPixelShader->GetBufferSize(), map, ps))
+      return entry.get();
+    vs.code = std::make_shared<const std::vector<uint8_t>>(std::move(vs.shader.code));
+    vs.shader.code.clear();
+    vs.ps = std::make_shared<const std::vector<uint8_t>>(std::move(ps));
+    vs.ok = true;
+    return entry.get();
+  }
+
+  D3D12BackendContext::MotionPso* D3D12BackendContext::motionPipeline(const MotionSource& source, const MotionVs& vs) {
+    auto& entry = m_motionPipelines[source.stateHash];
+    if (entry)
+      return entry.get();
+    entry = std::make_shared<MotionPso>();
+    // Compiled on a compiler thread; the draws are left to the camera
+    // motion until then.
+    ComPtr<ID3D12Device> device = m_device->getDevice();
+    ComPtr<ID3D12RootSignature> root = m_motionRootSignature;
+    auto job = [device, root, entry, vsCode = vs.code, psCode = vs.ps,
+                elements = source.elements, names = source.names,
+                fill = source.fill, cull = source.cull, ccw = source.frontCounterClockwise,
+                clip = source.depthClip, type = source.topologyType, cut = source.stripCut]() mutable {
+      // The names the elements point to live in this copy of the deque.
+      size_t n = 0;
+      for (auto& element : elements)
+        element.SemanticName = names[n++].c_str();
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+      desc.pRootSignature = root.Get();
+      desc.VS = { vsCode->data(), vsCode->size() };
+      desc.PS = { psCode->data(), psCode->size() };
+      desc.InputLayout = { elements.empty() ? nullptr : elements.data(), UINT(elements.size()) };
+      desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN;
+      desc.SampleMask = UINT_MAX;
+      desc.RasterizerState.FillMode = fill;
+      desc.RasterizerState.CullMode = cull;
+      desc.RasterizerState.FrontCounterClockwise = ccw;
+      desc.RasterizerState.DepthClipEnable = clip;
+      desc.PrimitiveTopologyType = type;
+      desc.IBStripCutValue = cut;
+      desc.NumRenderTargets = 1;
+      desc.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+      desc.SampleDesc.Count = 1;
+      ComPtr<ID3D12PipelineState> pso;
+      const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+      if (FAILED(hr)) {
+        static std::atomic<int> logged{ 0 };
+        if (logged.fetch_add(1) < 4)
+          logMessage(LogLevel::Warn, "upscaler motion: a replay pipeline failed (0x%08x)", static_cast<unsigned>(hr));
+      }
+      entry->pso = std::move(pso);
+      entry->state.store(SUCCEEDED(hr) ? 1 : 2, std::memory_order_release);
+    };
+    if (!m_device->compileInBackground(job))
+      job();
+    return entry.get();
+  }
+
+  uint32_t D3D12BackendContext::prepareMotionReplay() {
+    m_motionPairs.clear();
+    const auto& current = m_motionDraws[0];
+    const auto& previous = m_motionDraws[1];
+    if (current.empty() || previous.empty() || m_motionFailed)
+      return 0;
+    if (!m_motionRootSignature) {
+      // b0-b13 for the vertex shader (its slots and last frame's), the
+      // replay constants and the scene depth for the pixel shader.
+      D3D12_ROOT_PARAMETER params[kMaxConstantBuffers + 2] = {};
+      for (uint32_t i = 0; i < kMaxConstantBuffers; i++) {
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[i].Descriptor.ShaderRegister = i;
+        params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+      }
+      params[kRootReplayConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      params[kRootReplayConstants].Constants.Num32BitValues = 8;
+      params[kRootReplayConstants].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+      D3D12_DESCRIPTOR_RANGE range = {};
+      range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+      range.NumDescriptors = 1;
+      params[kRootDepthTable].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+      params[kRootDepthTable].DescriptorTable.NumDescriptorRanges = 1;
+      params[kRootDepthTable].DescriptorTable.pDescriptorRanges = &range;
+      params[kRootDepthTable].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+      D3D12_ROOT_SIGNATURE_DESC rootDesc = {};
+      rootDesc.NumParameters = kMaxConstantBuffers + 2;
+      rootDesc.pParameters = params;
+      rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+      ComPtr<ID3DBlob> serialized, errors;
+      if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.ReleaseAndGetAddressOf(),
+            errors.ReleaseAndGetAddressOf()))
+       || FAILED(m_device->getDevice()->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            IID_PPV_ARGS(&m_motionRootSignature)))
+       || FAILED(D3DCompile(kMotionReplayShader, sizeof(kMotionReplayShader) - 1, "dxup_motion_replay", nullptr, nullptr,
+            "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, m_motionPixelShader.ReleaseAndGetAddressOf(),
+            errors.ReleaseAndGetAddressOf()))) {
+        logMessage(LogLevel::Warn, "upscaler motion: the replay pass could not be made, camera motion only");
+        m_motionFailed = true;
+        m_motionRootSignature.Reset();
+        return 0;
+      }
+    }
+
+    // The same draws in both frames, in the same order: sorted by key (stable,
+    // so draws of one key keep their order), paired where both frames have
+    // as many of a key.
+    for (uint32_t f = 0; f < 2; f++) {
+      auto& sorted = m_motionSort[f];
+      const auto& draws = m_motionDraws[f];
+      sorted.resize(draws.size());
+      for (uint32_t i = 0; i < draws.size(); i++)
+        sorted[i] = { draws[i].key, i };
+      std::stable_sort(sorted.begin(), sorted.end(),
+        [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) { return a.first < b.first; });
+    }
+    const auto& now = m_motionSort[0];
+    const auto& before = m_motionSort[1];
+    size_t i = 0, j = 0;
+    while (i < now.size() && j < before.size()) {
+      if (now[i].first < before[j].first) {
+        i++;
+        continue;
+      }
+      if (before[j].first < now[i].first) {
+        j++;
+        continue;
+      }
+      const uint64_t key = now[i].first;
+      size_t iEnd = i, jEnd = j;
+      while (iEnd < now.size() && now[iEnd].first == key)
+        iEnd++;
+      while (jEnd < before.size() && before[jEnd].first == key)
+        jEnd++;
+      if (iEnd - i == jEnd - j) {
+        for (size_t k = 0; k < iEnd - i; k++)
+          m_motionPairs.emplace_back(now[i + k].second, before[j + k].second);
+      }
+      i = iEnd;
+      j = jEnd;
+    }
+    // Pairs whose last frame's constants are gone (written in place since)
+    // or whose pipelines are not compiled yet are left out.
+    size_t kept = 0;
+    for (const auto& pair : m_motionPairs) {
+      const MotionDraw& c = current[pair.first];
+      const MotionDraw& p = previous[pair.second];
+      bool valid = true;
+      for (uint32_t bits = c.source->constantSlots & ((1u << kMaxConstantBuffers) - 1); bits && valid; bits &= bits - 1) {
+        const uint32_t slot = lowestSetBit(bits);
+        valid = c.cbWrites[slot] == p.cbWrites[slot];
+      }
+      if (!valid)
+        continue;
+      const MotionVs* vs = motionVertexShader(*c.source);
+      if (!vs || !vs->ok)
+        continue;
+      MotionPso* pso = motionPipeline(*c.source, *vs);
+      if (pso->state.load(std::memory_order_acquire) != 1)
+        continue;
+      m_motionPairs[kept++] = pair;
+    }
+    m_motionPairs.resize(kept);
+    return uint32_t(kept);
+  }
+
+  void D3D12BackendContext::recordMotionReplay(D3D12_GPU_DESCRIPTOR_HANDLE depthSrv, DXGI_FORMAT depthFormat) {
+    // How far the drawn depth may be from the scene's: the depth buffer's
+    // steps, and float rounding (the copy of the vertex shader may round
+    // differently).
+    float tolerance[2] = { 3.0e-7f, 2.0e-6f };
+    switch (depthFormat) {
+      case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS:
+        tolerance[0] = 3.1e-5f;
+        break;
+      case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS:
+        tolerance[0] = 2.4e-7f;
+        break;
+      default:
+        break;
+    }
+    m_cmdList->SetGraphicsRootSignature(m_motionRootSignature.Get());
+    m_cmdList->SetGraphicsRootDescriptorTable(kRootDepthTable, depthSrv);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_upscaleMotionRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    m_cmdList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    const D3D12_GPU_VIRTUAL_ADDRESS zero = m_device->getZeroConstantBufferAddress();
+    const auto& current = m_motionDraws[0];
+    const auto& previous = m_motionDraws[1];
+    ID3D12PipelineState* boundPso = nullptr;
+    D3D12_PRIMITIVE_TOPOLOGY boundTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D12_VIEWPORT boundViewport = {};
+    D3D12_RECT boundScissor = { -1, -1, -1, -1 };
+    D3D12_GPU_VIRTUAL_ADDRESS boundCb[kMaxConstantBuffers] = {};
+    for (const auto& pair : m_motionPairs) {
+      const MotionDraw& c = current[pair.first];
+      const MotionDraw& p = previous[pair.second];
+      const MotionVs* vs = motionVertexShader(*c.source);
+      ID3D12PipelineState* pso = motionPipeline(*c.source, *vs)->pso.Get();
+      if (pso != boundPso) {
+        m_cmdList->SetPipelineState(pso);
+        boundPso = pso;
+      }
+      if (c.topology != boundTopology) {
+        m_cmdList->IASetPrimitiveTopology(c.topology);
+        boundTopology = c.topology;
+      }
+      if (std::memcmp(&c.viewport, &boundViewport, sizeof(boundViewport)) != 0) {
+        m_cmdList->RSSetViewports(1, &c.viewport);
+        boundViewport = c.viewport;
+        const float constants[8] = { c.viewport.TopLeftX, c.viewport.TopLeftY, c.viewport.Width, c.viewport.Height,
+                                     tolerance[0], tolerance[1], 0.0f, 0.0f };
+        m_cmdList->SetGraphicsRoot32BitConstants(kRootReplayConstants, 8, constants, 0);
+      }
+      if (std::memcmp(&c.scissor, &boundScissor, sizeof(boundScissor)) != 0) {
+        m_cmdList->RSSetScissorRects(1, &c.scissor);
+        boundScissor = c.scissor;
+      }
+      for (uint32_t k = 0; k < c.vbCount; k++)
+        m_cmdList->IASetVertexBuffers(c.vbSlots[k], 1, &c.vbs[k]);
+      if (c.source->nullVertexSlot < kMaxVertexBuffers) {
+        const D3D12_VERTEX_BUFFER_VIEW none = {};
+        m_cmdList->IASetVertexBuffers(c.source->nullVertexSlot, 1, &none);
+      }
+      // This frame's constants in their slots, last frame's where the motion
+      // vertex shader reads them.
+      for (uint32_t bits = c.source->constantSlots & ((1u << kMaxConstantBuffers) - 1); bits; bits &= bits - 1) {
+        const uint32_t slot = lowestSetBit(bits);
+        const uint32_t remapped = vs->shader.remap[slot];
+        const D3D12_GPU_VIRTUAL_ADDRESS now = c.cb[slot] ? c.cb[slot] : zero;
+        const D3D12_GPU_VIRTUAL_ADDRESS before = p.cb[slot] ? p.cb[slot] : zero;
+        if (boundCb[slot] != now) {
+          m_cmdList->SetGraphicsRootConstantBufferView(slot, now);
+          boundCb[slot] = now;
+        }
+        if (boundCb[remapped] != before) {
+          m_cmdList->SetGraphicsRootConstantBufferView(remapped, before);
+          boundCb[remapped] = before;
+        }
+      }
+      if (c.indexed) {
+        m_cmdList->IASetIndexBuffer(&c.ib);
+        m_cmdList->DrawIndexedInstanced(c.count, c.instances, c.first, c.baseVertex, c.firstInstance);
+      } else {
+        m_cmdList->DrawInstanced(c.count, c.instances, c.first, c.firstInstance);
+      }
+    }
+    m_motionReplayed = uint32_t(m_motionPairs.size());
+    static bool logged = false;
+    if (!logged)
+      logMessage(LogLevel::Warn, "upscaler motion: moving objects from %u of %zu scene draws drawn again",
+        m_motionReplayed, current.size());
+    logged = true;
+  }
+
+#endif
+
+}

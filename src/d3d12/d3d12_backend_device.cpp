@@ -5209,6 +5209,41 @@ namespace dxup::d3d12 {
     pipeline->setNullVertexSlot(nullVertexSlot);
     pipeline->setTargetWrites(desc);
 
+    // What the motion vector pass draws the pipeline's geometry again with.
+    if (unmaskedVs.pShaderBytecode && desc.psBytecode && !desc.gsBytecode && !desc.hsBytecode && !desc.dsBytecode
+     && !desc.numSOEntries && psoDesc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH) {
+      auto source = std::make_shared<MotionSource>();
+      source->vs = motionShaderCode(unmaskedVs.pShaderBytecode, unmaskedVs.BytecodeLength);
+      auto mix = [](uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull + (h >> 29); };
+      uint64_t hash = source->vs ? dxbc::wordHash(source->vs->data(), source->vs->size()) : 0;
+      source->elements = inputElements;
+      for (auto& element : source->elements) {
+        source->names.emplace_back(element.SemanticName ? element.SemanticName : "");
+        element.SemanticName = source->names.back().c_str();
+        if (element.InputSlot != nullVertexSlot && element.InputSlot < 32)
+          source->vertexSlots |= 1u << element.InputSlot;
+        hash = mix(hash, dxbc::wordHash(source->names.back().data(), source->names.back().size()));
+        hash = mix(hash, (uint64_t(element.SemanticIndex) << 32) | uint64_t(element.Format));
+        hash = mix(hash, (uint64_t(element.InputSlot) << 32) | uint64_t(element.AlignedByteOffset));
+        hash = mix(hash, (uint64_t(element.InputSlotClass) << 32) | uint64_t(element.InstanceDataStepRate));
+      }
+      source->nullVertexSlot = nullVertexSlot;
+      source->constantSlots = source->vs ? dxbc::constantBufferSlotMask(source->vs->data(), source->vs->size()) : 0;
+      source->fill = psoDesc.RasterizerState.FillMode;
+      source->cull = psoDesc.RasterizerState.CullMode;
+      source->frontCounterClockwise = psoDesc.RasterizerState.FrontCounterClockwise;
+      source->depthClip = psoDesc.RasterizerState.DepthClipEnable;
+      source->topologyType = psoDesc.PrimitiveTopologyType;
+      source->stripCut = psoDesc.IBStripCutValue;
+      source->vsHash = hash;
+      hash = mix(hash, (uint64_t(source->fill) << 48) | (uint64_t(source->cull) << 40)
+        | (uint64_t(source->frontCounterClockwise ? 1 : 0) << 32) | (uint64_t(source->depthClip ? 1 : 0) << 24)
+        | (uint64_t(source->topologyType) << 16) | uint64_t(source->stripCut));
+      source->stateHash = hash;
+      if (source->vs)
+        pipeline->setMotionSource(std::move(source));
+    }
+
     // GetCachedBlob and file writes can stall the render thread. Keep the PSO
     // alive and let the low-priority cache worker serialize it instead.
     // Pipelines that get their masks later store the masked one.
@@ -5660,6 +5695,33 @@ namespace dxup::d3d12 {
     if (SetThreadPriority(handle, priority))
       claimer->boosted.store(true, std::memory_order_release);
     return true;
+  }
+
+  std::shared_ptr<const std::vector<uint8_t>> D3D12BackendDevice::motionShaderCode(const void* code, size_t size) {
+    if (!code || !size)
+      return nullptr;
+    const uint64_t hash = dxbc::wordHash(code, size) ^ uint64_t(size);
+    std::lock_guard<std::mutex> lock(m_motionCodeMutex);
+    auto& entry = m_motionCode[hash];
+    if (auto shared = entry.lock()) {
+      if (shared->size() == size && std::memcmp(shared->data(), code, size) == 0)
+        return shared;
+    }
+    auto made = std::make_shared<const std::vector<uint8_t>>(static_cast<const uint8_t*>(code),
+      static_cast<const uint8_t*>(code) + size);
+    entry = made;
+    // Entries of shaders no pipeline has any more.
+    if (m_motionCode.size() > 4096) {
+      for (auto it = m_motionCode.begin(); it != m_motionCode.end();)
+        it = it->second.expired() ? m_motionCode.erase(it) : std::next(it);
+    }
+    return made;
+  }
+
+  bool D3D12BackendDevice::compileInBackground(std::function<void()> fn) {
+    auto job = std::make_shared<CompileJob>();
+    job->run = std::move(fn);
+    return enqueueCompile(std::move(job), false);
   }
 
   bool D3D12BackendDevice::enqueueCompile(std::shared_ptr<CompileJob> job, bool urgent) {

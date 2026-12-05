@@ -1159,8 +1159,23 @@ namespace dxup::d3d12 {
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     auto* device = m_device->getDevice();
     desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+    // The motion vector replay draws moving objects into it.
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&m_upscaleMotion));
+    desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (SUCCEEDED(hr) && !m_upscaleMotionRtvHeap) {
+      D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+      heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+      heapDesc.NumDescriptors = 1;
+      hr = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_upscaleMotionRtvHeap));
+    }
+    if (SUCCEEDED(hr)) {
+      D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
+      rtv.Format = DXGI_FORMAT_R16G16_FLOAT;
+      rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+      device->CreateRenderTargetView(m_upscaleMotion.Get(), &rtv, m_upscaleMotionRtvHeap->GetCPUDescriptorHandleForHeapStart());
+    }
     if (SUCCEEDED(hr)) {
       desc.Format = DXGI_FORMAT_R32_FLOAT;
       hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -1484,7 +1499,7 @@ namespace dxup::d3d12 {
     auto* device = m_device->getDevice();
     const D3D12_CPU_DESCRIPTOR_HANDLE first = allocateShaderVisibleCbvSrvUav();
     const uint32_t firstIndex = m_cbvSrvUavHeapOffset - 1;
-    for (uint32_t i = 1; i < 4; i++)
+    for (uint32_t i = 1; i < 5; i++)
       allocateShaderVisibleCbvSrvUav();
     auto handle = [&](uint32_t i) {
       D3D12_CPU_DESCRIPTOR_HANDLE h = first;
@@ -1505,6 +1520,10 @@ namespace dxup::d3d12 {
     device->CreateUnorderedAccessView(m_upscaleMotion.Get(), nullptr, &uav, handle(2));
     uav.Format = DXGI_FORMAT_R32_FLOAT;
     device->CreateUnorderedAccessView(m_upscaleDepth.Get(), nullptr, &uav, handle(3));
+    // The motion vector replay reads the depth the pass wrote.
+    const DXGI_FORMAT depthFormat = depthReadFormat(request.depthFormat != DXGI_FORMAT_UNKNOWN ? request.depthFormat : depthDesc.format);
+    srv.Format = DXGI_FORMAT_R32_FLOAT;
+    device->CreateShaderResourceView(m_upscaleDepth.Get(), &srv, handle(4));
     D3D12_GPU_DESCRIPTOR_HANDLE table = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
     table.ptr += uint64_t(firstIndex) * m_cbvSrvUavDescSize;
 
@@ -1521,15 +1540,32 @@ namespace dxup::d3d12 {
     m_cmdList->SetComputeRoot32BitConstants(1, sizeof(constants) / 4, &constants, 0);
     m_cmdList->Dispatch((renderWidth + 7) / 8, (renderHeight + 7) / 8, 1);
 
+    // Moving objects: the scene's draws found again from the frame before,
+    // drawn into the motion with last frame's constants as well
+    // (d3d12_backend_motion.cpp).
+    const uint32_t replayDraws = prepareMotionReplay();
     D3D12_RESOURCE_BARRIER barriers[3] = {};
     for (uint32_t i = 0; i < 2; i++) {
       barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       barriers[i].Transition.pResource = i ? m_upscaleDepth.Get() : m_upscaleMotion.Get();
       barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
       barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-      barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      barriers[i].Transition.StateAfter = !replayDraws ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        : i ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
     m_cmdList->ResourceBarrier(2, barriers);
+    if (replayDraws) {
+      D3D12_GPU_DESCRIPTOR_HANDLE depthTable = table;
+      depthTable.ptr += uint64_t(4) * m_cbvSrvUavDescSize;
+      recordMotionReplay(depthTable, depthFormat);
+      for (uint32_t i = 0; i < 2; i++) {
+        barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
+        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      }
+      m_cmdList->ResourceBarrier(2, barriers);
+      for (uint32_t i = 0; i < 2; i++)
+        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
 
     // The upscaler, with its own frame timing.
     LARGE_INTEGER now = {}, frequency = {};
