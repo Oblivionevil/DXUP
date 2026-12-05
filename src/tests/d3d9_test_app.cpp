@@ -5472,7 +5472,7 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     std::vector<uint16_t> motion;
     std::vector<float> depthValues;
     bool readOk = std::fread(header, sizeof(header), 1, file) == 1 && std::fread(&dumpFrame, sizeof(dumpFrame), 1, file) == 1
-      && std::fread(jitter, sizeof(jitter), 1, file) == 1 && header[0] == 0x44555844u && header[1] == 1u
+      && std::fread(jitter, sizeof(jitter), 1, file) == 1 && header[0] == 0x44555844u && header[1] == 2u
       && header[2] == size && header[3] == size;
     if (readOk) {
       motion.resize(size_t(size) * size * 2);

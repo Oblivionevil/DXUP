@@ -115,6 +115,8 @@ namespace dxup::upscale {
         eval.Feature.pInOutput = output;
         eval.pInDepth = frame.depth;
         eval.pInMotionVectors = frame.motion;
+        // Transparencies: DLSS leans on the current frame there.
+        eval.pInBiasCurrentColorMask = frame.reactive;
         eval.InJitterOffsetX = frame.jitterX;
         eval.InJitterOffsetY = frame.jitterY;
         eval.InRenderSubrectDimensions.Width = frame.renderWidth;

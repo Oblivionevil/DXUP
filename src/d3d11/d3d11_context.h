@@ -1802,6 +1802,9 @@ namespace dxup {
           runInjectedPass();
         m_injectTaa->endFrame();
         m_injectHudlessTaken = false;
+        m_injectOpaqueTaken = false;
+        m_injectOpaqueCaptures = 0;
+        m_injectSceneTargets.clear();
       }
       if (m_injectCaptureUsed)
         m_backendCtx->executeOnBackend([](IBackendContext* backend) {
@@ -2031,8 +2034,10 @@ namespace dxup {
             });
         }
       }
+      // The default state: depth test LESS, depth writes on.
       D3D11_DEPTH_STENCIL_DESC ds = {};
       ds.DepthEnable = TRUE;
+      ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
       ds.DepthFunc = D3D11_COMPARISON_LESS;
       if (m_state.om.depthStencilState)
         m_state.om.depthStencilState->GetDesc(&ds);
@@ -2056,6 +2061,8 @@ namespace dxup {
         // Recorded for the motion of moving objects: the jittered scene
         // draws before the upscaler's place.
         setInjectCapture(jitter && !m_injectTaa->inserted());
+        if (jitter && !m_injectTaa->inserted())
+          injectWatchTransparency(ds, rtv);
         if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())
           snapshotInjectCameras(wanted);
         return;
@@ -2130,6 +2137,55 @@ namespace dxup {
       }
       if (m_injectTaa->beforeOtherEvent(hash))
         runInjectedPass();
+    }
+
+    // The reactive mask of transparencies (D3D12BackendContext::
+    // captureOpaqueScene): the scene color copied before the first
+    // transparent scene draw (blended into the scene color without depth
+    // writes, reading none of the targets the scene's opaque draws wrote: a
+    // deferred renderer's lights read its G-buffer). An opaque draw into the
+    // scene color after it makes the copy stale (a forward renderer's decals
+    // between its opaque draws); the next transparent draw copies again, at
+    // most four times a frame.
+    void injectWatchTransparency(const D3D11_DEPTH_STENCIL_DESC& ds, D3D11RenderTargetView* rtv) {
+      ID3D11Resource* target = rtv ? rtv->GetResourceRaw() : nullptr;
+      if (!target)
+        return;
+      if (ds.DepthEnable && ds.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL) {
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+          auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[i]);
+          ID3D11Resource* resource = view ? view->GetResourceRaw() : nullptr;
+          if (resource && m_injectSceneTargets.size() < 8
+           && std::find(m_injectSceneTargets.begin(), m_injectSceneTargets.end(), resource) == m_injectSceneTargets.end())
+            m_injectSceneTargets.push_back(resource);
+        }
+        if (m_injectOpaqueTaken && target == m_injectTaa->color()) {
+          m_injectOpaqueTaken = false;
+          m_backendCtx->executeOnBackend([](IBackendContext* backend) {
+            static_cast<d3d12::D3D12BackendContext*>(backend)->dropOpaqueScene();
+          });
+        }
+        return;
+      }
+      if (m_injectOpaqueTaken || m_injectOpaqueCaptures >= 4 || target != m_injectTaa->color())
+        return;
+      D3D11_BLEND_DESC blend = {};
+      if (m_state.om.blendState)
+        m_state.om.blendState->GetDesc(&blend);
+      if (!blend.RenderTarget[0].BlendEnable)
+        return;
+      for (ID3D11Resource* resource : m_injectSceneTargets) {
+        if (resource != target && readsResource(m_state.ps, resource))
+          return;
+      }
+      IBackendImage* image = getBackendImage(target);
+      if (!image)
+        return;
+      m_injectOpaqueTaken = true;
+      m_injectOpaqueCaptures++;
+      m_backendCtx->executeOnBackend([image](IBackendContext* backend) {
+        static_cast<d3d12::D3D12BackendContext*>(backend)->captureOpaqueScene(image);
+      });
     }
 
     // The backend records the scene's draws for the motion of moving objects
@@ -4679,6 +4735,9 @@ namespace dxup {
     FILE*    m_injectTraceFile = nullptr;
     bool     m_injectHudlessTaken = false;   // this frame's picture without the interface taken
     bool     m_injectCapture = false;        // the backend records scene draws (setInjectCapture)
+    bool     m_injectOpaqueTaken = false;    // this frame's opaque part copied (injectWatchTransparency)
+    uint32_t m_injectOpaqueCaptures = 0;
+    std::vector<ID3D11Resource*> m_injectSceneTargets;   // what the scene's opaque draws wrote this frame
     bool     m_injectCaptureUsed = false;
     uint64_t m_injectCaptureFrame = 0;
     // The depth each depth buffer was last cleared to (immediate context,

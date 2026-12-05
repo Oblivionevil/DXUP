@@ -26717,6 +26717,19 @@ Out main(uint id : SV_VertexID) {
   return o;
 }
 )";
+    // A deferred renderer's light: added onto the whole scene, reading a
+    // target the opaque draws wrote (not a transparency: the reactive mask
+    // must not take the frame before it as the opaque part).
+    static const char* kLightPs = R"(
+Texture2D<float4> gbuffer : register(t0);
+float4 main(float4 position : SV_Position) : SV_Target {
+  return float4(0.3f, 0.3f, 0.3f, 1.0f) + gbuffer.Load(int3(position.xy, 0)) * 1e-6f;
+}
+)";
+    // Particles: a constant colour added onto the scene.
+    static const char* kParticlePs = R"(
+float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target { return float4(0.6f, 0.5f, 0.2f, 1.0f); }
+)";
     static const char* kScenePs = R"(
 float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target {
   float a = 0.5f + 0.5f * sin(world.x * 0.9f + world.y * 0.7f) * sin(world.z * 1.1f);
@@ -26728,7 +26741,7 @@ float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target
     std::string error;
     ComPtr<ID3DBlob> blob;
     ComPtr<ID3D11VertexShader> sceneVs, weaponVs, skinnedVs, markerVs;
-    ComPtr<ID3D11PixelShader> scenePs;
+    ComPtr<ID3D11PixelShader> scenePs, particlePs, lightPs;
     if (!compiler.compile(kSceneVs, "main", "vs_5_0", blob, error)
      || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, sceneVs.GetAddressOf()))
      || !compiler.compile(kWeaponVs, "main", "vs_5_0", blob, error)
@@ -26738,7 +26751,11 @@ float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target
      || !compiler.compile(kMarkerVs, "main", "vs_5_0", blob, error)
      || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, markerVs.GetAddressOf()))
      || !compiler.compile(kScenePs, "main", "ps_5_0", blob, error)
-     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, scenePs.GetAddressOf()))) {
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, scenePs.GetAddressOf()))
+     || !compiler.compile(kParticlePs, "main", "ps_5_0", blob, error)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, particlePs.GetAddressOf()))
+     || !compiler.compile(kLightPs, "main", "ps_5_0", blob, error)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, lightPs.GetAddressOf()))) {
       std::printf("%s\n", error.c_str());
       return 5;
     }
@@ -26806,6 +26823,35 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     ComPtr<ID3D11DepthStencilState> alwaysDepth;
     if (FAILED(device->CreateDepthStencilState(&alwaysDesc, alwaysDepth.GetAddressOf())))
       return 9;
+    // Particles: depth tested, not written, added onto the scene.
+    D3D11_DEPTH_STENCIL_DESC particleDepthDesc = {};
+    particleDepthDesc.DepthEnable = TRUE;
+    particleDepthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    particleDepthDesc.DepthFunc = D3D11_COMPARISON_LESS;
+    D3D11_BLEND_DESC additiveDesc = {};
+    additiveDesc.RenderTarget[0].BlendEnable = TRUE;
+    additiveDesc.RenderTarget[0].SrcBlend = additiveDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    additiveDesc.RenderTarget[0].SrcBlendAlpha = additiveDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    additiveDesc.RenderTarget[0].BlendOp = additiveDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    additiveDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11DepthStencilState> particleDepth;
+    ComPtr<ID3D11BlendState> additive;
+    ComPtr<ID3D11Buffer> particleCb;
+    // The G-buffer target the weapon writes too (the light reads it).
+    D3D11_TEXTURE2D_DESC gbufferDesc = { size, size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    ComPtr<ID3D11Texture2D> gbuffer;
+    ComPtr<ID3D11RenderTargetView> gbufferRtv;
+    ComPtr<ID3D11ShaderResourceView> gbufferSrv;
+    if (FAILED(device->CreateTexture2D(&gbufferDesc, nullptr, gbuffer.GetAddressOf()))
+     || FAILED(device->CreateRenderTargetView(gbuffer.Get(), nullptr, gbufferRtv.GetAddressOf()))
+     || FAILED(device->CreateShaderResourceView(gbuffer.Get(), nullptr, gbufferSrv.GetAddressOf())))
+      return 9;
+    cbDesc.ByteWidth = 80;
+    if (FAILED(device->CreateDepthStencilState(&particleDepthDesc, particleDepth.GetAddressOf()))
+     || FAILED(device->CreateBlendState(&additiveDesc, additive.GetAddressOf()))
+     || FAILED(device->CreateBuffer(&cbDesc, nullptr, particleCb.GetAddressOf())))
+      return 9;
 
     auto multiply = [](const float* a, const float* b, float* out) {
       for (int r = 0; r < 4; r++)
@@ -26840,6 +26886,8 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     const float segmentHeight = (segmentsRect[3] - segmentsRect[1]) / kSegmentGrid;
     // The skinned quad: this rectangle moved by its bone (view space units).
     const float skinnedRect[4] = { -0.80f, -0.90f, -0.30f, -0.45f };
+    // Three particles (view space at z = 2, top right).
+    const float particleRects[3][4] = { { 0.25f, 0.15f, 0.45f, 0.35f }, { 0.50f, 0.20f, 0.70f, 0.40f }, { 0.30f, 0.45f, 0.50f, 0.60f } };
     // A sawtooth: about 0.9 pixels a frame to the right, back every 30.
     auto boneAt = [](uint32_t frame) { return 0.01f * float(frame % 30) - 0.15f; };
     D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
@@ -26868,7 +26916,12 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         context->DrawInstanced(36, 9, 0, 0);
       context->VSSetShader(weaponVs.Get(), nullptr, 0);
       context->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
-      context->Draw(6, 0);
+      {
+        ID3D11RenderTargetView* targets[2] = { sceneRtv.Get(), gbufferRtv.Get() };
+        context->OMSetRenderTargets(2, targets, dsv.Get());
+        context->Draw(6, 0);
+        context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
+      }
       {
         float constants[20];
         std::memcpy(constants, proj, 64);
@@ -26922,6 +26975,38 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         context->VSSetConstantBuffers(1, 1, segments.GetAddressOf());
         context->Draw(6, 0);
       }
+      // The light over everything (depth tested, not written, added). Not
+      // with the segments (as the particles).
+      if (!stress) {
+        context->VSSetShader(copyVs.Get(), nullptr, 0);
+        context->PSSetShader(lightPs.Get(), nullptr, 0);
+        context->PSSetShaderResources(0, 1, gbufferSrv.GetAddressOf());
+        context->OMSetDepthStencilState(particleDepth.Get(), 0);
+        context->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
+        context->Draw(3, 0);
+        ID3D11ShaderResourceView* noView = nullptr;
+        context->PSSetShaderResources(0, 1, &noView);
+      }
+      // The particles last, as transparencies come (not with the segments:
+      // camera-fixed things would cover too much for the camera search).
+      context->VSSetShader(weaponVs.Get(), nullptr, 0);
+      context->PSSetShader(particlePs.Get(), nullptr, 0);
+      context->OMSetDepthStencilState(particleDepth.Get(), 0);
+      context->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
+      for (const auto& rect : particleRects) {
+        if (stress)
+          break;
+        float constants[20];
+        std::memcpy(constants, proj, 64);
+        std::memcpy(constants + 16, rect, 16);
+        context->Map(particleCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        std::memcpy(mapped.pData, constants, sizeof(constants));
+        context->Unmap(particleCb.Get(), 0);
+        context->VSSetConstantBuffers(1, 1, particleCb.GetAddressOf());
+        context->Draw(6, 0);
+      }
+      context->OMSetDepthStencilState(nullptr, 0);
+      context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
       // Post-processing: the scene onto the back buffer.
       context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
       context->VSSetShader(copyVs.Get(), nullptr, 0);
@@ -26950,19 +27035,51 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     float jitter[2] = {};
     std::vector<uint16_t> motion;
     std::vector<float> depthValues;
+    std::vector<uint8_t> reactive;
     bool readOk = std::fread(header, sizeof(header), 1, file) == 1 && std::fread(&dumpFrame, sizeof(dumpFrame), 1, file) == 1
-      && std::fread(jitter, sizeof(jitter), 1, file) == 1 && header[0] == 0x44555844u && header[1] == 1u
+      && std::fread(jitter, sizeof(jitter), 1, file) == 1 && header[0] == 0x44555844u && header[1] == 2u
       && header[2] == size && header[3] == size;
     if (readOk) {
       motion.resize(size_t(size) * size * 2);
       depthValues.resize(size_t(size) * size);
+      reactive.resize(size_t(size) * size);
       readOk = std::fread(motion.data(), 2, motion.size(), file) == motion.size()
-            && std::fread(depthValues.data(), 4, depthValues.size(), file) == depthValues.size();
+            && std::fread(depthValues.data(), 4, depthValues.size(), file) == depthValues.size()
+            && std::fread(reactive.data(), 1, reactive.size(), file) == reactive.size();
     }
     std::fclose(file);
     DeleteFileA(dumpPath.c_str());
     if (!readOk)
       return 21;
+    // The reactive mask against the particles: inside them (2 pixels in from
+    // their edges, jitter taken off) set, elsewhere (3 pixels out) clear.
+    if (!stress) {
+      const float unit = focal / 2.0f * 0.5f * size;
+      uint32_t both = 0, either = 0, inside = 0;
+      for (uint32_t y = 0; y < size; y++) {
+        for (uint32_t x = 0; x < size; x++) {
+          const float qx = float(x) + 0.5f - jitter[0], qy = float(y) + 0.5f - jitter[1];
+          bool covered = false, around = false;
+          for (const auto& rect : particleRects) {
+            const float left = rect[0] * unit + 0.5f * size, right = rect[2] * unit + 0.5f * size;
+            const float top = 0.5f * size - rect[3] * unit, bottom = 0.5f * size - rect[1] * unit;
+            covered |= qx >= left + 2.0f && qx <= right - 2.0f && qy >= top + 2.0f && qy <= bottom - 2.0f;
+            around |= qx >= left - 3.0f && qx <= right + 3.0f && qy >= top - 3.0f && qy <= bottom + 3.0f;
+          }
+          if (around && !covered)
+            continue;
+          const bool set = reactive[size_t(y) * size + x] > 12;
+          both += covered && set;
+          either += covered || set;
+          inside += covered;
+        }
+      }
+      const double iou = either ? double(both) / double(either) : 0.0;
+      std::printf("upscaler motion: reactive mask over the particles IoU %.3f (%u pixels inside, %u set elsewhere)\n", iou,
+        inside, either - inside);
+      if (iou < 0.8)
+        return 28;
+    }
     auto halfToFloat = [](uint16_t h) {
       const uint32_t exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
       const float value = exponent ? std::ldexp(float(mantissa + 1024), int(exponent) - 25)

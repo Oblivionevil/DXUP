@@ -93,6 +93,8 @@ namespace dxup::upscale {
         desc.depth = ffxApiGetResourceDX12(frame.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
         desc.motionVectors = ffxApiGetResourceDX12(frame.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
         desc.output = ffxApiGetResourceDX12(frame.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (frame.reactive)
+          desc.reactive = ffxApiGetResourceDX12(frame.reactive, FFX_API_RESOURCE_STATE_COMPUTE_READ);
         desc.jitterOffset = { frame.jitterX, frame.jitterY };
         desc.motionVectorScale = { 1.0f, 1.0f };
         desc.renderSize = { frame.renderWidth, frame.renderHeight };

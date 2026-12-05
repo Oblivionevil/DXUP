@@ -91,7 +91,8 @@ namespace dxup::upscale {
             params.qualitySetting = setting;
           }
         }
-        params.initFlags = XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE
+        // DXUP hands a mask of transparencies every frame (zeros without).
+        params.initFlags = XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE | XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK
           | (m_info.settings.depthInverted ? XESS_INIT_FLAG_INVERTED_DEPTH : 0)
           | (m_info.settings.hdr ? 0 : XESS_INIT_FLAG_LDR_INPUT_COLOR);
         result = init(m_context, &params);
@@ -107,6 +108,7 @@ namespace dxup::upscale {
         params.pColorTexture = frame.color;
         params.pVelocityTexture = frame.motion;
         params.pDepthTexture = frame.depth;
+        params.pResponsivePixelMaskTexture = frame.reactive;
         // XeSS does not sharpen: RCAS after it.
         params.pOutputTexture = m_sharpen.target(m_info.device, frame.output, frame.sharpness, m_info.settings.hdr);
         params.jitterOffsetX = frame.jitterX;

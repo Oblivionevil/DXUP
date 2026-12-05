@@ -167,7 +167,11 @@ copy of their vertex shader that also computes last frame's position from last
 frame's constants. This needs nothing from the game; draws whose constants were
 overwritten in place, or whose vertex shaders read textures, keep the camera's
 motion. The environment variable `DXUP_MOTION_REPLAY=0` turns it off for
-comparisons.
+comparisons. Transparencies (particles, glass, fog) get a reactive mask: DXUP
+copies the scene before its first transparent draw and marks where the frame
+differs from that copy, so DLSS, FSR, XeSS and DXUP's own upscaler lean on the
+current frame there instead of smearing the history (a deferred renderer's
+lights, which read its G-buffer, do not count as transparencies).
 
 With `d3d11.upscalerInject`, `d3d11.upscalerQuality = quality|balanced|
 performance|ultra` makes the game render smaller (FidelityFX's size for the

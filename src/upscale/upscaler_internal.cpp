@@ -43,6 +43,7 @@ Texture2D<float2> motion      : register(t2);
 Texture2D<float2> dilated     : register(t3);
 Texture2D<float2> dilatedPrev : register(t4);
 Texture2D<float4> history     : register(t5);
+Texture2D<float>  reactive    : register(t6);
 RWTexture2D<float2> dilatedOut : register(u0);
 RWTexture2D<float4> historyOut : register(u1);
 RWTexture2D<float4> output     : register(u2);
@@ -168,6 +169,8 @@ void main(uint3 id : SV_DispatchThreadID) {
       const float2 before = dilatedPrev.Load(int3(clamp(int2(floor(previous)), 0, last), 0));
       const float change = length(before - mv);
       historyWeight *= change < 1.0f ? 1.0f : exp(-(change - 1.0f) * 0.7f);
+      // Transparencies (the reactive mask): the current frame counts more.
+      historyWeight *= 1.0f - saturate(reactive.Load(int3(nearest, 0)));
       // Kept within the colours around the pixel (clipped towards their mean).
       const float3 extent = sigma * 1.25f + 1.0f / 1024.0f;
       const float3 offset = toYCoCg(past) - mean;
@@ -239,7 +242,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     };
     static_assert(sizeof(Constants) == 48, "root constants");
 
-    constexpr uint32_t kTableSize = 9;          // t0-t5, u0-u2
+    constexpr uint32_t kTableSize = 10;         // t0-t6, u0-u2
     constexpr uint32_t kPasses = 3;
     // Descriptors are written each frame into a ring the GPU may still read
     // older parts of: as many frames as can be in flight, and more.
@@ -263,14 +266,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 
       bool init(std::string& error) {
         ID3D12Device* device = m_info.device;
-        // Root signature: one table (t0-t5, u0-u2), the constants, two samplers.
+        // Root signature: one table (t0-t6, u0-u2), the constants, two samplers.
         D3D12_DESCRIPTOR_RANGE ranges[2] = {};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[0].NumDescriptors = 6;
+        ranges[0].NumDescriptors = 7;
         ranges[0].OffsetInDescriptorsFromTableStart = 0;
         ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         ranges[1].NumDescriptors = 3;
-        ranges[1].OffsetInDescriptorsFromTableStart = 6;
+        ranges[1].OffsetInDescriptorsFromTableStart = 7;
         D3D12_ROOT_PARAMETER params[2] = {};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[0].DescriptorTable.NumDescriptorRanges = 2;
@@ -395,9 +398,10 @@ void main(uint3 id : SV_DispatchThreadID) {
           srv(pass, 3, pass == 1 ? m_dilated[cur].Get() : nullptr, rg16);
           srv(pass, 4, pass == 1 ? m_dilated[prev].Get() : nullptr, rg16);
           srv(pass, 5, pass == 1 ? m_history[prev].Get() : pass == 2 ? m_history[cur].Get() : nullptr, rgba16);
-          uav(pass, 6, pass == 0 ? m_dilated[cur].Get() : nullptr, rg16);
-          uav(pass, 7, pass == 1 ? m_history[cur].Get() : nullptr, rgba16);
-          uav(pass, 8, pass == 0 ? nullptr : frame.output, pass == 0 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT(0));
+          srv(pass, 6, pass == 1 ? frame.reactive : nullptr, DXGI_FORMAT_R8_UNORM);
+          uav(pass, 7, pass == 0 ? m_dilated[cur].Get() : nullptr, rg16);
+          uav(pass, 8, pass == 1 ? m_history[cur].Get() : nullptr, rgba16);
+          uav(pass, 9, pass == 0 ? nullptr : frame.output, pass == 0 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT(0));
         }
 
         ID3D12DescriptorHeap* heaps[] = { m_heap.Get() };

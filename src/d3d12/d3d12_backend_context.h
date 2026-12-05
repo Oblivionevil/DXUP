@@ -393,6 +393,11 @@ namespace dxup::d3d12 {
     // into it after the injected upscaler's place: the frame without its
     // interface (on the worker, from the application thread's draw).
     void captureHudless(IBackendImage* backBuffer);
+    // The scene color before its first transparent draw (the opaque part):
+    // the reactive mask of transparencies is where the frame differs from
+    // it. dropOpaqueScene: an opaque draw came after it.
+    void captureOpaqueScene(IBackendImage* color);
+    void dropOpaqueScene();
     // At Present: the frame without its interface at presentImage's size for
     // frame generation (null: none this frame); kept until the frame after.
     ID3D12Resource* takeFrameGenerationHudless(IBackendImage* presentImage);
@@ -1382,7 +1387,13 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12PipelineState> m_upscaleMotionPso;
     ComPtr<ID3D12Resource>      m_upscaleMotion;
     ComPtr<ID3D12Resource>      m_upscaleDepth;
+    ComPtr<ID3D12Resource>      m_upscaleReactive;
     uint32_t                    m_upscaleTextureSize[2] = {};
+    Rc<IBackendImage>           m_opaqueScene;
+    bool                        m_opaqueSceneValid = false;
+    ComPtr<ID3D12RootSignature> m_reactiveRootSignature;
+    ComPtr<ID3D12PipelineState> m_reactivePso;
+    bool createReactivePass();
     bool createUpscaleMotionPass();
     // Diagnostics (dxup_upscaler_dump.txt next to the DLL, holding the
     // upscaled frame to dump, 300 when empty): that frame's motion and depth
@@ -1393,9 +1404,9 @@ namespace dxup::d3d12 {
       uint32_t width = 0, height = 0;
       uint64_t frame = 0;
       float    jitter[2] = {};
-      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2] = {};
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[3] = {};
     };
-    UpscaleDump                 m_upscaleDump;
+    UpscaleDump                 m_upscaleDump;   // footprints: motion, depth, reactive
     ComPtr<ID3D12Resource>      m_upscaleDumpReadback;
     uint64_t                    m_upscaledFrames = 0;
     void recordUpscaleDump(uint32_t renderWidth, uint32_t renderHeight, const float jitter[2]);

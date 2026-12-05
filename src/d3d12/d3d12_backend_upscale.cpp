@@ -86,6 +86,34 @@ namespace dxup::d3d12 {
       "  output[id] = float4(lerp(u.rgb, f.rgb, w), u.a);\n"
       "}\n";
 
+    // Transparencies: where the frame differs from its opaque part (the
+    // scene color before its first transparent draw, captureOpaqueScene),
+    // the upscaler leans on the current frame. The tonemapped colors' largest
+    // difference: nothing below 0.05, 0.9 from 0.275 on (FSR's own mask
+    // generator sets 0.9 above 0.2). Zeros without an opaque copy.
+    const char kReactiveShader[] =
+      "Texture2D<float4> frameColor : register(t0);\n"
+      "Texture2D<float4> opaque : register(t1);\n"
+      "RWTexture2D<float> reactive : register(u0);\n"
+      "cbuffer Constants : register(b0) { uint2 size; uint flags; uint pad; };\n"
+      "float3 tonemap(float3 c) {\n"
+      "  c = max(c, 0.0f);\n"
+      "  return (flags & 2) ? c / (1.0f + max(c.r, max(c.g, c.b))) : saturate(c);\n"
+      "}\n"
+      "[numthreads(8, 8, 1)]\n"
+      "void main(uint2 id : SV_DispatchThreadID) {\n"
+      "  if (any(id >= size))\n"
+      "    return;\n"
+      "  float value = 0.0f;\n"
+      "  if (flags & 1) {\n"
+      "    const float3 f = frameColor.Load(int3(id, 0)).rgb, o = opaque.Load(int3(id, 0)).rgb;\n"
+      "    const float3 d = abs(tonemap(f) - tonemap(o));\n"
+      "    const float m = max(d.r, max(d.g, d.b));\n"
+      "    value = all(isfinite(f)) && all(isfinite(o)) && m >= 0.05f ? min(0.9f, (m - 0.05f) * 4.0f) : 0.0f;\n"
+      "  }\n"
+      "  reactive[id] = value;\n"
+      "}\n";
+
     struct MotionConstants {
       float rows[16];
       float viewSize[2];
@@ -301,6 +329,44 @@ namespace dxup::d3d12 {
     hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_upscaleMotionPso));
     if (FAILED(hr)) {
       logMessage(LogLevel::Error, "upscaler: motion pipeline failed: 0x%08x", static_cast<unsigned>(hr));
+      return false;
+    }
+    return true;
+  }
+
+  bool D3D12BackendContext::createReactivePass() {
+    if (m_reactivePso)
+      return true;
+    D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 2;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].OffsetInDescriptorsFromTableStart = 2;
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable.NumDescriptorRanges = 2;
+    params[0].DescriptorTable.pDescriptorRanges = ranges;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.Num32BitValues = 4;
+    D3D12_ROOT_SIGNATURE_DESC desc = {};
+    desc.NumParameters = 2;
+    desc.pParameters = params;
+    auto* device = m_device->getDevice();
+    ComPtr<ID3DBlob> serialized, errors, bytecode;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
+    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), errors.GetAddressOf()))
+     || FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+          IID_PPV_ARGS(&m_reactiveRootSignature)))
+     || FAILED(D3DCompile(kReactiveShader, sizeof(kReactiveShader) - 1, "upscale_reactive", nullptr, nullptr, "main", "cs_5_0",
+          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, bytecode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) {
+      logMessage(LogLevel::Error, "upscaler: the reactive mask pass could not be made");
+      return false;
+    }
+    pso.pRootSignature = m_reactiveRootSignature.Get();
+    pso.CS = { bytecode->GetBufferPointer(), bytecode->GetBufferSize() };
+    if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_reactivePso)))) {
+      logMessage(LogLevel::Error, "upscaler: the reactive mask pipeline could not be made");
       return false;
     }
     return true;
@@ -859,6 +925,42 @@ namespace dxup::d3d12 {
     m_hudlessValid = true;
   }
 
+  void D3D12BackendContext::captureOpaqueScene(IBackendImage* colorImage) {
+    ContextLock ctxLock(*this);
+    auto* color = static_cast<D3D12BackendImage*>(colorImage);
+    if (m_deviceRemoved || !color)
+      return;
+    const ImageDesc& src = color->getDesc();
+    if (src.sampleCount > 1 || src.mipLevels > 1 || src.arraySize > 1)
+      return;
+    const DXGI_FORMAT format = typedUnorm(src.format);
+    const ImageDesc* have = m_opaqueScene ? &m_opaqueScene->getDesc() : nullptr;
+    if (!have || have->width != src.width || have->height != src.height || have->format != format) {
+      if (m_opaqueScene)
+        synchronize();
+      ImageDesc desc = {};
+      desc.type = ImageType::Tex2D;
+      desc.width = src.width;
+      desc.height = src.height;
+      desc.depth = 1;
+      desc.mipLevels = 1;
+      desc.arraySize = 1;
+      desc.format = format;
+      desc.sampleCount = 1;
+      desc.bindFlags = BindFlags::ShaderResource;
+      m_opaqueScene = m_device->createImage(desc);
+      if (!m_opaqueScene)
+        return;
+    }
+    copyImage(m_opaqueScene.get(), ImageSubresource{}, color, ImageSubresource{});
+    m_opaqueSceneValid = true;
+  }
+
+  void D3D12BackendContext::dropOpaqueScene() {
+    ContextLock ctxLock(*this);
+    m_opaqueSceneValid = false;
+  }
+
   ID3D12Resource* D3D12BackendContext::takeFrameGenerationHudless(IBackendImage* presentImage) {
     ContextLock ctxLock(*this);
     // The upscaled one from presentInjectedUpscale this frame.
@@ -1146,6 +1248,7 @@ namespace dxup::d3d12 {
     // Commands recorded before may still use the previous ones.
     retireResource(m_upscaleMotion);
     retireResource(m_upscaleDepth);
+    retireResource(m_upscaleReactive);
 
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1181,10 +1284,16 @@ namespace dxup::d3d12 {
       hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&m_upscaleDepth));
     }
+    if (SUCCEEDED(hr)) {
+      desc.Format = DXGI_FORMAT_R8_UNORM;
+      hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&m_upscaleReactive));
+    }
     if (FAILED(hr)) {
       logMessage(LogLevel::Error, "upscaler: %ux%u motion textures failed: 0x%08x", width, height, static_cast<unsigned>(hr));
       m_upscaleMotion.Reset();
       m_upscaleDepth.Reset();
+      m_upscaleReactive.Reset();
       m_upscaleTextureSize[0] = m_upscaleTextureSize[1] = 0;
       return false;
     }
@@ -1193,14 +1302,14 @@ namespace dxup::d3d12 {
     return true;
   }
 
-  // The motion and depth textures (in NON_PIXEL_SHADER_RESOURCE) copied to
-  // readback memory; written out at the next upscaled frame, after the GPU
-  // ran this one.
+  // The motion, depth and reactive textures (in NON_PIXEL_SHADER_RESOURCE)
+  // copied to readback memory; written out at the next upscaled frame, after
+  // the GPU ran this one.
   void D3D12BackendContext::recordUpscaleDump(uint32_t renderWidth, uint32_t renderHeight, const float jitter[2]) {
     auto* device = m_device->getDevice();
-    ID3D12Resource* sources[2] = { m_upscaleMotion.Get(), m_upscaleDepth.Get() };
+    ID3D12Resource* sources[3] = { m_upscaleMotion.Get(), m_upscaleDepth.Get(), m_upscaleReactive.Get() };
     uint64_t offset = 0;
-    for (uint32_t i = 0; i < 2; i++) {
+    for (uint32_t i = 0; i < 3; i++) {
       const D3D12_RESOURCE_DESC desc = sources[i]->GetDesc();
       UINT64 bytes = 0;
       device->GetCopyableFootprints(&desc, 0, 1, offset, &m_upscaleDump.footprints[i], nullptr, nullptr, &bytes);
@@ -1222,16 +1331,16 @@ namespace dxup::d3d12 {
             nullptr, IID_PPV_ARGS(&m_upscaleDumpReadback))))
         return;
     }
-    D3D12_RESOURCE_BARRIER barriers[2] = {};
-    for (uint32_t i = 0; i < 2; i++) {
+    D3D12_RESOURCE_BARRIER barriers[3] = {};
+    for (uint32_t i = 0; i < 3; i++) {
       barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       barriers[i].Transition.pResource = sources[i];
       barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
       barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     }
-    m_cmdList->ResourceBarrier(2, barriers);
-    for (uint32_t i = 0; i < 2; i++) {
+    m_cmdList->ResourceBarrier(3, barriers);
+    for (uint32_t i = 0; i < 3; i++) {
       D3D12_TEXTURE_COPY_LOCATION dst = {};
       dst.pResource = m_upscaleDumpReadback.Get();
       dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1242,7 +1351,7 @@ namespace dxup::d3d12 {
       m_cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
       std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
     }
-    m_cmdList->ResourceBarrier(2, barriers);
+    m_cmdList->ResourceBarrier(3, barriers);
     m_upscaleDump.pending = true;
     m_upscaleDump.width = renderWidth;
     m_upscaleDump.height = renderHeight;
@@ -1251,10 +1360,11 @@ namespace dxup::d3d12 {
     m_upscaleDump.jitter[1] = jitter[1];
   }
 
-  // dxup_upscaler_dump.bin: "DXUD", version 1, width, height (uint32), the
+  // dxup_upscaler_dump.bin: "DXUD", version 2, width, height (uint32), the
   // upscaled frame (uint64), the jitter (2 floats, render pixels); then the
   // motion (2 halves a pixel, render pixels from the pixel to where it was
-  // the frame before) and the depth (a float a pixel), rows of width.
+  // the frame before), the depth (a float a pixel) and the reactive mask (a
+  // byte a pixel), rows of width.
   void D3D12BackendContext::writeUpscaleDump() {
     m_upscaleDump.pending = false;
     synchronize();
@@ -1264,12 +1374,12 @@ namespace dxup::d3d12 {
     if (FAILED(m_upscaleDumpReadback->Map(0, nullptr, &mapped)))
       return;
     if (FILE* file = dxupOpenSibling("dxup_upscaler_dump.bin", "wb")) {
-      const uint32_t header[4] = { 0x44555844u, 1u, m_upscaleDump.width, m_upscaleDump.height };
+      const uint32_t header[4] = { 0x44555844u, 2u, m_upscaleDump.width, m_upscaleDump.height };
       std::fwrite(header, sizeof(header), 1, file);
       std::fwrite(&m_upscaleDump.frame, sizeof(m_upscaleDump.frame), 1, file);
       std::fwrite(m_upscaleDump.jitter, sizeof(m_upscaleDump.jitter), 1, file);
-      const uint32_t texelBytes[2] = { 4, 4 };
-      for (uint32_t i = 0; i < 2; i++) {
+      const uint32_t texelBytes[3] = { 4, 4, 1 };
+      for (uint32_t i = 0; i < 3; i++) {
         const auto& footprint = m_upscaleDump.footprints[i];
         for (uint32_t y = 0; y < m_upscaleDump.height; y++) {
           const auto* row = static_cast<const uint8_t*>(mapped) + footprint.Offset + uint64_t(y) * footprint.Footprint.RowPitch;
@@ -1499,7 +1609,7 @@ namespace dxup::d3d12 {
     auto* device = m_device->getDevice();
     const D3D12_CPU_DESCRIPTOR_HANDLE first = allocateShaderVisibleCbvSrvUav();
     const uint32_t firstIndex = m_cbvSrvUavHeapOffset - 1;
-    for (uint32_t i = 1; i < 5; i++)
+    for (uint32_t i = 1; i < 8; i++)
       allocateShaderVisibleCbvSrvUav();
     auto handle = [&](uint32_t i) {
       D3D12_CPU_DESCRIPTOR_HANDLE h = first;
@@ -1524,6 +1634,22 @@ namespace dxup::d3d12 {
     const DXGI_FORMAT depthFormat = depthReadFormat(request.depthFormat != DXGI_FORMAT_UNKNOWN ? request.depthFormat : depthDesc.format);
     srv.Format = DXGI_FORMAT_R32_FLOAT;
     device->CreateShaderResourceView(m_upscaleDepth.Get(), &srv, handle(4));
+    // The reactive mask pass: the frame, its opaque part, the mask.
+    auto* opaque = static_cast<D3D12BackendImage*>(m_opaqueScene.get());
+    const bool haveOpaque = m_opaqueSceneValid && opaque && opaque->getDesc().width >= renderWidth
+      && opaque->getDesc().height >= renderHeight;
+    m_opaqueSceneValid = false;
+    srv.Format = typedUnorm(colorDesc.format);
+    device->CreateShaderResourceView(request.color->getResource(), &srv, handle(5));
+    srv.Format = haveOpaque ? typedUnorm(opaque->getDesc().format) : DXGI_FORMAT_R8G8B8A8_UNORM;
+    device->CreateShaderResourceView(haveOpaque ? opaque->getResource() : nullptr, &srv, handle(6));
+    uav.Format = DXGI_FORMAT_R8_UNORM;
+    device->CreateUnorderedAccessView(m_upscaleReactive.Get(), nullptr, &uav, handle(7));
+    if (haveOpaque) {
+      transitionResource(opaque, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      holdBatchResource(opaque->getResource());
+      flushBarriers();
+    }
     D3D12_GPU_DESCRIPTOR_HANDLE table = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
     table.ptr += uint64_t(firstIndex) * m_cbvSrvUavDescSize;
 
@@ -1540,6 +1666,17 @@ namespace dxup::d3d12 {
     m_cmdList->SetComputeRoot32BitConstants(1, sizeof(constants) / 4, &constants, 0);
     m_cmdList->Dispatch((renderWidth + 7) / 8, (renderHeight + 7) / 8, 1);
 
+    if (createReactivePass()) {
+      D3D12_GPU_DESCRIPTOR_HANDLE reactiveTable = table;
+      reactiveTable.ptr += uint64_t(5) * m_cbvSrvUavDescSize;
+      const uint32_t reactiveConstants[4] = { renderWidth, renderHeight, (haveOpaque ? 1u : 0u) | (request.hdr ? 2u : 0u), 0u };
+      m_cmdList->SetComputeRootSignature(m_reactiveRootSignature.Get());
+      m_cmdList->SetPipelineState(m_reactivePso.Get());
+      m_cmdList->SetComputeRootDescriptorTable(0, reactiveTable);
+      m_cmdList->SetComputeRoot32BitConstants(1, 4, reactiveConstants, 0);
+      m_cmdList->Dispatch((renderWidth + 7) / 8, (renderHeight + 7) / 8, 1);
+    }
+
     // Moving objects: the scene's draws found again from the frame before,
     // drawn into the motion with last frame's constants as well
     // (d3d12_backend_motion.cpp).
@@ -1547,7 +1684,7 @@ namespace dxup::d3d12 {
     QueryPerformanceCounter(&replayStart);
     const uint32_t replayDraws = prepareMotionReplay();
     QueryPerformanceCounter(&replayPrepared);
-    D3D12_RESOURCE_BARRIER barriers[3] = {};
+    D3D12_RESOURCE_BARRIER barriers[4] = {};
     for (uint32_t i = 0; i < 2; i++) {
       barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       barriers[i].Transition.pResource = i ? m_upscaleDepth.Get() : m_upscaleMotion.Get();
@@ -1556,7 +1693,15 @@ namespace dxup::d3d12 {
       barriers[i].Transition.StateAfter = !replayDraws ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         : i ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
+    // The mask for the upscaler (barriers[3]; back to unordered access with
+    // the motion at the end).
+    barriers[3].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[3].Transition.pResource = m_upscaleReactive.Get();
+    barriers[3].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barriers[3].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barriers[3].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     m_cmdList->ResourceBarrier(2, barriers);
+    m_cmdList->ResourceBarrier(1, &barriers[3]);
     if (replayDraws) {
       D3D12_GPU_DESCRIPTOR_HANDLE depthTable = table;
       depthTable.ptr += uint64_t(4) * m_cbvSrvUavDescSize;
@@ -1615,6 +1760,7 @@ namespace dxup::d3d12 {
     frame.color = request.color->getResource();
     frame.depth = m_upscaleDepth.Get();
     frame.motion = m_upscaleMotion.Get();
+    frame.reactive = m_upscaleReactive.Get();
     frame.output = request.output->getResource();
     frame.renderWidth = renderWidth;
     frame.renderHeight = renderHeight;
@@ -1660,11 +1806,11 @@ namespace dxup::d3d12 {
     // pass, and the upscaler's writes of the output ordered before what
     // comes next: pending, they go with the batch of the next command
     // (every command flushes the pending barriers before it records).
-    for (uint32_t i = 0; i < 2; i++)
+    for (uint32_t i : { 0u, 1u, 3u })
       std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
     barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     barriers[2].UAV.pResource = frame.output;
-    m_pendingBarriers.insert(m_pendingBarriers.end(), barriers, barriers + 3);
+    m_pendingBarriers.insert(m_pendingBarriers.end(), barriers, barriers + 4);
     restoreAfterForeignCommands();
 
     m_drawOpsSinceFlush++;

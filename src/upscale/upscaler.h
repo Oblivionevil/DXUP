@@ -43,6 +43,9 @@ namespace dxup::upscale {
     ID3D12Resource* depth  = nullptr;  // R32_FLOAT device depth
     ID3D12Resource* motion = nullptr;  // R16G16_FLOAT, pixels from this frame to the previous one
     ID3D12Resource* output = nullptr;
+    // R8_UNORM at render size: how much the current frame counts over the
+    // history (transparencies, particles; FSR's reactive mask). Null: none.
+    ID3D12Resource* reactive = nullptr;
     uint32_t renderWidth  = 0;
     uint32_t renderHeight = 0;
     uint32_t outputWidth  = 0;
