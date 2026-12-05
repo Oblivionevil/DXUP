@@ -305,6 +305,45 @@ namespace dxup::d3d12 {
     constexpr uint32_t kCalCount = kCameraCandidates + 1;
     static_assert(kCalCount < kCalSlotBytes / 4, "calibration slot too small");
 
+    // A typed format UAVs can write (sRGB stored as its UNORM bits).
+    DXGI_FORMAT typedUnorm(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:                                return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:                                 return DXGI_FORMAT_R10G10B10A2_UNORM;
+        default:                                                               return format;
+      }
+    }
+
+    // A depth format's depth-stencil view format.
+    DXGI_FORMAT depthViewFormat(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R24G8_TYPELESS:    return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case DXGI_FORMAT_R32_TYPELESS:      return DXGI_FORMAT_D32_FLOAT;
+        case DXGI_FORMAT_R16_TYPELESS:      return DXGI_FORMAT_D16_UNORM;
+        default:                            return format;
+      }
+    }
+
+    bool isSrgbFormat(DXGI_FORMAT format) {
+      return format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+          || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    }
+
+    bool isEightBitFamily(DXGI_FORMAT format) {
+      switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+          return true;
+        default:
+          return false;
+      }
+    }
+
     // The depth plane of a depth format as a shader reads it.
     DXGI_FORMAT depthReadFormat(DXGI_FORMAT format) {
       switch (format) {
@@ -654,6 +693,37 @@ namespace dxup::d3d12 {
   }
 
   D3D12BackendImage* D3D12BackendContext::shaderReadableDepth(D3D12BackendImage* depth) {
+    // A multisampled scene: sample 0 of every pixel, in an image of DXUP's
+    // that shaders read.
+    m_injectDepthMultisampled = depth->getDesc().sampleCount > 1;
+    if (depth->getDesc().sampleCount > 1) {
+      const DXGI_FORMAT imageFormat = depth->getDesc().format;
+      const DXGI_FORMAT viewFormat = depthViewFormat(imageFormat);
+      const ImageDesc& depthDesc = depth->getDesc();
+      const ImageDesc* have = m_injectDepthResolved ? &m_injectDepthResolved->getDesc() : nullptr;
+      if (!have || have->width != depthDesc.width || have->height != depthDesc.height || have->format != viewFormat) {
+        if (m_injectDepthResolved)
+          synchronize();
+        ImageDesc desc = {};
+        desc.type = ImageType::Tex2D;
+        desc.width = depthDesc.width;
+        desc.height = depthDesc.height;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.arraySize = 1;
+        desc.format = viewFormat;
+        desc.sampleCount = 1;
+        desc.bindFlags = BindFlags::DepthStencil | BindFlags::ShaderResource;
+        m_injectDepthResolved = m_device->createImage(desc);
+      }
+      if (!m_injectDepthResolved)
+        return nullptr;
+      auto* resolved = static_cast<D3D12BackendImage*>(m_injectDepthResolved.get());
+      const bool paused = pausePredication();
+      resolveSampleZero(resolved, depth, viewFormat, depthReadFormat(imageFormat));
+      resumePredication(paused);
+      return resolved;
+    }
     const DXGI_FORMAT format = depth->getResource()->GetDesc().Format;
     const bool typed = format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D32_FLOAT
       || format == DXGI_FORMAT_D16_UNORM || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
@@ -691,9 +761,38 @@ namespace dxup::d3d12 {
                                             DXGI_FORMAT depthFormat, uint32_t count, const float (*clipRows)[16],
                                             const std::shared_ptr<VelocityCalibration>& calibration, uint32_t generation) {
     ContextLock ctxLock(*this);
-    if (m_deviceRemoved || !color || !depth || !calibration || color->getDesc().sampleCount > 1
-     || depth->getDesc().sampleCount > 1 || color->getDesc().mipLevels > 1 || count > kCameraCandidates)
+    if (m_deviceRemoved || !color || !depth || !calibration || color->getDesc().mipLevels > 1 || count > kCameraCandidates)
       return;
+    if (color->getDesc().sampleCount > 1) {
+      // A multisampled scene: measured on its resolved color.
+      const ImageDesc& sceneDesc = color->getDesc();
+      const DXGI_FORMAT typed = typedUnorm(sceneDesc.format);
+      const ImageDesc* have = m_injectCalibrationColor ? &m_injectCalibrationColor->getDesc() : nullptr;
+      if (!have || have->width != sceneDesc.width || have->height != sceneDesc.height || have->format != typed) {
+        if (m_injectCalibrationColor)
+          synchronize();
+        ImageDesc desc = {};
+        desc.type = ImageType::Tex2D;
+        desc.width = sceneDesc.width;
+        desc.height = sceneDesc.height;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.arraySize = 1;
+        desc.format = typed;
+        desc.sampleCount = 1;
+        desc.bindFlags = BindFlags::ShaderResource;
+        if (isEightBitFamily(typed))
+          desc.miscFlags = kResourceMiscCastable;
+        m_injectCalibrationColor = m_device->createImage(desc);
+      }
+      if (!m_injectCalibrationColor)
+        return;
+      const DXGI_FORMAT resourceFormat = color->getResource()->GetDesc().Format;
+      auto* resolved = static_cast<D3D12BackendImage*>(m_injectCalibrationColor.get());
+      resolveSubresource(resolved, 0, color, 0, isSrgbFormat(resourceFormat) ? resourceFormat : typed);
+      color = resolved;
+      colorFormat = typed;
+    }
     depth = shaderReadableDepth(depth);
     if (!depth)
       return;
@@ -980,19 +1079,6 @@ namespace dxup::d3d12 {
     restoreAfterForeignCommands();
   }
 
-  namespace {
-    // A typed format UAVs can write (sRGB stored as its UNORM bits).
-    DXGI_FORMAT typedUnorm(DXGI_FORMAT format) {
-      switch (format) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_TYPELESS: return DXGI_FORMAT_B8G8R8X8_UNORM;
-        case DXGI_FORMAT_R16G16B16A16_TYPELESS:                                return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS:                                 return DXGI_FORMAT_R10G10B10A2_UNORM;
-        default:                                                               return format;
-      }
-    }
-  }
 
   bool D3D12BackendContext::createHudComposePass() {
     if (m_hudComposePso)
@@ -1080,7 +1166,7 @@ namespace dxup::d3d12 {
     if (m_deviceRemoved || !color)
       return;
     const ImageDesc& src = color->getDesc();
-    if (src.sampleCount > 1 || src.mipLevels > 1 || src.arraySize > 1)
+    if (src.mipLevels > 1 || src.arraySize > 1)
       return;
     const DXGI_FORMAT format = typedUnorm(src.format);
     const ImageDesc* have = m_opaqueScene ? &m_opaqueScene->getDesc() : nullptr;
@@ -1097,11 +1183,19 @@ namespace dxup::d3d12 {
       desc.format = format;
       desc.sampleCount = 1;
       desc.bindFlags = BindFlags::ShaderResource;
+      if (isEightBitFamily(format))
+        desc.miscFlags = kResourceMiscCastable;
       m_opaqueScene = m_device->createImage(desc);
       if (!m_opaqueScene)
         return;
     }
-    copyImage(m_opaqueScene.get(), ImageSubresource{}, color, ImageSubresource{});
+    // A multisampled scene resolved (as the upscaler sees it).
+    if (src.sampleCount > 1) {
+      const DXGI_FORMAT resourceFormat = color->getResource()->GetDesc().Format;
+      resolveSubresource(m_opaqueScene.get(), 0, color, 0, isSrgbFormat(resourceFormat) ? resourceFormat : format);
+    } else {
+      copyImage(m_opaqueScene.get(), ImageSubresource{}, color, ImageSubresource{});
+    }
     m_opaqueSceneValid = true;
   }
 
@@ -1334,8 +1428,11 @@ namespace dxup::d3d12 {
     if (m_deviceRemoved || !sceneColor || !request.depth)
       return false;
     const ImageDesc& sceneDesc = sceneColor->getDesc();
-    if (sceneDesc.sampleCount > 1 || sceneDesc.mipLevels > 1 || sceneDesc.arraySize > 1)
+    if (sceneDesc.mipLevels > 1 || sceneDesc.arraySize > 1)
       return false;
+    // A multisampled scene (forward renderers with MSAA): the scene resolved
+    // in, the result written back into every sample.
+    const bool multisampled = sceneDesc.sampleCount > 1;
     request.depth = shaderReadableDepth(request.depth);
     if (!request.depth)
       return false;
@@ -1367,6 +1464,10 @@ namespace dxup::d3d12 {
       desc.format = typed;
       desc.sampleCount = 1;
       desc.bindFlags = BindFlags::ShaderResource | (uav ? BindFlags::UnorderedAccess : BindFlags::ShaderResource);
+      // 8-bit colors in their sRGB view too (resolving and writing back a
+      // multisampled sRGB scene).
+      if (isEightBitFamily(typed))
+        desc.miscFlags = kResourceMiscCastable;
       image = m_device->createImage(desc);
       return image != nullptr;
     };
@@ -1374,8 +1475,15 @@ namespace dxup::d3d12 {
       return false;
     auto* input = static_cast<D3D12BackendImage*>(m_injectInput.get());
     auto* output = static_cast<D3D12BackendImage*>(m_injectOutput.get());
-    if (!request.prepareOnly)
-      copyImage(input, ImageSubresource{}, sceneColor, ImageSubresource{});
+    // A typed sRGB scene takes views in its own format only.
+    const DXGI_FORMAT sceneResourceFormat = sceneColor->getResource()->GetDesc().Format;
+    const DXGI_FORMAT passFormat = isSrgbFormat(sceneResourceFormat) ? sceneResourceFormat : typed;
+    if (!request.prepareOnly) {
+      if (multisampled)
+        resolveSubresource(input, 0, sceneColor, 0, passFormat);
+      else
+        copyImage(input, ImageSubresource{}, sceneColor, ImageSubresource{});
+    }
     request.color = input;
     request.output = output;
     // Camera motion only (velocityMode 2): the depth stands in for the
@@ -1387,7 +1495,10 @@ namespace dxup::d3d12 {
     }
     if (!runUpscaler(request) || request.prepareOnly)
       return false;
-    copyImage(sceneColor, ImageSubresource{}, output, ImageSubresource{});
+    if (multisampled)
+      upsampleImage(sceneColor, output, passFormat, passFormat);
+    else
+      copyImage(sceneColor, ImageSubresource{}, output, ImageSubresource{});
     return true;
   }
 

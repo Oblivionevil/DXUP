@@ -536,6 +536,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_inject_detect", &Dx11TestApp::testUpscalerInjectDetect},
         {"upscaler_motion_objects", &Dx11TestApp::testUpscalerMotionObjects},
         {"upscaler_motion_stress", &Dx11TestApp::testUpscalerMotionStress},
+        {"upscaler_motion_msaa", &Dx11TestApp::testUpscalerMotionMsaa},
         {"upscaler_pixel_shader_taa", &Dx11TestApp::testUpscalerPixelShaderTaa},
         {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
@@ -11430,6 +11431,17 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         return false;
       }
       return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child", error);
+    }
+
+    // The same scene drawn with 4x MSAA, resolved before its post-processing
+    // (forward renderers): DXUP's upscaler goes in before the resolve and
+    // writes every sample.
+    bool testUpscalerMotionMsaa(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child msaa", error);
     }
 
     // A game whose TAA is a pixel shader pass (history ping-pong, a velocity
@@ -26840,7 +26852,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
 
   // See testUpscalerMotionObjects. Returns 0 or the failed check. Prints the
   // mean motion error on the scene and on the camera-fixed object.
-  int runUpscalerMotionChild(bool stress) {
+  int runUpscalerMotionChild(bool stress, bool msaa) {
     char dllPath[MAX_PATH] = {};
     HMODULE module = GetModuleHandleA("d3d11.dll");
     if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
@@ -27005,14 +27017,23 @@ float4 main(float4 position : SV_Position, float3 world : TEXCOORD0) : SV_Target
     }
     D3D11_TEXTURE2D_DESC desc = { size, size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
-    ComPtr<ID3D11Texture2D> scene, depth, backBuffer;
+    ComPtr<ID3D11Texture2D> scene, depth, backBuffer, sceneResolved;
     ComPtr<ID3D11RenderTargetView> sceneRtv, backRtv;
     ComPtr<ID3D11ShaderResourceView> sceneSrv;
     ComPtr<ID3D11DepthStencilView> dsv;
     desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    // msaa: the scene in 4 samples, resolved by the "game" for its
+    // post-processing.
+    if (msaa) {
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, sceneResolved.GetAddressOf()))
+       || FAILED(device->CreateShaderResourceView(sceneResolved.Get(), nullptr, sceneSrv.GetAddressOf())))
+        return 6;
+      desc.SampleDesc.Count = 4;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    }
     if (FAILED(device->CreateTexture2D(&desc, nullptr, scene.GetAddressOf()))
      || FAILED(device->CreateRenderTargetView(scene.Get(), nullptr, sceneRtv.GetAddressOf()))
-     || FAILED(device->CreateShaderResourceView(scene.Get(), nullptr, sceneSrv.GetAddressOf())))
+     || (!msaa && FAILED(device->CreateShaderResourceView(scene.Get(), nullptr, sceneSrv.GetAddressOf()))))
       return 6;
     desc.Format = DXGI_FORMAT_D32_FLOAT;
     desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
@@ -27160,7 +27181,9 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         context->DrawInstanced(36, 9, 0, 0);
       context->VSSetShader(weaponVs.Get(), nullptr, 0);
       context->VSSetConstantBuffers(1, 1, weapon.GetAddressOf());
-      {
+      if (msaa) {
+        context->Draw(6, 0);
+      } else {
         ID3D11RenderTargetView* targets[2] = { sceneRtv.Get(), gbufferRtv.Get() };
         context->OMSetRenderTargets(2, targets, dsv.Get());
         context->Draw(6, 0);
@@ -27220,7 +27243,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         context->Draw(6, 0);
       }
       // The light over everything (depth tested, not written, added).
-      {
+      if (!msaa) {
         context->VSSetShader(copyVs.Get(), nullptr, 0);
         context->PSSetShader(lightPs.Get(), nullptr, 0);
         context->PSSetShaderResources(0, 1, gbufferSrv.GetAddressOf());
@@ -27247,7 +27270,10 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       }
       context->OMSetDepthStencilState(nullptr, 0);
       context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-      // Post-processing: the scene onto the back buffer.
+      // Post-processing: the scene onto the back buffer (a multisampled one
+      // resolved first).
+      if (msaa)
+        context->ResolveSubresource(sceneResolved.Get(), 0, scene.Get(), 0, DXGI_FORMAT_R11G11B10_FLOAT);
       context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
       context->VSSetShader(copyVs.Get(), nullptr, 0);
       context->PSSetShader(copyPs.Get(), nullptr, 0);
@@ -29789,7 +29815,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::strcmp(argv[1], "--pstaa-child") == 0)
     return runPixelShaderTaaChild(argc > 2 && std::strcmp(argv[2], "known") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-motion-child") == 0)
-    return runUpscalerMotionChild(argc > 2 && std::strcmp(argv[2], "stress") == 0);
+    return runUpscalerMotionChild(argc > 2 && std::strcmp(argv[2], "stress") == 0, argc > 2 && std::strcmp(argv[2], "msaa") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-inject-child") == 0)
     return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u, argc > 3 && std::strcmp(argv[3], "hud") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)

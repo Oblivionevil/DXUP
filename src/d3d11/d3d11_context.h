@@ -3786,6 +3786,10 @@ namespace dxup {
           DstSubresource, static_cast<void*>(pSrcResource), SrcSubresource, static_cast<unsigned>(Format)));
       if (!pDstResource || !pSrcResource) return;
       flushPendingBufferUpdates();
+      // DXUP's own TAA: a multisampled scene is read through its resolve,
+      // so the upscaler goes in before it.
+      if (m_injectTaa && !m_isDeferred && pSrcResource == m_injectTaa->color() && m_injectTaa->canInsert())
+        runInjectedPass();
       IBackendImage* dstImg = getBackendImage(pDstResource);
       IBackendImage* srcImg = getBackendImage(pSrcResource);
       if (!dstImg || !srcImg)

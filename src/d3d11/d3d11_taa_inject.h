@@ -301,6 +301,11 @@ namespace dxup {
       m_afterScene = 0;
       m_afterSceneSet = false;
     }
+    // The upscaler's place may come now: the scene drawn this frame, not yet
+    // inserted (a multisampled scene's resolve is where it goes in).
+    bool canInsert() const {
+      return m_sceneSeen && m_haveInsert && !m_inserted && (m_state == State::Active || m_state == State::Calibrating);
+    }
     bool beforeOtherEvent(uint64_t hash) {
       if (!m_sceneSeen)
         return false;

@@ -40,11 +40,13 @@ namespace dxup::d3d12 {
     // are left to what is there.
     const char kMotionReplayShader[] = R"(
 Texture2D<float> sceneDepth : register(t0);
-cbuffer Replay : register(b0) { float4 viewport; float absTolerance; float relTolerance; float2 pad; };
+cbuffer Replay : register(b0) { float4 viewport; float absTolerance; float relTolerance; float slopeTolerance; float pad; };
 struct In { float4 pos : SV_Position; float4 prev : DXUP_PREVPOS; };
 float2 main(In i) : SV_Target {
   const float depth = sceneDepth.Load(int3(i.pos.xy, 0));
-  if (abs(i.pos.z - depth) > absTolerance + relTolerance * abs(depth) || !(i.prev.w > 1e-7f))
+  // (A multisampled scene's depth is its sample 0, off the pixel's centre.)
+  const float slope = slopeTolerance * (abs(ddx(i.pos.z)) + abs(ddy(i.pos.z)));
+  if (abs(i.pos.z - depth) > absTolerance + relTolerance * abs(depth) + slope || !(i.prev.w > 1e-7f))
     discard;
   const float2 ndc = i.prev.xy / i.prev.w;
   return viewport.xy + float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f) * viewport.zw - i.pos.xy;
@@ -575,7 +577,7 @@ float2 main(In i) : SV_Target {
         m_cmdList->RSSetViewports(1, &c.viewport);
         boundViewport = c.viewport;
         const float constants[8] = { c.viewport.TopLeftX, c.viewport.TopLeftY, c.viewport.Width, c.viewport.Height,
-                                     tolerance[0], tolerance[1], 0.0f, 0.0f };
+                                     tolerance[0], tolerance[1], m_injectDepthMultisampled ? 0.75f : 0.0f, 0.0f };
         m_cmdList->SetGraphicsRoot32BitConstants(kRootReplayConstants, 8, constants, 0);
       }
       if (std::memcmp(&c.scissor, &boundScissor, sizeof(boundScissor)) != 0) {

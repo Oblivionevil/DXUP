@@ -1438,6 +1438,11 @@ namespace dxup::d3d12 {
     // A depth texture shaders cannot read (typed, as forward renderers make
     // them): a copy of it in its typeless format that they can.
     Rc<IBackendImage>           m_injectDepth;
+    // Multisampled scenes: sample 0 of the depth, the color resolved for the
+    // camera measurement.
+    Rc<IBackendImage>           m_injectDepthResolved;
+    bool                        m_injectDepthMultisampled = false;   // the last shaderReadableDepth's
+    Rc<IBackendImage>           m_injectCalibrationColor;
     D3D12BackendImage* shaderReadableDepth(D3D12BackendImage* depth);
     Rc<IBackendImage>           m_injectOutput;
     // deferInjectedUpscale / presentInjectedUpscale.
