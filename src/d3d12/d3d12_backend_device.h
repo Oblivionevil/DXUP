@@ -901,6 +901,7 @@ namespace dxup::d3d12 {
     uint32_t                              nullVertexSlot = UINT32_MAX;
     uint32_t                              constantSlots = 0;   // constant buffer slots the shader declares
     uint32_t                              srvSlots = 0;        // shader resource slots (below 16) it declares
+    uint8_t                               previousSlot[32] = {};   // last frame's vertex buffer of each used slot
     bool                                  replayable = true;   // no samplers, UAVs, resources from slot 16
     D3D12_FILL_MODE                       fill = D3D12_FILL_MODE_SOLID;
     D3D12_CULL_MODE                       cull = D3D12_CULL_MODE_NONE;

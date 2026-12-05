@@ -2387,7 +2387,15 @@ namespace dxup {
       const uint64_t frame = m_injectTaa->frame();
       if (m_injectTraceState == 1) {
         if (m_injectTaa->state() == InjectTaa::State::Active && m_injectTaa->inserted()) {
-          m_injectTraceFrame = frame + 600;
+          // The marker may hold how many frames later (600 when empty).
+          long long after = 600;
+          if (FILE* file = dxupOpenSibling("dxup_inject_trace.txt", "rb")) {
+            long long value = 0;
+            if (std::fscanf(file, "%lld", &value) == 1 && value > 0)
+              after = value;
+            std::fclose(file);
+          }
+          m_injectTraceFrame = frame + uint64_t(after);
           m_injectTraceState = 2;
         }
         return;

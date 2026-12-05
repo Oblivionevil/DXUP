@@ -168,31 +168,44 @@ float2 main(In i) : SV_Target {
 
   void D3D12BackendContext::captureDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t first,
                                         int32_t baseVertex, uint32_t firstInstance) {
+    static const bool debug = std::getenv("DXUP_MOTION_DEBUG") != nullptr;
+    static int debugged = 0;
+    auto reject = [&](const char* why) {
+      if (debug && debugged < 40) {
+        debugged++;
+        logMessage(LogLevel::Warn, "upscaler motion debug: draw not captured (%s), count %u", why, count);
+      }
+    };
     // Draws that leave the scene's depth as it is cannot be told apart
     // from what they cover.
     if (!m_pipelineDepthWrites || !m_boundGfxPipeline || m_isComputePipeline || !count || !instances)
-      return;
+      return reject(!m_pipelineDepthWrites ? "no depth writes" : "no pipeline");
     const auto& source = m_boundGfxPipeline->motionSource();
     auto& draws = m_motionDraws[0];
     if (!source || !source->replayable || draws.size() >= kMaxMotionDraws || m_trackedViewportCount == 0
      || (indexed && !m_trackedIBBound))
-      return;
+      return reject(!source ? "no source" : !source->replayable ? "not replayable" : "other");
     MotionDraw draw;
     uint64_t key = source->stateHash;
+    // Vertex buffers by address, CPU-written ones by buffer: their vertices
+    // move (or are written anew) every frame, and last frame's are drawn too.
     for (uint32_t bits = source->vertexSlots; bits; bits &= bits - 1) {
       const uint32_t slot = lowestSetBit(bits);
       if (draw.vbCount == kMotionVertexBuffers)
-        return;
+        return reject("too many vertex buffers");
       const D3D12_VERTEX_BUFFER_VIEW view = m_trackedVBs[slot].bound ? m_trackedVBs[slot].view : D3D12_VERTEX_BUFFER_VIEW{};
+      const D3D12BackendBuffer* buffer = m_trackedVBs[slot].bound ? m_vbBuffers[slot] : nullptr;
+      const bool dynamic = buffer && buffer->getDesc().usage == ResourceUsage::Dynamic;
       draw.vbSlots[draw.vbCount] = uint8_t(slot);
       draw.vbs[draw.vbCount++] = view;
-      key = mix(key, view.BufferLocation);
+      key = mix(key, dynamic ? (buffer->replayId() << 1) | 1 : view.BufferLocation);
       key = mix(key, (uint64_t(view.StrideInBytes) << 32) | slot);
     }
     draw.indexed = indexed;
     if (indexed) {
       draw.ib = m_trackedIB;
-      key = mix(key, draw.ib.BufferLocation ^ uint64_t(draw.ib.Format));
+      const bool dynamic = m_ibBuffer && m_ibBuffer->getDesc().usage == ResourceUsage::Dynamic;
+      key = mix(key, (dynamic ? (m_ibBuffer->replayId() << 1) | 1 : draw.ib.BufferLocation) ^ uint64_t(draw.ib.Format));
     }
     draw.topology = m_trackedTopology;
     draw.viewport = m_trackedViewports[0];
@@ -251,7 +264,7 @@ float2 main(In i) : SV_Target {
         const DescriptorSlot& binding = m_srvBindings[vs][slot];
         D3D12BackendBufferView* view = m_srvBufferViews[vs][slot];
         if (!binding.bound || !binding.handle.ptr || !view || !view->getBuffer())
-          return;   // textures and unbound slots: not drawn again
+          return reject("texture or unbound resource");   // not drawn again
         auto* buffer = static_cast<D3D12BackendBuffer*>(view->getBuffer());
         D3D12_CPU_DESCRIPTOR_HANDLE copy = first;
         copy.ptr += SIZE_T(slot) * m_cbvSrvUavDescSize;
@@ -309,13 +322,37 @@ float2 main(In i) : SV_Target {
     ComPtr<ID3D12Device> device = m_device->getDevice();
     ComPtr<ID3D12RootSignature> root = m_motionRootSignature;
     auto job = [device, root, entry, vsCode = vs.code, psCode = vs.ps,
-                elements = source.elements, names = source.names,
+                elements = source.elements, names = source.names, nullSlot = source.nullVertexSlot,
+                previousSlot = std::vector<uint8_t>(source.previousSlot, source.previousSlot + 32),
                 fill = source.fill, cull = source.cull, ccw = source.frontCounterClockwise,
                 clip = source.depthClip, type = source.topologyType, cut = source.stripCut]() mutable {
       // The names the elements point to live in this copy of the deque.
       size_t n = 0;
       for (auto& element : elements)
         element.SemanticName = names[n++].c_str();
+      // Last frame's vertices: each element again as the motion vertex
+      // shader's "DXUP_PREVIN" input of its place in the signature, from the
+      // slot after the used ones (where the replay binds last frame's buffers).
+      dxbc::Signature inputs;
+      if (dxbc::readSignature(vsCode->data(), vsCode->size(), false, inputs)) {
+        const size_t count = elements.size();
+        for (size_t i = 0; i < count; i++) {
+          const D3D12_INPUT_ELEMENT_DESC original = elements[i];
+          for (size_t k = 0; k < inputs.elements.size(); k++) {
+            const auto& input = inputs.elements[k];
+            if (input.systemValue != 0 || input.semanticIndex != original.SemanticIndex
+             || _stricmp(input.name.c_str(), original.SemanticName) != 0)
+              continue;
+            D3D12_INPUT_ELEMENT_DESC copy = original;
+            copy.SemanticName = "DXUP_PREVIN";
+            copy.SemanticIndex = UINT(k);
+            copy.InputSlot = original.InputSlot == nullSlot || original.InputSlot >= 32 ? original.InputSlot
+              : previousSlot[original.InputSlot];
+            elements.push_back(copy);
+            break;
+          }
+        }
+      }
       D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
       desc.pRootSignature = root.Get();
       desc.VS = { vsCode->data(), vsCode->size() };
@@ -447,7 +484,8 @@ float2 main(In i) : SV_Target {
     for (const auto& pair : m_motionPairs) {
       const MotionDraw& c = current[pair.first];
       const MotionDraw& p = previous[pair.second];
-      bool valid = c.srvCount == p.srvCount && c.srvWrites == p.srvWrites;
+      bool valid = c.srvCount == p.srvCount && c.srvWrites == p.srvWrites && c.vbCount == p.vbCount
+        && std::equal(c.vbSlots, c.vbSlots + c.vbCount, p.vbSlots);
       for (uint32_t bits = c.source->constantSlots & ((1u << kMaxConstantBuffers) - 1); bits && valid; bits &= bits - 1) {
         const uint32_t slot = lowestSetBit(bits);
         valid = c.cbWrites[slot] == p.cbWrites[slot];
@@ -544,8 +582,10 @@ float2 main(In i) : SV_Target {
         m_cmdList->RSSetScissorRects(1, &c.scissor);
         boundScissor = c.scissor;
       }
-      for (uint32_t k = 0; k < c.vbCount; k++)
+      for (uint32_t k = 0; k < c.vbCount; k++) {
         m_cmdList->IASetVertexBuffers(c.vbSlots[k], 1, &c.vbs[k]);
+        m_cmdList->IASetVertexBuffers(c.source->previousSlot[c.vbSlots[k]], 1, &p.vbs[k]);
+      }
       if (c.source->nullVertexSlot < kMaxVertexBuffers) {
         const D3D12_VERTEX_BUFFER_VIEW none = {};
         m_cmdList->IASetVertexBuffers(c.source->nullVertexSlot, 1, &none);

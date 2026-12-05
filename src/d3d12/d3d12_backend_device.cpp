@@ -5238,13 +5238,35 @@ namespace dxup::d3d12 {
         hash = mix(hash, (uint64_t(element.InputSlotClass) << 32) | uint64_t(element.InstanceDataStepRate));
       }
       source->nullVertexSlot = nullVertexSlot;
+      // Last frame's vertex buffers in free slots, one per slot used
+      // (Direct3D 9's fixed function draws from slots 0 and 16).
+      bool slotsFit = true;
+      uint32_t taken = source->vertexSlots | (nullVertexSlot < 32 ? 1u << nullVertexSlot : 0u);
+      for (uint32_t slot = 0; slot < 32; slot++) {
+        if (!(source->vertexSlots & (1u << slot)))
+          continue;
+        uint32_t free = 0;
+        while (free < 32 && (taken & (1u << free)))
+          free++;
+        if (free >= 32) {
+          slotsFit = false;
+          break;
+        }
+        source->previousSlot[slot] = uint8_t(free);
+        taken |= 1u << free;
+      }
       source->constantSlots = source->vs ? dxbc::constantBufferSlotMask(source->vs->data(), source->vs->size()) : 0;
       uint64_t srvMask[2] = {};
       uint32_t declared[4] = {};
       if (source->vs && dxbc::shaderResourceSlots(source->vs->data(), source->vs->size(), srvMask)
        && dxbc::declaredSlotCounts(source->vs->data(), source->vs->size(), declared[0], declared[1], declared[2], declared[3])) {
         source->srvSlots = uint32_t(srvMask[0] & 0xffff);
-        source->replayable = !declared[2] && !declared[3] && !(srvMask[0] >> 16) && !srvMask[1];
+        source->replayable = !declared[2] && !declared[3] && !(srvMask[0] >> 16) && !srvMask[1] && slotsFit;
+        static const bool debug = std::getenv("DXUP_MOTION_DEBUG") != nullptr;
+        if (debug && !source->replayable)
+          logMessage(LogLevel::Warn, "upscaler motion debug: pipeline not replayable: samplers %u, UAVs %u, resources 0x%llx%016llx, "
+            "vertex slots 0x%x (null %u)", declared[2], declared[3], static_cast<unsigned long long>(srvMask[1]),
+            static_cast<unsigned long long>(srvMask[0]), source->vertexSlots, nullVertexSlot);
       } else {
         source->replayable = false;
       }

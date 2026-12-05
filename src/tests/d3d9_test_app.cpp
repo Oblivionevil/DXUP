@@ -5308,7 +5308,7 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
   // (constants in DXUP's ring, as in games). The 40th upscaled frame's
   // motion (dxup_upscaler_dump.bin) against the real one: the scene's from
   // the camera, none for the weapon. Returns 0 or the failed check.
-  int upscalerMotionChild(Runtime& runtime, const std::wstring& dir) {
+  int upscalerMotionChild(Runtime& runtime, const std::wstring& dir, bool userPointers) {
     const std::wstring marker = dir + L"dxup_upscaler_dump.txt", dumpPath = dir + L"dxup_upscaler_dump.bin";
     const std::wstring profile = dir + L"dxup_upscaler_inject.txt";
     DeleteFileW(dumpPath.c_str());
@@ -5414,6 +5414,8 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    // The pre-transformed quad: 1.5 pixels a frame to the right, back every 40.
+    auto movingLeft = [](uint32_t frame) { return 30.0f + 1.5f * float(frame % 40); };
     bool dumped = false;
     for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
       float viewProj[16];
@@ -5429,11 +5431,36 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
       device->SetFVF(D3DFVF_XYZ);
       device->SetVertexShaderConstantF(8, viewProj, 4);
       device->SetStreamSource(0, worldBuffer, 0, sizeof(Position));
-      for (int i = 0; i < 12; i++)
-        device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, UINT(world.size() / 3));
+      for (int i = 0; i < 12; i++) {
+        if (userPointers)
+          device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, UINT(world.size() / 3), world.data(), sizeof(Position));
+        else
+          device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, UINT(world.size() / 3));
+      }
       device->SetVertexShaderConstantF(8, proj, 4);
       device->SetStreamSource(0, weaponBuffer, 0, sizeof(Position));
-      device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
+      if (userPointers)
+        device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, weapon, sizeof(Position));
+      else
+        device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
+      if (userPointers) {
+        // A pre-transformed quad (screen positions the CPU moves) in front,
+        // and the frame's number in the depth of the top left 8 x 8 pixels.
+        struct Colored { float x, y, z, rhw; DWORD color; };
+        const float left = movingLeft(frame), top = 150.0f;
+        const Colored moving[4] = { { left, top, 0.2f, 1.0f, 0xffe0c040u }, { left + 40.0f, top, 0.2f, 1.0f, 0xffe0c040u },
+                                    { left, top + 40.0f, 0.2f, 1.0f, 0xffe0c040u }, { left + 40.0f, top + 40.0f, 0.2f, 1.0f, 0xffe0c040u } };
+        const float mz = 0.001f + float(frame) / 1000.0f;
+        const Colored marker[4] = { { -0.5f, -0.5f, mz, 1.0f, 0xff000000u }, { 7.5f, -0.5f, mz, 1.0f, 0xff000000u },
+                                    { -0.5f, 7.5f, mz, 1.0f, 0xff000000u }, { 7.5f, 7.5f, mz, 1.0f, 0xff000000u } };
+        device->SetVertexShader(nullptr);
+        device->SetPixelShader(nullptr);
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, moving, sizeof(Colored));
+        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, marker, sizeof(Colored));
+        device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+      }
       // The interface: the scene onto the back buffer.
       device->SetRenderTarget(0, back);
       device->SetDepthStencilSurface(nullptr);
@@ -5498,8 +5525,11 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     const float weaponRight = (weaponRect[2] * focal / 2.0f * 0.5f + 0.5f) * size - 2.0f;
     const float weaponTop = (0.5f - weaponRect[3] * focal / 2.0f * 0.5f) * size + 2.0f;
     const float weaponBottom = (0.5f - weaponRect[1] * focal / 2.0f * 0.5f) * size - 2.0f;
-    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0;
-    uint32_t sceneCount = 0, weaponCount = 0;
+    double sceneError = 0.0, weaponError = 0.0, sceneMotion = 0.0, movingError = 0.0;
+    uint32_t sceneCount = 0, weaponCount = 0, movingCount = 0;
+    // The frame the dump shows (the marker's depth) and where the quad was.
+    const uint32_t shownFrame = uint32_t((depthValues[size_t(2) * size + 2] - 0.001f) * 1000.0f + 0.5f);
+    const float movingNow = movingLeft(shownFrame), movingMotion = movingLeft(shownFrame - 1) - movingNow;
     for (uint32_t y = 2; y + 2 < size; y++) {
       for (uint32_t x = 2; x + 2 < size; x++) {
         const size_t i = size_t(y) * size + x;
@@ -5514,6 +5544,21 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
         }
         if (nearWeapon)
           continue;
+        if (userPointers) {
+          if (x < 12 && y < 12)
+            continue;
+          // The quad's pixels (pre-transformed: D3D9 pixel centres at whole
+          // coordinates, so it covers left + 0.5 to left + 40.5), jitter off.
+          const float qx = px - jitter[0], qy = py - jitter[1];
+          const float qLeft = movingNow + 0.5f, qTop = 150.5f;
+          if (qx >= qLeft - 4.0f && qx <= qLeft + 44.0f && qy >= qTop - 4.0f && qy <= qTop + 44.0f) {
+            if (qx >= qLeft + 2.0f && qx <= qLeft + 38.0f && qy >= qTop + 2.0f && qy <= qTop + 38.0f) {
+              movingError += std::sqrt(double(mx - movingMotion) * (mx - movingMotion) + double(my) * my);
+              movingCount++;
+            }
+            continue;
+          }
+        }
         const float ndc[4] = { px / size * 2.0f - 1.0f, 1.0f - py / size * 2.0f, depthValues[i], 1.0f };
         float point[4] = {}, before[4] = {};
         for (int c = 0; c < 4; c++)
@@ -5532,11 +5577,18 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
         sceneCount++;
       }
     }
-    if (!sceneCount || !weaponCount)
+    if (!sceneCount || !weaponCount || (userPointers && !movingCount))
       return 36;
     sceneError /= sceneCount;
     weaponError /= weaponCount;
     sceneMotion /= sceneCount;
+    if (userPointers) {
+      movingError /= movingCount;
+      std::printf("upscaler motion: frame %u, pre-transformed quad moving %.2f px, %.3f px error\n", shownFrame, movingMotion,
+        movingError);
+      if (movingError > 0.1)
+        return 39;
+    }
     std::printf("upscaler motion: frame %llu, scene %.3f px error (motion %.2f px), camera-fixed object %.3f px error\n",
       static_cast<unsigned long long>(dumpFrame), sceneError, sceneMotion, weaponError);
     if (sceneError > 0.1 || sceneMotion < 1.0)
@@ -5729,7 +5781,7 @@ int main(int argc, char** argv) {
   int benchFrames = 0, benchDraws = 0;
   const char* benchShadersPath = nullptr;
   size_t benchShadersLimit = 0;
-  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false;
+  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
   UINT presentBack[2] = {}, presentDump = 0;
@@ -5747,7 +5799,10 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--trace-child") == 0) childTrace = true;
     else if (std::strcmp(argv[i], "--exception-child") == 0 && i + 1 < argc) childException = DWORD(std::strtoul(argv[++i], nullptr, 10));
     else if (std::strcmp(argv[i], "--upscaler-inject-child") == 0) childInject = true;
-    else if (std::strcmp(argv[i], "--upscaler-motion-child") == 0) childMotion = true;
+    else if (std::strcmp(argv[i], "--upscaler-motion-child") == 0) {
+      childMotion = true;
+      childMotionUp = i + 1 < argc && std::strcmp(argv[i + 1], "up") == 0;
+    }
     else if (std::strcmp(argv[i], "--frame-limiter-child") == 0) childLimiter = true;
     else if (std::strcmp(argv[i], "--present-child") == 0 && i + 4 < argc) {
       childPresent = true;
@@ -5811,7 +5866,7 @@ int main(int argc, char** argv) {
   if (childInject)
     return upscalerInjectChild(dxup, dir);
   if (childMotion)
-    return upscalerMotionChild(dxup, dir);
+    return upscalerMotionChild(dxup, dir, childMotionUp);
   if (childLimiter)
     return frameLimiterChild(dxup);
 
@@ -6159,6 +6214,12 @@ int main(int argc, char** argv) {
     if (wantScene("upscaler_motion_objects")) {
       const int code = runWith(settings("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n").c_str(), "--upscaler-motion-child", 180000);
       report("upscaler_motion_objects", code == 0, "code " + std::to_string(code));
+    }
+    // The same from user pointers (DXUP's vertex ring, last frame's vertices
+    // drawn too) and a pre-transformed quad the CPU moves.
+    if (wantScene("upscaler_motion_up")) {
+      const int code = runWith(settings("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n").c_str(), "--upscaler-motion-child up", 180000);
+      report("upscaler_motion_up", code == 0, "code " + std::to_string(code));
     }
   }
   // Forced multisampling (dxup.conf next to DXUP's DLLs, in a child).

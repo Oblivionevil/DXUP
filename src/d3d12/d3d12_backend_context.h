@@ -1524,6 +1524,10 @@ namespace dxup::d3d12 {
     uint32_t                     m_motionIdleFrames = 0;
     uint64_t                     m_motionFrame = UINT64_MAX;
     D3D12BackendGraphicsPipeline* m_boundGfxPipeline = nullptr;
+    // The bound vertex and index buffers (dynamic ones pair by buffer, not
+    // by address: their memory changes every frame).
+    std::array<D3D12BackendBuffer*, kMaxVertexBuffers> m_vbBuffers = {};
+    D3D12BackendBuffer*          m_ibBuffer = nullptr;
     std::vector<MotionDraw>      m_motionDraws[2];      // this frame's, the frame before's
     std::vector<D3D12UploadSuballocator::Slice> m_motionHeld[2];
     std::vector<Rc<IBackendBuffer>> m_motionHeldUploads[2];

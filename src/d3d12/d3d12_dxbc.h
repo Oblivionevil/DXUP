@@ -1349,10 +1349,12 @@ namespace dxup::d3d12::dxbc {
 
   // The result of buildMotionVertexShader: the vertex shader with its body
   // run twice, first with the constant buffers of slot remap[s] in place of
-  // slot s and the shader resources of slot t + srvOffset in place of t (DXUP
-  // binds last frame's there) and its outputs kept in temporaries, then as
-  // it was; the first run's position goes to output register
-  // previousRegister. positionRegister is the shader's SV_Position.
+  // slot s, the shader resources of slot t + srvOffset in place of t and the
+  // vertex inputs of register v + inputOffset in place of v (DXUP binds last
+  // frame's there; the inputs are "DXUP_PREVIN" elements, semantic index
+  // the input's place in the signature) and its outputs kept in
+  // temporaries, then as it was; the first run's position goes to output
+  // register previousRegister. positionRegister is the shader's SV_Position.
   struct MotionVertexShader {
     std::vector<uint8_t> code;
     uint32_t positionRegister = 0;
@@ -1361,6 +1363,8 @@ namespace dxup::d3d12::dxbc {
     uint8_t  remap[14] = {};           // slot -> the slot its last frame's contents are bound to
     uint32_t srvSlots = 0;             // shader resource slots (below 16) the shader declares
     uint32_t srvOffset = 0;            // last frame's resources: slot + srvOffset
+    uint32_t inputMask = 0;            // vertex input registers read from last frame's vertices
+    uint32_t inputOffset = 0;          // their registers: v + inputOffset
     bool     usesResources = false;    // samplers or UAVs declared (not drawn again)
   };
 
@@ -1369,7 +1373,7 @@ namespace dxup::d3d12::dxbc {
   // `outputBase` on, constant buffers into their remapped slots.
   inline uint32_t rewriteMotionOperand(const uint32_t* t, uint32_t available, uint32_t temps, uint32_t arrays,
                                        uint32_t outputBase, const uint8_t* remap, uint32_t srvOffset,
-                                       std::vector<uint32_t>& out) {
+                                       uint32_t inputMask, uint32_t inputOffset, std::vector<uint32_t>& out) {
     const uint32_t length = operandLength(t, available);
     if (!length)
       return 0;
@@ -1410,21 +1414,23 @@ namespace dxup::d3d12::dxbc {
             value = remap[value];
           } else if (type == 7) {
             value += srvOffset;
+          } else if (type == 1 && value < 32 && (inputMask & (1u << value))) {
+            value += inputOffset;
           }
         }
         out.push_back(value);
       } else if (representation == 1 || representation == 4) {
-        if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 7 || type == 8))
+        if (i == 0 && (type == 0 || type == 1 || type == 2 || type == 3 || type == 7 || type == 8))
           return 0;
         out.insert(out.end(), t + at, t + at + 2);
         at += 2;
-      } else if (i == 0 && (type == 0 || type == 2 || type == 3 || type == 7 || type == 8)) {
+      } else if (i == 0 && (type == 0 || type == 1 || type == 2 || type == 3 || type == 7 || type == 8)) {
         // A register picked by a register: not supported.
         return 0;
       }
       if (representation >= 2 && representation <= 4) {
         const uint32_t relative = rewriteMotionOperand(t + at, length - at, temps, arrays, outputBase, remap, srvOffset,
-          out);
+          inputMask, inputOffset, out);
         if (!relative)
           return 0;
         at += relative;
@@ -1434,7 +1440,8 @@ namespace dxup::d3d12::dxbc {
   }
 
   inline bool buildMotionVertexShaderCode(const uint8_t* data, uint32_t size, uint32_t positionRegister,
-                                          uint32_t outputRegisters, MotionVertexShader& result, std::vector<uint8_t>& out) {
+                                          uint32_t outputRegisters, uint32_t inputMask, uint32_t inputOffset,
+                                          MotionVertexShader& result, std::vector<uint8_t>& out) {
     if (size < 8 || (size & 3))
       return false;
     std::vector<uint32_t> tokens(size / 4);
@@ -1537,6 +1544,10 @@ namespace dxup::d3d12::dxbc {
           const size_t copy = rewritten.size();
           rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + at + length);
           rewritten[copy + 2] += srvOffset;
+        } else if (opcode == 0x5f && length == 3 && ((tokens[at + 1] >> 12) & 0xff) == 1 && tokens[at + 2] < 32
+                && (inputMask & (1u << tokens[at + 2]))) {
+          // dcl_input v#: the same for last frame's v# + inputOffset.
+          rewritten.insert(rewritten.end(), { tokens[at], tokens[at + 1], tokens[at + 2] + inputOffset });
         }
       }
       at += length;
@@ -1565,7 +1576,7 @@ namespace dxup::d3d12::dxbc {
       const uint32_t end = uint32_t(at + length);
       while (operandAt < end) {
         const uint32_t operandSize = rewriteMotionOperand(&tokens[operandAt], end - operandAt, temps, arrays,
-          outputBase, remap, srvOffset, rewritten);
+          outputBase, remap, srvOffset, inputMask, inputOffset, rewritten);
         if (!operandSize)
           return false;
         operandAt += operandSize;
@@ -1587,6 +1598,8 @@ namespace dxup::d3d12::dxbc {
     std::memcpy(result.remap, remap, sizeof(remap));
     result.srvSlots = srvSlots;
     result.srvOffset = srvOffset;
+    result.inputMask = inputMask;
+    result.inputOffset = inputOffset;
     return true;
   }
 
@@ -1646,6 +1659,32 @@ namespace dxup::d3d12::dxbc {
     if (signature.elements.empty() || highest + 1 >= limit)
       return false;
     result.previousRegister = highest + 1;
+    // Last frame's vertex inputs: every input but system values, after the
+    // highest input register.
+    Signature inputs;
+    if (!readSignature(code, size, false, inputs))
+      return false;
+    uint32_t inputMask = 0, inputHighest = 0;
+    for (const auto& element : inputs.elements) {
+      inputHighest = (std::max)(inputHighest, element.reg);
+      if (element.systemValue == 0 && element.reg < 32)
+        inputMask |= 1u << element.reg;
+    }
+    const uint32_t inputOffset = inputs.elements.empty() ? 0 : inputHighest + 1;
+    for (uint32_t reg = 0; reg < 32; reg++) {
+      if ((inputMask & (1u << reg)) && reg + inputOffset >= 32)
+        return false;
+    }
+    const size_t inputCount = inputs.elements.size();
+    for (size_t k = 0; k < inputCount; k++) {
+      if (inputs.elements[k].systemValue != 0)
+        continue;
+      SignatureElement copy = inputs.elements[k];
+      copy.name = "DXUP_PREVIN";
+      copy.semanticIndex = uint32_t(k);
+      copy.reg += inputOffset;
+      inputs.elements.push_back(copy);
+    }
     SignatureElement previous;
     previous.name = "DXUP_PREVPOS";
     previous.componentType = 3;
@@ -1653,10 +1692,13 @@ namespace dxup::d3d12::dxbc {
     previous.mask = 0xf;
     previous.rwMask = 0;
     signature.elements.push_back(previous);
-    std::vector<uint8_t> newCode, withSignature;
-    return buildMotionVertexShaderCode(codeData, codeSize, result.positionRegister, highest + 1, result, newCode)
+    std::vector<uint8_t> newCode, withSignature, withInputs;
+    return buildMotionVertexShaderCode(codeData, codeSize, result.positionRegister, highest + 1, inputMask, inputOffset,
+             result, newCode)
         && replaceChunk(code, size, signature.chunk, writeSignature(signature), withSignature)
-        && replaceChunk(withSignature.data(), withSignature.size(), codeType, newCode, result.code);
+        && (!inputMask || replaceChunk(withSignature.data(), withSignature.size(), inputs.chunk, writeSignature(inputs), withInputs))
+        && replaceChunk(inputMask ? withInputs.data() : withSignature.data(), inputMask ? withInputs.size() : withSignature.size(),
+             codeType, newCode, result.code);
   }
 
   // A pixel shader whose inputs read other registers: input register i of

@@ -1063,11 +1063,13 @@ namespace dxup::d3d12 {
       D3D12_VERTEX_BUFFER_VIEW vbv = {};
       m_trackedVBs[slot].view = vbv;
       m_trackedVBs[slot].bound = false;
+      m_vbBuffers[slot] = nullptr;
       m_cmdList->IASetVertexBuffers(slot, 1, &vbv);
       return;
     }
 
     auto* d3d12Buffer = static_cast<D3D12BackendBuffer*>(buffer);
+    m_vbBuffers[slot] = d3d12Buffer;
     transitionResource(d3d12Buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     holdBatchResourceOnce(d3d12Buffer->getResource(),
       m_trackedVBs[slot].resourceHeld,
@@ -1117,11 +1119,13 @@ namespace dxup::d3d12 {
     if (!buffer) {
       m_trackedIB = {};
       m_trackedIBBound = false;
+      m_ibBuffer = nullptr;
       m_cmdList->IASetIndexBuffer(nullptr);
       return;
     }
 
     auto* d3d12Buffer = static_cast<D3D12BackendBuffer*>(buffer);
+    m_ibBuffer = d3d12Buffer;
     transitionResource(d3d12Buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     holdBatchResourceOnce(d3d12Buffer->getResource(),
       m_trackedIBResourceHeld,

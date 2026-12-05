@@ -10777,7 +10777,7 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
         return false;
       }
       if (motion.positionRegister != 0 || motion.previousRegister != 3 || motion.usedSlots != 3 || motion.usesResources
-       || motion.srvSlots != 2 || motion.srvOffset != 2) {
+       || motion.srvSlots != 2 || motion.srvOffset != 2 || motion.inputMask != 1 || motion.inputOffset != 2) {
         char text[160];
         std::snprintf(text, sizeof(text), "unexpected motion shader: position o%u, previous o%u, slots 0x%x, resources 0x%x + %u",
           motion.positionRegister, motion.previousRegister, motion.usedSlots, motion.srvSlots, motion.srvOffset);
@@ -10787,12 +10787,15 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
       ComPtr<ID3D11VertexShader> vs;
       ComPtr<ID3D11PixelShader> ps;
       ComPtr<ID3D11InputLayout> layout;
+      // Last frame's positions from a buffer of their own (slot 1), as
+      // vertices the CPU moves.
       const D3D11_INPUT_ELEMENT_DESC elements[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "DXUP_PREVIN", 0, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
       };
       if (FAILED(m_device->CreateVertexShader(motion.code.data(), motion.code.size(), nullptr, vs.GetAddressOf()))
        || FAILED(m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps.GetAddressOf()))
-       || FAILED(m_device->CreateInputLayout(elements, 1, motion.code.data(), motion.code.size(), layout.GetAddressOf()))) {
+       || FAILED(m_device->CreateInputLayout(elements, 2, motion.code.data(), motion.code.size(), layout.GetAddressOf()))) {
         error = "creating the motion vertex shader failed";
         return false;
       }
@@ -10824,6 +10827,9 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
         object[frame].tint[3] = 0.75f;
       }
       const float points[4][3] = { { -0.6f, -0.5f, 0.0f }, { 0.4f, -0.3f, 0.2f }, { -0.2f, 0.5f, -0.1f }, { 0.6f, 0.3f, 0.1f } };
+      // Where the CPU had the vertices the frame before.
+      const float pointsBefore[4][3] = { { -0.62f, -0.47f, 0.01f }, { 0.43f, -0.33f, 0.18f }, { -0.18f, 0.52f, -0.12f },
+                                         { 0.57f, 0.31f, 0.13f } };
       // Bone offsets read from a buffer (as skinned meshes read their bones).
       float bones[2][4][4] = {};
       for (int frame = 0; frame < 2; frame++) {
@@ -10836,9 +10842,10 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
       // The shader's maths on the CPU.
       auto transform = [&](int frame, uint32_t id, float clip[4]) {
         const float* m = object[frame].world;
+        const float* vertex = frame ? pointsBefore[id] : points[id];
         float w[4];
         for (int j = 0; j < 4; j++)
-          w[j] = points[id][0] * m[j] + points[id][1] * m[4 + j] + points[id][2] * m[8 + j] + m[12 + j];
+          w[j] = vertex[0] * m[j] + vertex[1] * m[4 + j] + vertex[2] * m[8 + j] + m[12 + j];
         w[0] += object[frame].offsets[id & 3][0];
         w[1] += object[frame].offsets[id & 3][1];
         for (int j = 0; j < 3; j++)
@@ -10881,12 +10888,14 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
           return false;
         }
       }
-      ComPtr<ID3D11Buffer> vb, cameraCb[2], objectCb[2];
+      ComPtr<ID3D11Buffer> vb, vbBefore, cameraCb[2], objectCb[2];
       D3D11_BUFFER_DESC desc = {};
       desc.ByteWidth = sizeof(points);
       desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
       D3D11_SUBRESOURCE_DATA data = { points };
       bool ok = SUCCEEDED(m_device->CreateBuffer(&desc, &data, vb.GetAddressOf()));
+      data.pSysMem = pointsBefore;
+      ok = ok && SUCCEEDED(m_device->CreateBuffer(&desc, &data, vbBefore.GetAddressOf()));
       desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
       for (int frame = 0; frame < 2 && ok; frame++) {
         desc.ByteWidth = sizeof(Camera);
@@ -10926,6 +10935,7 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
       m_context->IASetInputLayout(layout.Get());
       const UINT stride = 12, offset = 0;
       m_context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
+      m_context->IASetVertexBuffers(1, 1, vbBefore.GetAddressOf(), &stride, &offset);
       m_context->VSSetShader(vs.Get(), nullptr, 0);
       m_context->PSSetShader(ps.Get(), nullptr, 0);
       // This frame's constants (index 0) in their slots, last frame's (1) where
