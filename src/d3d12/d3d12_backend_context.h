@@ -382,6 +382,12 @@ namespace dxup::d3d12 {
     // copied in, the result (in a texture of DXUP's that allows UAVs) copied
     // back; request.color and output are filled in here.
     bool runInjectedUpscaler(D3D12BackendImage* sceneColor, UpscaleRequest request);
+    // In place of a game's pixel shader TAA pass: the upscaler into a texture
+    // of DXUP's (render targets need not allow UAVs), copied into the pass's
+    // render target and into copies[] (other targets it writes, same size and
+    // format family). False: nothing recorded, the game's draw runs.
+    bool runDrawUpscaler(UpscaleRequest request, D3D12BackendImage* target, D3D12BackendImage* const* copies,
+                         size_t copyCount);
     // d3d11.upscalerQuality: the injected upscaler at Present instead. At the
     // insertion point the scene depth is copied and the request (camera,
     // jitter) kept; presentInjectedUpscale then scales the application's
@@ -1467,6 +1473,7 @@ namespace dxup::d3d12 {
     Rc<IBackendImage>           m_injectCalibrationColor;
     D3D12BackendImage* shaderReadableDepth(D3D12BackendImage* depth);
     Rc<IBackendImage>           m_injectOutput;
+    Rc<IBackendImage>           m_drawUpscaleOutput;   // runDrawUpscaler
     // deferInjectedUpscale / presentInjectedUpscale.
     Rc<IBackendImage>           m_presentDepth;
     Rc<IBackendImage>           m_presentInput;

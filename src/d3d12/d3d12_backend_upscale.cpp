@@ -1705,6 +1705,58 @@ namespace dxup::d3d12 {
       m_cmdList->SOSetTargets(0, m_soBufferCount, m_soViews);
   }
 
+  bool D3D12BackendContext::runDrawUpscaler(UpscaleRequest request, D3D12BackendImage* target,
+                                            D3D12BackendImage* const* copies, size_t copyCount) {
+    ContextLock ctxLock(*this);
+    if (m_deviceRemoved || !target)
+      return false;
+    const ImageDesc& targetDesc = target->getDesc();
+    if (targetDesc.sampleCount > 1 || targetDesc.mipLevels > 1 || targetDesc.arraySize > 1)
+      return false;
+    D3D12BackendImage* output = target;
+    if ((targetDesc.bindFlags & BindFlags::UnorderedAccess) == BindFlags::None || isSrgbFormat(targetDesc.format)
+     || typedUnorm(targetDesc.format) != targetDesc.format) {
+      // A typed format UAVs write (sRGB as its UNORM bits); 8-bit ones
+      // castable for the copy into a target of the sRGB kind.
+      DXGI_FORMAT typed = typedUnorm(targetDesc.format);
+      if (typed == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        typed = DXGI_FORMAT_R8G8B8A8_UNORM;
+      else if (typed == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+        typed = DXGI_FORMAT_B8G8R8A8_UNORM;
+      const ImageDesc* have = m_drawUpscaleOutput ? &m_drawUpscaleOutput->getDesc() : nullptr;
+      if (!have || have->width != targetDesc.width || have->height != targetDesc.height || have->format != typed) {
+        if (m_drawUpscaleOutput)
+          synchronize();
+        ImageDesc desc = {};
+        desc.type = ImageType::Tex2D;
+        desc.width = targetDesc.width;
+        desc.height = targetDesc.height;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.arraySize = 1;
+        desc.format = typed;
+        desc.sampleCount = 1;
+        desc.bindFlags = BindFlags::ShaderResource | BindFlags::UnorderedAccess;
+        if (isEightBitFamily(typed))
+          desc.miscFlags = kResourceMiscCastable;
+        m_drawUpscaleOutput = m_device->createImage(desc);
+      }
+      if (!m_drawUpscaleOutput)
+        return false;
+      output = static_cast<D3D12BackendImage*>(m_drawUpscaleOutput.get());
+    }
+    request.output = output;
+    if (!runUpscaler(request))
+      return false;
+    if (output != target)
+      copyImage(target, ImageSubresource{}, output, ImageSubresource{});
+    for (size_t i = 0; i < copyCount; i++) {
+      if (copies[i] && copies[i] != target)
+        copyImage(copies[i], ImageSubresource{}, output, ImageSubresource{});
+    }
+    return true;
+  }
+
   bool D3D12BackendContext::runUpscaler(const UpscaleRequest& request) {
     ContextLock ctxLock(*this);
     if (m_deviceRemoved || request.kind == upscale::Kind::Off || !m_upscalerFactory)

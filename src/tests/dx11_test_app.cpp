@@ -11492,7 +11492,14 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       }
       const bool known = runChildWithConfig("d3d11.upscaler = dxup\n", "--pstaa-child known", error);
       DeleteFileA((dir + "dxup_upscaler_inject.txt").c_str());
-      return known;
+      if (!known)
+        return false;
+      // A pass that reads the depth too: DXUP's upscaler replaces it (the
+      // profile it finds is not kept for later tests).
+      DeleteFileA((dir + "dxup_upscaler_auto.txt").c_str());
+      const bool replaced = runChildWithConfig("d3d11.upscaler = dxup\n", "--pstaa-child replace", error);
+      DeleteFileA((dir + "dxup_upscaler_auto.txt").c_str());
+      return replaced;
     }
 
     // The same with 4096 camera-fixed segments more, all drawn through one
@@ -26684,7 +26691,9 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
   // See testUpscalerPixelShaderTaa: 900 frames of a turning triangle field,
   // a velocity target, and a TAA pass in a pixel shader that blends the scene
   // with its history (two textures in turn) into the next history.
-  int runPixelShaderTaaChild(bool cameraKnown) {
+  // replaceable: the pass reads the scene's depth too, the velocity is the
+  // real motion and the scene is jittered: DXUP's upscaler takes its place.
+  int runPixelShaderTaaChild(bool cameraKnown, bool replaceable) {
     constexpr UINT size = 256;
     WNDCLASSA windowClass = {};
     windowClass.lpfnWndProc = DefWindowProcA;
@@ -26713,7 +26722,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
           D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
       return 4;
     static const char* kSceneVs = R"(
-cbuffer Camera : register(b0) { float angle; float3 pad; };
+cbuffer Camera : register(b0) { float angle; float realVelocity; float2 pad; };
 struct Out { float4 position : SV_Position; float2 velocity : TEXCOORD0; float3 color : COLOR0; };
 Out main(uint id : SV_VertexID) {
   const uint tri = id / 3, corner = id % 3;
@@ -26721,9 +26730,13 @@ Out main(uint id : SV_VertexID) {
   const float2 offsets[3] = { float2(0.0f, 0.09f), float2(0.08f, -0.06f), float2(-0.08f, -0.06f) };
   float2 p = centre + offsets[corner];
   const float c = cos(angle), s = sin(angle);
+  const float cp = cos(angle - 0.01f), sp = sin(angle - 0.01f);
+  const float2 now = float2(p.x * c - p.y * s, p.x * s + p.y * c);
+  const float2 before = float2(p.x * cp - p.y * sp, p.x * sp + p.y * cp);
   Out o;
-  o.position = float4(p.x * c - p.y * s, p.x * s + p.y * c, 0.5f, 1.0f);
-  o.velocity = float2(0.01f, 0.0f);
+  o.position = float4(now, 0.5f, 1.0f);
+  // UV, current minus previous (or a constant that is no real motion).
+  o.velocity = realVelocity > 0.5f ? (now - before) * float2(0.5f, -0.5f) : float2(0.01f, 0.0f);
   o.color = float3(frac(centre.x * 3.1f + 0.5f), frac(centre.y * 2.7f + 0.5f), 0.6f);
   return o;
 }
@@ -26742,11 +26755,12 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 Texture2D<float4> scene : register(t0);
 Texture2D<float2> velocity : register(t1);
 Texture2D<float4> history : register(t2);
+Texture2D<float> sceneDepth : register(t3);
 cbuffer Taa : register(b0) { float2 jitter; float2 pad; };
 float4 main(float4 position : SV_Position) : SV_Target {
   const int2 p = int2(position.xy);
   const float2 v = velocity.Load(int3(p, 0));
-  const float4 current = scene.Load(int3(p, 0));
+  const float4 current = scene.Load(int3(p, 0)) + 0.0f * sceneDepth.Load(int3(p, 0));
   const float4 past = history.Load(int3(clamp(p - int2(v * 256.0f), 0, 255), 0));
   return lerp(past, current, 0.1f + 0.0f * jitter.x);
 }
@@ -26788,10 +26802,20 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
        || FAILED(device->CreateShaderResourceView(textures[i].Get(), nullptr, srvs[i].GetAddressOf())))
         return 6;
     }
-    D3D11_TEXTURE2D_DESC depthDesc = { size, size, 1, 1, DXGI_FORMAT_D32_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT,
-      D3D11_BIND_DEPTH_STENCIL, 0, 0 };
+    // (Readable by the TAA pass when replaceable.)
+    D3D11_TEXTURE2D_DESC depthDesc = { size, size, 1, 1, replaceable ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_D32_FLOAT,
+      { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL | (replaceable ? D3D11_BIND_SHADER_RESOURCE : 0u), 0, 0 };
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
+    dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC depthSrvDesc = {};
+    depthSrvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    depthSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    depthSrvDesc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> depthSrv;
     if (FAILED(device->CreateTexture2D(&depthDesc, nullptr, depth.GetAddressOf()))
-     || FAILED(device->CreateDepthStencilView(depth.Get(), nullptr, dsv.GetAddressOf()))
+     || FAILED(device->CreateDepthStencilView(depth.Get(), &dsvDesc, dsv.GetAddressOf()))
+     || (replaceable && FAILED(device->CreateShaderResourceView(depth.Get(), &depthSrvDesc, depthSrv.GetAddressOf())))
      || FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))
      || FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, backRtv.GetAddressOf())))
       return 7;
@@ -26806,7 +26830,8 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     char blockName[64];
     std::snprintf(blockName, sizeof(blockName), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
     dxup::LiveBlock* block = nullptr;
-    uint32_t ownFrames = 0, mode = 0;
+    uint32_t ownFrames = 0, mode = 0, replacedFrames = 0;
+    int lastWritten = 2;
     for (uint32_t frame = 0; frame < 900; frame++) {
       if (!block) {
         if (HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, blockName))
@@ -26817,9 +26842,11 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
         if (mode == uint32_t(dxup::UpscalerMode::LookingForScene) || mode == uint32_t(dxup::UpscalerMode::MeasuringCamera)
          || mode == uint32_t(dxup::UpscalerMode::Own))
           ownFrames++;
+        if (mode == uint32_t(dxup::UpscalerMode::GameTaa))
+          replacedFrames++;
       }
       D3D11_MAPPED_SUBRESOURCE mapped = {};
-      const float angle[4] = { 0.01f * float(frame), 0, 0, 0 };
+      const float angle[4] = { 0.01f * float(frame), replaceable ? 1.0f : 0.0f, 0, 0 };
       context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
       std::memcpy(mapped.pData, angle, sizeof(angle));
       context->Unmap(camera.Get(), 0);
@@ -26833,7 +26860,13 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
       context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
       ID3D11RenderTargetView* sceneTargets[2] = { rtvs[0].Get(), rtvs[1].Get() };
       context->OMSetRenderTargets(2, sceneTargets, dsv.Get());
-      context->RSSetViewports(1, &viewport);
+      // (Replaceable: the scene jittered as the constants say, in pixels.)
+      D3D11_VIEWPORT sceneViewport = viewport;
+      if (replaceable) {
+        sceneViewport.TopLeftX += jitter[0];
+        sceneViewport.TopLeftY += jitter[1];
+      }
+      context->RSSetViewports(1, &sceneViewport);
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       context->VSSetShader(sceneVs.Get(), nullptr, 0);
       context->PSSetShader(scenePs.Get(), nullptr, 0);
@@ -26844,13 +26877,16 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
       // the other history.
       const int read = 2 + int(frame & 1), write = 2 + int((frame + 1) & 1);
       context->OMSetRenderTargets(1, rtvs[write].GetAddressOf(), nullptr);
+      context->RSSetViewports(1, &viewport);
       context->VSSetShader(fullscreenVs.Get(), nullptr, 0);
       context->PSSetShader(taaPs.Get(), nullptr, 0);
-      ID3D11ShaderResourceView* inputs[3] = { srvs[0].Get(), srvs[1].Get(), srvs[read].Get() };
-      context->PSSetShaderResources(0, 3, inputs);
+      ID3D11ShaderResourceView* inputs[4] = { srvs[0].Get(), srvs[1].Get(), srvs[read].Get(), depthSrv.Get() };
+      context->PSSetShaderResources(0, 4, inputs);
       context->PSSetConstantBuffers(0, 1, taa.GetAddressOf());
       context->Draw(3, 0);
-      context->PSSetShaderResources(0, 3, none);
+      ID3D11ShaderResourceView* noInputs[4] = {};
+      context->PSSetShaderResources(0, 4, noInputs);
+      lastWritten = write;
       // The history onto the back buffer.
       context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
       context->PSSetShader(copyPs.Get(), nullptr, 0);
@@ -26859,14 +26895,51 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
       context->PSSetShaderResources(0, 1, none);
       swapChain->Present(0, 0);
     }
+    // The last TAA output: how much of it shows triangles (the clear color
+    // elsewhere), to tell a picture from a black or broken one.
+    uint32_t covered = 0, broken = 0;
+    {
+      D3D11_TEXTURE2D_DESC stagingDesc = { size, size, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_STAGING,
+        0, D3D11_CPU_ACCESS_READ, 0 };
+      ComPtr<ID3D11Texture2D> staging;
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (SUCCEEDED(device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()))) {
+        context->CopyResource(staging.Get(), textures[lastWritten].Get());
+        if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+          auto halfToFloat = [](uint16_t h) {
+            const uint32_t exponent = (h >> 10) & 0x1F, mantissa = h & 0x3FF;
+            const float value = exponent ? std::ldexp(float(mantissa + 1024), int(exponent) - 25)
+                                         : std::ldexp(float(mantissa), -24);
+            return (h & 0x8000) ? -value : value;
+          };
+          for (UINT y = 0; y < size; y++) {
+            const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+            for (UINT x = 0; x < size; x++) {
+              const float r = halfToFloat(row[x * 4]), b = halfToFloat(row[x * 4 + 2]);
+              if (!std::isfinite(r) || !std::isfinite(b) || r < 0.0f || r > 2.0f)
+                broken++;
+              else if (std::fabs(b - 0.15f) > 0.05f || std::fabs(r - 0.1f) > 0.05f)
+                covered++;
+            }
+          }
+          context->Unmap(staging.Get(), 0);
+        }
+      }
+    }
     swapChain.Reset();
     context->ClearState();
     context->Flush();
     DestroyWindow(window);
-    std::printf("pixel shader TAA: %s, DXUP's own TAA in %u frames, at the end mode %u\n",
-      cameraKnown ? "camera known" : "new game", ownFrames, mode);
+    std::printf("pixel shader TAA: %s, DXUP's own TAA in %u frames, replaced in %u, at the end mode %u, "
+      "%.1f %% covered, %u broken pixels\n", replaceable ? "replaceable" : cameraKnown ? "camera known" : "new game",
+      ownFrames, replacedFrames, mode, 100.0 * covered / (size * size), broken);
     if (!block)
       return 40;
+    if (broken || covered < size * size / 50)
+      return 43;
+    // Replaceable: DXUP's upscaler in the pass's place at the end.
+    if (replaceable)
+      return mode == uint32_t(dxup::UpscalerMode::GameTaa) && !ownFrames && replacedFrames >= 100 ? 0 : 44;
     // The game's pass seen and kept, DXUP's own off (with a camera known from
     // before it may run until the pass is seen).
     if (mode != uint32_t(dxup::UpscalerMode::GameTaaKept))
@@ -29858,7 +29931,8 @@ int main(int argc, char** argv) {
   if (argc > 3 && std::strcmp(argv[1], "--upscaler-image-child") == 0)
     return runUpscalerImageChild(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
   if (argc > 1 && std::strcmp(argv[1], "--pstaa-child") == 0)
-    return runPixelShaderTaaChild(argc > 2 && std::strcmp(argv[2], "known") == 0);
+    return runPixelShaderTaaChild(argc > 2 && std::strcmp(argv[2], "known") == 0,
+      argc > 2 && std::strcmp(argv[2], "replace") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-motion-child") == 0)
     return runUpscalerMotionChild(argc > 2 && std::strcmp(argv[2], "stress") == 0, argc > 2 && std::strcmp(argv[2], "msaa") == 0,
       argc > 2 && (std::strcmp(argv[2], "deferred") == 0 || std::strcmp(argv[2], "deferred_all") == 0),

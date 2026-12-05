@@ -1425,10 +1425,13 @@ namespace dxup {
       rebindGraphicsDrawState();
       // Full-screen passes: a TAA pass of the game's in a pixel shader?
       if (VertexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto) {
-        if (m_isDeferred)
+        if (m_isDeferred) {
           recordInjectTaaUses(VertexCount);
-        else
+        } else {
           observeAutoTaaDraw();
+          if (drawUpscaler(false, VertexCount, StartVertexLocation, 0))
+            return;
+        }
       }
       m_backendCtx->draw(VertexCount, 1, StartVertexLocation, 0);
     }
@@ -1446,10 +1449,13 @@ namespace dxup {
       flushPendingBufferUpdates();
       rebindGraphicsDrawState();
       if (IndexCount <= 6 && upscalerNow() && m_overrides.upscalerAuto) {
-        if (m_isDeferred)
+        if (m_isDeferred) {
           recordInjectTaaUses(IndexCount);
-        else
+        } else {
           observeAutoTaaDraw();
+          if (drawUpscaler(true, IndexCount, StartIndexLocation, BaseVertexLocation))
+            return;
+        }
       }
       m_backendCtx->drawIndexed(IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
     }
@@ -1681,11 +1687,17 @@ namespace dxup {
     void observeAutoTaaDraw() {
       if (!m_autoTaa)
         m_autoTaa = std::make_unique<AutoTaa>();
-      if (m_autoTaa->state() != AutoTaa::State::Searching || m_autoTaa->sawDrawTaa())
-        return;
       auto* ps = static_cast<D3D11PixelShader*>(m_state.ps.shader);
       IBackendShader* shader = ps ? ps->GetBackendShader() : nullptr;
       if (!shader || !m_state.om.renderTargets[0])
+        return;
+      if (m_autoTaa->state() != AutoTaa::State::Searching) {
+        // A pixel shader pass found: its constants while they are read.
+        if (m_autoTaa->wantsSnapshot(shader->getBytecodeHash()))
+          snapshotAutoTaaConstants(m_state.ps);
+        return;
+      }
+      if (m_autoTaa->sawDrawTaa())
         return;
       AutoTaa::TextureUse srvs[16];
       AutoTaa::TextureUse rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
@@ -1783,13 +1795,22 @@ namespace dxup {
         }
         m_autoTaa->observeDispatch(hash, srvs, srvCount, uavs, uavCount);
       } else if (m_autoTaa->wantsSnapshot(hash)) {
+        snapshotAutoTaaConstants(m_state.cs);
+      }
+    }
+
+    // The TAA pass's constant buffers as the worker sees them, for the
+    // analysis (jitter, view size, ClipToPrevClip).
+    template<typename Stage>   // ShaderStageState, declared further down
+    void snapshotAutoTaaConstants(const Stage& stage) {
+      {
         struct Range { d3d12::D3D12BackendBuffer* buffer; UINT offset, size; };
         std::vector<Range> ranges(D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT_MAX);
-        const UINT cbEnd = (std::min)(m_state.cs.cbSlotEnd, UINT(D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT_MAX));
+        const UINT cbEnd = (std::min)(stage.cbSlotEnd, UINT(D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT_MAX));
         for (UINT slot = 0; slot < cbEnd; slot++) {
-          ID3D11Buffer* buffer = m_state.cs.constantBuffers[slot];
+          ID3D11Buffer* buffer = stage.constantBuffers[slot];
           ranges[slot] = { buffer ? static_cast<d3d12::D3D12BackendBuffer*>(getBackendBuffer(buffer)) : nullptr,
-                           m_state.cs.constantBufferFirst[slot] * 16, m_state.cs.constantBufferCount[slot] * 16 };
+                           stage.constantBufferFirst[slot] * 16, stage.constantBufferCount[slot] * 16 };
         }
         auto sink = m_autoTaa->sink();
         const uint64_t frame = m_autoTaa->frameIndex();
@@ -1868,7 +1889,7 @@ namespace dxup {
         if (upscalerNow()) {
           if (m_gameTaaReplaced)
             mode = UpscalerMode::GameTaa;
-          else if (!m_injectTaa && m_autoTaa && m_autoTaa->sawDrawTaa())
+          else if (!m_injectTaa && m_autoTaa && (m_autoTaa->sawDrawTaa() || m_autoTaa->state() == AutoTaa::State::Failed))
             mode = UpscalerMode::GameTaaKept;
           else if (m_injectTaa)
             mode = m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling() ? UpscalerMode::Own
@@ -2965,6 +2986,199 @@ namespace dxup {
       return nullptr;
     }
 
+    // A texture view's image (2D textures only) and its view format.
+    d3d12::D3D12BackendImage* taaImage(ID3D11View* view, DXGI_FORMAT* format) {
+      if (!view)
+        return nullptr;
+      ComPtr<ID3D11Resource> resource;
+      view->GetResource(resource.GetAddressOf());
+      D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      if (resource)
+        resource->GetType(&dim);
+      if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return nullptr;
+      if (format) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+        static_cast<ID3D11ShaderResourceView*>(view)->GetDesc(&desc);
+        *format = desc.Format;
+      }
+      return static_cast<d3d12::D3D12BackendImage*>(getBackendImage(resource.Get()));
+    }
+
+    // The upscaler's inputs from a TAA pass's bound textures and constants
+    // (its compute or pixel shader stage), all but the output.
+    template<typename Stage>
+    void fillTaaRequest(const Stage& stage, const UpscaleProfile& profile, uint32_t velocityMode,
+                        uint32_t velocityCandidate, d3d12::UpscaleRequest& request) {
+      // Constants inside the buffer bound there only.
+      auto constant = [&](UINT slot, UINT offset) {
+        d3d12::UpscaleRequest::Constant result;
+        ID3D11Buffer* buffer = slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ? stage.constantBuffers[slot] : nullptr;
+        if (buffer) {
+          D3D11_BUFFER_DESC desc = {};
+          buffer->GetDesc(&desc);
+          const uint64_t at = uint64_t(stage.constantBufferFirst[slot]) * 16 + offset;
+          if (at + 16 <= desc.ByteWidth) {
+            result.buffer = static_cast<d3d12::D3D12BackendBuffer*>(getBackendBuffer(buffer));
+            result.offset = UINT(at);
+          }
+        }
+        return result;
+      };
+      auto srv = [&](UINT slot) -> ID3D11View* {
+        return slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? stage.srvs[slot] : nullptr;
+      };
+      request.kind = static_cast<upscale::Kind>(upscalerNow());
+      request.color = taaImage(srv(profile.colorSlot), nullptr);
+      request.depth = taaImage(srv(profile.depthSlot), &request.depthFormat);
+      request.velocity = taaImage(srv(profile.velocitySlot), &request.velocityFormat);
+      if (!profile.viewSizeFromTexture)
+        request.viewSize = constant(profile.paramsBuffer, profile.viewSizeOffset);
+      request.jitter = constant(profile.jitterBuffer != ~0u ? profile.jitterBuffer : profile.paramsBuffer,
+        profile.jitterOffset);
+      request.clipToPrevClip = constant(profile.viewBuffer, profile.clipToPrevClipOffset);
+      request.jitterScale[0] = m_overrides.upscalerJitterScale[0] * profile.jitterScale[0];
+      request.jitterScale[1] = m_overrides.upscalerJitterScale[1] * profile.jitterScale[1];
+      request.sharpness = liveFloat(LiveSetting::UpscalerSharpness, m_overrides.upscalerSharpness);
+      request.velocityMode = velocityMode;
+      request.velocityCandidate = velocityCandidate;
+      // The game's own: HDR by the color's format, the depth's direction by
+      // what the game clears it to (0 inverted; unknown: inverted, as Unreal
+      // Engine 4 makes it).
+      if (ID3D11View* colorView = srv(profile.colorSlot)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC colorDesc = {};
+        static_cast<ID3D11ShaderResourceView*>(colorView)->GetDesc(&colorDesc);
+        request.hdr = colorDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || colorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT
+                   || colorDesc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+      }
+      if (ID3D11View* depthView = srv(profile.depthSlot)) {
+        ComPtr<ID3D11Resource> depthResource;
+        depthView->GetResource(depthResource.GetAddressOf());
+        auto cleared = m_depthClears.find(depthResource.Get());
+        if (cleared != m_depthClears.end())
+          request.depthInverted = cleared->second < 0.5f;
+      }
+      request.depthInfinite = request.depthInverted;
+    }
+
+    // While the pass's float velocity is measured: the game's pass runs, its
+    // color and velocity are compared on the worker.
+    template<typename Stage>
+    void calibrateTaaVelocity(const Stage& stage, const UpscaleProfile& profile, const d3d12::UpscaleRequest& request) {
+      DXGI_FORMAT colorFormat = DXGI_FORMAT_UNKNOWN;
+      taaImage(profile.colorSlot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? stage.srvs[profile.colorSlot] : nullptr,
+        &colorFormat);
+      if (!request.color || !request.velocity || colorFormat == DXGI_FORMAT_UNKNOWN)
+        return;
+      auto calibration = m_autoTaa->calibration();
+      m_backendCtx->executeOnBackend([request, colorFormat, calibration](IBackendContext* backend) {
+        auto* context = static_cast<d3d12::D3D12BackendContext*>(backend);
+        float viewSize[2] = { float(request.color->getDesc().width), float(request.color->getDesc().height) };
+        if (request.viewSize.buffer) {
+          const auto* data = static_cast<const uint8_t*>(request.viewSize.buffer->getPersistentMappedData());
+          const BufferDesc& desc = request.viewSize.buffer->getDesc();
+          const uint64_t size = desc.dataSize ? desc.dataSize : desc.size;
+          if (!data || request.viewSize.offset + sizeof(viewSize) > size)
+            return;
+          std::memcpy(viewSize, data + request.viewSize.offset, sizeof(viewSize));
+        }
+        context->calibrateVelocity(request.color, colorFormat, request.velocity, request.velocityFormat,
+          (std::min)(viewSize[0], float(request.color->getDesc().width)),
+          (std::min)(viewSize[1], float(request.color->getDesc().height)), calibration);
+      });
+    }
+
+    static UpscaleProfile upscaleProfileOf(const AutoTaa::Profile& p) {
+      UpscaleProfile found = { p.shaderHash, p.colorSlot, p.depthSlot, p.velocitySlot, p.outputSlot,
+                               p.viewSizeBuffer, p.viewSizeOffset, p.jitterOffset, p.clipBuffer, p.clipOffset };
+      found.jitterBuffer = p.jitterBuffer;
+      found.jitterScale[0] = p.jitterScale[0];
+      found.jitterScale[1] = p.jitterScale[1];
+      found.viewSizeFromTexture = p.viewSizeFromTexture;
+      return found;
+    }
+
+    // d3d11.upscalerAuto found a pixel shader TAA pass: the upscaler instead
+    // of the full-screen draw, its result in the pass's render target (and
+    // in other targets of the same size and kind it writes, such as a copy
+    // of the history). The worker draws the game's pass when it cannot.
+    bool drawUpscaler(bool indexed, UINT count, UINT first, INT baseVertex) {
+      if (!m_autoTaa || m_isDeferred)
+        return false;
+      auto* ps = static_cast<D3D11PixelShader*>(m_state.ps.shader);
+      IBackendShader* shader = ps ? ps->GetBackendShader() : nullptr;
+      const uint64_t hash = shader ? shader->getBytecodeHash() : 0;
+      if (!hash)
+        return false;
+      const bool calibrating = m_autoTaa->state() == AutoTaa::State::Calibrating
+        && m_autoTaa->candidateProfile().draw && m_autoTaa->candidateProfile().shaderHash == hash;
+      const AutoTaa::Profile* found = m_autoTaa->profile();
+      if (!calibrating && !(found && found->draw && found->shaderHash == hash))
+        return false;
+      const AutoTaa::Profile& p = calibrating ? m_autoTaa->candidateProfile() : *found;
+      m_autoTaa->noteProfileUsed();
+      const UpscaleProfile profile = upscaleProfileOf(p);
+      d3d12::UpscaleRequest request;
+      fillTaaRequest(m_state.ps, profile, p.velocityMode, p.velocityCandidate, request);
+      if (calibrating) {
+        calibrateTaaVelocity(m_state.ps, profile, request);
+        return false;
+      }
+      auto* rtv = p.outputSlot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT
+        ? static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[p.outputSlot]) : nullptr;
+      ID3D11Resource* outputResource = rtv ? rtv->GetResourceRaw() : nullptr;
+      auto* output = outputResource ? static_cast<d3d12::D3D12BackendImage*>(getBackendImage(outputResource)) : nullptr;
+      if (!request.color || !request.depth || !request.velocity || !output
+       || (!profile.viewSizeFromTexture && !request.viewSize.buffer) || !request.jitter.buffer
+       || (p.velocityMode == 0 && !request.clipToPrevClip.buffer))
+        return false;
+      // The other targets of the output's size and format family.
+      std::array<d3d12::D3D12BackendImage*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> copies = {};
+      size_t copyCount = 0;
+      const ImageDesc& outputDesc = output->getDesc();
+      for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+        auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[i]);
+        auto* image = view && i != p.outputSlot ? static_cast<d3d12::D3D12BackendImage*>(getBackendImage(view->GetResourceRaw())) : nullptr;
+        if (image && image != output && image->getDesc().width == outputDesc.width && image->getDesc().height == outputDesc.height
+         && image->getDesc().sampleCount == 1 && sameFormatFamily(image->getDesc().format, outputDesc.format))
+          copies[copyCount++] = image;
+      }
+      readForcedMsaa(outputResource);
+      m_backendCtx->executeOnBackend([request, output, copies, copyCount, indexed, count, first, baseVertex](IBackendContext* backend) {
+        auto* context = static_cast<d3d12::D3D12BackendContext*>(backend);
+        if (context->runDrawUpscaler(request, output, copies.data(), copyCount))
+          return;
+        if (indexed)
+          context->drawIndexed(count, 1, first, baseVertex, 0);
+        else
+          context->draw(count, 1, first, 0);
+      });
+      writeForcedMsaaImage(outputResource, true);
+      m_gameTaaReplaced = true;
+      return true;
+    }
+
+    // Formats of one typeless group (copies between them keep the bits).
+    static bool sameFormatFamily(DXGI_FORMAT a, DXGI_FORMAT b) {
+      auto family = [](DXGI_FORMAT f) {
+        switch (f) {
+          case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+          case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+          case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+          case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+          case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+            return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+          default:
+            return f;
+        }
+      };
+      return family(a) == family(b);
+    }
+
     // Records the upscaler in place of the dispatch when the bound compute
     // shader is a known TAA pass. The worker runs the game's dispatch
     // instead when the upscaler cannot run.
@@ -2982,114 +3196,23 @@ namespace dxup {
         && m_autoTaa->candidateProfile().shaderHash == hash;
       if (!profile && m_autoTaa && (calibrating || (m_autoTaa->profile() && m_autoTaa->profile()->shaderHash == hash))) {
         const AutoTaa::Profile& p = calibrating ? m_autoTaa->candidateProfile() : *m_autoTaa->profile();
+        if (p.draw)
+          return false;
         velocityMode = p.velocityMode;
         velocityCandidate = p.velocityCandidate;
-        found = { p.shaderHash, p.colorSlot, p.depthSlot, p.velocitySlot, p.outputSlot,
-                  p.viewSizeBuffer, p.viewSizeOffset, p.jitterOffset, p.clipBuffer, p.clipOffset };
-        found.jitterBuffer = p.jitterBuffer;
-        found.jitterScale[0] = p.jitterScale[0];
-        found.jitterScale[1] = p.jitterScale[1];
-        found.viewSizeFromTexture = p.viewSizeFromTexture;
+        found = upscaleProfileOf(p);
         profile = &found;
         m_autoTaa->noteProfileUsed();
       }
       if (!profile)
         return false;
 
-      auto image = [](ID3D11View* view, DXGI_FORMAT* format) -> d3d12::D3D12BackendImage* {
-        if (!view)
-          return nullptr;
-        ComPtr<ID3D11Resource> resource;
-        view->GetResource(resource.GetAddressOf());
-        D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-        if (resource)
-          resource->GetType(&dim);
-        if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
-          return nullptr;
-        if (format) {
-          D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
-          static_cast<ID3D11ShaderResourceView*>(view)->GetDesc(&desc);
-          *format = desc.Format;
-        }
-        return static_cast<d3d12::D3D12BackendImage*>(getBackendImage(resource.Get()));
-      };
-      // Constants inside the buffer bound there only.
-      auto constant = [this](UINT slot, UINT offset) {
-        d3d12::UpscaleRequest::Constant result;
-        ID3D11Buffer* buffer = slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ? m_state.cs.constantBuffers[slot] : nullptr;
-        if (buffer) {
-          D3D11_BUFFER_DESC desc = {};
-          buffer->GetDesc(&desc);
-          const uint64_t at = uint64_t(m_state.cs.constantBufferFirst[slot]) * 16 + offset;
-          if (at + 16 <= desc.ByteWidth) {
-            result.buffer = static_cast<d3d12::D3D12BackendBuffer*>(getBackendBuffer(buffer));
-            result.offset = UINT(at);
-          }
-        }
-        return result;
-      };
-      auto srv = [this](UINT slot) -> ID3D11View* {
-        return slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ? m_state.cs.srvs[slot] : nullptr;
-      };
-      auto uav = [this](UINT slot) -> ID3D11View* {
-        return slot < D3D11_1_UAV_SLOT_COUNT ? m_state.cs.uavs[slot] : nullptr;
-      };
-
       d3d12::UpscaleRequest request;
-      request.kind = static_cast<upscale::Kind>(upscalerNow());
-      request.color = image(srv(profile->colorSlot), nullptr);
-      request.depth = image(srv(profile->depthSlot), &request.depthFormat);
-      request.velocity = image(srv(profile->velocitySlot), &request.velocityFormat);
-      request.output = image(uav(profile->outputSlot), nullptr);
-      if (!profile->viewSizeFromTexture)
-        request.viewSize = constant(profile->paramsBuffer, profile->viewSizeOffset);
-      request.jitter = constant(profile->jitterBuffer != ~0u ? profile->jitterBuffer : profile->paramsBuffer,
-        profile->jitterOffset);
-      request.clipToPrevClip = constant(profile->viewBuffer, profile->clipToPrevClipOffset);
-      request.jitterScale[0] = m_overrides.upscalerJitterScale[0] * profile->jitterScale[0];
-      request.jitterScale[1] = m_overrides.upscalerJitterScale[1] * profile->jitterScale[1];
-      request.sharpness = liveFloat(LiveSetting::UpscalerSharpness, m_overrides.upscalerSharpness);
-      request.velocityMode = velocityMode;
-      request.velocityCandidate = velocityCandidate;
-      // The game's own: HDR by the color's format, the depth's direction by
-      // what the game clears it to (0 inverted; unknown: inverted, as Unreal
-      // Engine 4 makes it).
-      if (ID3D11View* colorView = srv(profile->colorSlot)) {
-        D3D11_SHADER_RESOURCE_VIEW_DESC colorDesc = {};
-        static_cast<ID3D11ShaderResourceView*>(colorView)->GetDesc(&colorDesc);
-        request.hdr = colorDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || colorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT
-                   || colorDesc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
-      }
-      if (ID3D11View* depthView = srv(profile->depthSlot)) {
-        ComPtr<ID3D11Resource> depthResource;
-        depthView->GetResource(depthResource.GetAddressOf());
-        auto cleared = m_depthClears.find(depthResource.Get());
-        if (cleared != m_depthClears.end())
-          request.depthInverted = cleared->second < 0.5f;
-      }
-      request.depthInfinite = request.depthInverted;
+      fillTaaRequest(m_state.cs, *profile, velocityMode, velocityCandidate, request);
+      ID3D11View* outputView = profile->outputSlot < D3D11_1_UAV_SLOT_COUNT ? m_state.cs.uavs[profile->outputSlot] : nullptr;
+      request.output = taaImage(outputView, nullptr);
       if (calibrating) {
-        // The game's pass runs; its color and velocity are measured.
-        DXGI_FORMAT colorFormat = DXGI_FORMAT_UNKNOWN;
-        image(srv(profile->colorSlot), &colorFormat);
-        if (!request.color || !request.velocity || colorFormat == DXGI_FORMAT_UNKNOWN)
-          return false;
-        auto calibration = m_autoTaa->calibration();
-        m_backendCtx->executeOnBackend([request, colorFormat, calibration](IBackendContext* backend) {
-          auto* context = static_cast<d3d12::D3D12BackendContext*>(backend);
-          float viewSize[2] = { float(request.color->getDesc().width), float(request.color->getDesc().height) };
-          if (request.viewSize.buffer) {
-            const auto* data = static_cast<const uint8_t*>(request.viewSize.buffer->getPersistentMappedData());
-            const BufferDesc& desc = request.viewSize.buffer->getDesc();
-            const uint64_t size = desc.dataSize ? desc.dataSize : desc.size;
-            if (!data || request.viewSize.offset + sizeof(viewSize) > size)
-              return;
-            std::memcpy(viewSize, data + request.viewSize.offset, sizeof(viewSize));
-          }
-          context->calibrateVelocity(request.color, colorFormat, request.velocity, request.velocityFormat,
-            (std::min)(viewSize[0], float(request.color->getDesc().width)),
-            (std::min)(viewSize[1], float(request.color->getDesc().height)), calibration);
-        });
+        calibrateTaaVelocity(m_state.cs, *profile, request);
         return false;
       }
       if (!request.color || !request.depth || !request.velocity || !request.output

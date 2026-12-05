@@ -141,8 +141,8 @@ namespace dxup {
         case UpscalerMode::MeasuringCamera: state = T(L"eigene Kantenglättung: messe die Kamera", L"own anti-aliasing: measuring the camera"); break;
         case UpscalerMode::Own:             state = T(L"eigene Kantenglättung", L"own anti-aliasing"); break;
         case UpscalerMode::LookingForTaa:   state = T(L"suche das TAA des Spiels", L"looking for the game's TAA"); break;
-        case UpscalerMode::GameTaaKept:     state = T(L"TAA des Spiels läuft (Pixel-Shader, noch nicht ersetzbar)",
-                                                      L"the game's TAA runs (pixel shader, not replaced yet)"); break;
+        case UpscalerMode::GameTaaKept:     state = T(L"TAA des Spiels läuft (nicht ersetzbar)",
+                                                      L"the game's TAA runs (cannot be replaced)"); break;
         default:                            return std::wstring();
       }
       std::wstring text = T(L"Upscaler: ", L"Upscaler: ");

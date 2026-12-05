@@ -6,7 +6,9 @@
 // The pass is the compute dispatch that reads back, in the next frame, a
 // texture it wrote (its history), together with a depth and a velocity
 // texture, and writes a color texture at least as large as its color input;
-// of several, the last in the frame (temporal SSR or AO run earlier). Over
+// of several, the last in the frame (temporal SSR or AO run earlier). A
+// full-screen draw whose pixel shader does the same (its render target the
+// history) is one too (Unity's and many engines' own TAA). Over
 // the following frames the context hands the pass's constant buffers over;
 // in them the jitter is the float pair that follows the Halton (2, 3)
 // sequence, the view size a constant integer pair of the color's aspect,
@@ -256,6 +258,9 @@ namespace dxup {
       // 0: Unreal Engine 4's encoded velocity; 1: float velocity read as
       // candidate velocityCandidate (d3d12::velocityCandidateScale).
       UINT     velocityMode = 0, velocityCandidate = 0;
+      // 1: a pixel shader pass (a full-screen draw); outputSlot is its
+      // render target, the slots and buffers are the pixel shader's.
+      UINT     draw = 0;
     };
 
     enum class State { Searching, Sampling, Analyzing, Calibrating, Found, Failed };
@@ -277,14 +282,16 @@ namespace dxup {
     bool sawTaa() const {
       return m_state != State::Searching || m_everCandidate || m_sawDrawTaa;
     }
-    // A pixel shader TAA pass showed (which DXUP does not replace yet).
+    // A pixel shader TAA pass showed that DXUP cannot replace (no depth
+    // input): the game's pass keeps running.
     bool sawDrawTaa() const { return m_sawDrawTaa; }
 
     // Full-screen draws while searching: a pixel shader that reads back, in
     // the next frame, the color target it wrote (its history) together with
     // a velocity texture is a TAA pass too (Unity's, some engines' own).
-    // DXUP does not replace those yet; seen in 10 frames, its own TAA stays
-    // off (two of them on top of each other only blur and shimmer).
+    // With a depth input it is a candidate as compute passes are; without
+    // one DXUP cannot replace it: seen in 10 frames, its own TAA stays off
+    // (two of them on top of each other only blur and shimmer).
     void observeDraw(uint64_t hash, const TextureUse* srvs, size_t srvCount, const TextureUse* rtvs, size_t rtvCount) {
       if (m_state != State::Searching || !hash || !rtvCount || m_sawDrawTaa)
         return;
@@ -296,16 +303,25 @@ namespace dxup {
       auto previous = m_drawWrittenBefore.find(hash);
       if (previous == m_drawWrittenBefore.end())
         return;
-      bool history = false, velocity = false;
+      const TextureUse* history = nullptr;
+      bool velocity = false;
       for (size_t i = 0; i < srvCount; i++) {
         // The history: as large as a target it writes (not a 1x1 exposure).
-        if (previous->second.count(srvs[i].resource) && isColorFormat(srvs[i].viewFormat)
+        if (!history && previous->second.count(srvs[i].resource) && isColorFormat(srvs[i].viewFormat)
          && srvs[i].width * 2 >= rtvs[0].width && srvs[i].height * 2 >= rtvs[0].height)
-          history = true;
+          history = &srvs[i];
         velocity |= isVelocityFormat(srvs[i].viewFormat);
       }
-      if (history && velocity)
-        m_drawFeedbackNow.insert(hash);
+      if (!history || !velocity)
+        return;
+      Candidate candidate;
+      if (classify(hash, srvs, srvCount, rtvs, rtvCount, history, candidate)) {
+        candidate.profile.draw = 1;
+        candidate.order = ++m_dispatchIndex;
+        m_candidatesNow[hash] = candidate;
+        return;
+      }
+      m_drawFeedbackNow.insert(hash);
     }
     // While calibrating: the pass whose velocity is measured, and where the
     // worker adds the measurements.
@@ -503,10 +519,11 @@ namespace dxup {
         m_floatVelocity = !isEncodedVelocity(last->velocityFormat);
         m_state = State::Sampling;
         logMessage(LogLevel::Warn,
-          "upscalerAuto: TAA pass %016llx: color t%u (%.0fx%.0f), depth t%u, velocity t%u (fmt %u), output u%u "
-          "(%.0fx%.0f); reading its constants", m_profile.shaderHash, m_profile.colorSlot, last->renderWidth,
-          last->renderHeight, m_profile.depthSlot, m_profile.velocitySlot, unsigned(last->velocityFormat),
-          m_profile.outputSlot, last->outputWidth, last->outputHeight);
+          "upscalerAuto: %s TAA pass %016llx: color t%u (%.0fx%.0f), depth t%u, velocity t%u (fmt %u), output %s%u "
+          "(%.0fx%.0f); reading its constants", m_profile.draw ? "pixel shader" : "compute", m_profile.shaderHash,
+          m_profile.colorSlot, last->renderWidth, last->renderHeight, m_profile.depthSlot, m_profile.velocitySlot,
+          unsigned(last->velocityFormat), m_profile.draw ? "o" : "u", m_profile.outputSlot, last->outputWidth,
+          last->outputHeight);
       }
       m_writtenBefore.swap(m_writtenNow);
       m_writtenNow.clear();
@@ -517,7 +534,7 @@ namespace dxup {
           m_sawDrawTaa = true;
           m_everCandidate = true;
           logMessage(LogLevel::Warn, "upscalerAuto: a pixel shader TAA pass %016llx (it reads back its own output with a "
-            "velocity texture) - not replaced yet, DXUP's own TAA stays off", static_cast<unsigned long long>(hash));
+            "velocity texture, no depth) - not replaced, DXUP's own TAA stays off", static_cast<unsigned long long>(hash));
         }
       }
       m_drawWrittenBefore.swap(m_drawWrittenNow);
@@ -701,10 +718,10 @@ namespace dxup {
       if (!file)
         return;
       const Profile& p = m_profile;
-      std::fprintf(file, "%016llx %u %u %u %u %d %u %u %u %u %.9g %.9g %u %u %u %u\n",
+      std::fprintf(file, "%016llx %u %u %u %u %d %u %u %u %u %.9g %.9g %u %u %u %u %u\n",
         static_cast<unsigned long long>(p.shaderHash), p.colorSlot, p.depthSlot, p.velocitySlot, p.outputSlot,
         p.viewSizeFromTexture ? 1 : 0, p.viewSizeBuffer, p.viewSizeOffset, p.jitterBuffer, p.jitterOffset,
-        p.jitterScale[0], p.jitterScale[1], p.clipBuffer, p.clipOffset, p.velocityMode, p.velocityCandidate);
+        p.jitterScale[0], p.jitterScale[1], p.clipBuffer, p.clipOffset, p.velocityMode, p.velocityCandidate, p.draw);
       std::fclose(file);
     }
 
@@ -715,16 +732,17 @@ namespace dxup {
       Profile p;
       unsigned long long hash = 0;
       int fromTexture = 1;
-      const int read = std::fscanf(file, "%llx %u %u %u %u %d %u %u %u %u %f %f %u %u %u %u", &hash, &p.colorSlot,
+      const int read = std::fscanf(file, "%llx %u %u %u %u %d %u %u %u %u %f %f %u %u %u %u %u", &hash, &p.colorSlot,
         &p.depthSlot, &p.velocitySlot, &p.outputSlot, &fromTexture, &p.viewSizeBuffer, &p.viewSizeOffset,
         &p.jitterBuffer, &p.jitterOffset, &p.jitterScale[0], &p.jitterScale[1], &p.clipBuffer, &p.clipOffset,
-        &p.velocityMode, &p.velocityCandidate);
+        &p.velocityMode, &p.velocityCandidate, &p.draw);
       std::fclose(file);
       // Slots past the pipeline's (a damaged file) are not used.
       constexpr UINT kSrvs = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
       constexpr UINT kBuffers = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
-      if ((read != 14 && read != 16) || !hash || p.velocityMode > 1 || p.velocityCandidate > 5
-       || p.colorSlot >= kSrvs || p.depthSlot >= kSrvs || p.velocitySlot >= kSrvs || p.outputSlot >= D3D11_1_UAV_SLOT_COUNT
+      if ((read != 14 && read != 16 && read != 17) || !hash || p.velocityMode > 1 || p.velocityCandidate > 5 || p.draw > 1
+       || p.colorSlot >= kSrvs || p.depthSlot >= kSrvs || p.velocitySlot >= kSrvs
+       || p.outputSlot >= (p.draw ? UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) : UINT(D3D11_1_UAV_SLOT_COUNT))
        || p.viewSizeBuffer >= kBuffers || p.jitterBuffer >= kBuffers || p.clipBuffer >= kBuffers
        || p.viewSizeOffset >= 65536 || p.jitterOffset >= 65536 || p.clipOffset >= 65536)
         return;

@@ -159,8 +159,9 @@ as it does after DLSS and XeSS, which no longer sharpen themselves. With
 empty) DXUP writes that upscaled frame's motion vectors and depth to
 `dxup_upscaler_dump.bin`.
 
-`d3d11.upscaler` is the only switch: DXUP looks for the game's TAA pass and
-replaces it; when none shows for 600 frames (at once when the game's camera
+`d3d11.upscaler` is the only switch: DXUP looks for the game's TAA pass (a
+compute pass or a full-screen pixel shader pass that reads back its own
+output with a velocity and a depth texture) and replaces it; when none shows for 600 frames (at once when the game's camera
 was measured before, `dxup_upscaler_inject.txt`) it brings its own temporal
 anti-aliasing, and DXUP's in-game menu (Home key) shows which in its status
 line. The camera is measured against the motion vectors described next, so
