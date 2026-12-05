@@ -1422,6 +1422,12 @@ namespace dxup::d3d12 {
     uint64_t                    m_velocityCalFence[16] = {};
     uint32_t                    m_velocityCalSlot = 0;
     uint32_t                    m_cameraCalGeneration[16] = {};
+    // Measured against the motion vector replay (per slot), and the
+    // calibration that started to be (its color measurements no longer count).
+    bool                        m_cameraCalSlotMotion[16] = {};
+    uint32_t                    m_cameraCalMotionGeneration = 0;
+    bool                        m_cameraCalMotionUsed = false;
+    ComPtr<ID3D12PipelineState> m_cameraMotionCalPso;
     // created: the previous color is new (nothing to compare with yet).
     bool createVelocityCalibration(D3D12BackendImage* color, bool& created);
     ComPtr<ID3D12RootSignature> m_cameraCalRootSignature;

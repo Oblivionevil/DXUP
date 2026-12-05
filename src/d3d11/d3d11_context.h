@@ -2059,8 +2059,10 @@ namespace dxup {
         if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
           setInjectJitter(jitter);
         // Recorded for the motion of moving objects: the jittered scene
-        // draws before the upscaler's place.
-        setInjectCapture(jitter && !m_injectTaa->inserted());
+        // draws before the upscaler's place (while the camera is measured
+        // too: it is measured against them).
+        const bool calibrating = m_injectTaa->state() == InjectTaa::State::Calibrating;
+        setInjectCapture((jitter || calibrating) && !m_injectTaa->inserted());
         if (jitter && !m_injectTaa->inserted())
           injectWatchTransparency(ds, rtv);
         if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())

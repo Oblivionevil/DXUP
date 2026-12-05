@@ -241,6 +241,56 @@ namespace dxup::d3d12 {
       "    result.InterlockedAdd(slot * 128 + index * 4, sums[index], ignored);\n"
       "}\n";
 
+    // The camera measured against the motion vector replay
+    // (d3d12_backend_motion.cpp): on a sparse grid of pixels the replay drew
+    // and found moving, whether each candidate's reprojection of the pixel's
+    // depth lands within half a pixel of the replay's motion (0) or not (4).
+    // Things moving on their own miss for every candidate; the camera's
+    // static world hits for the right one only. No motion misses everywhere.
+    // Same slots and scale as kCameraCalShader.
+    const char kCameraMotionCalShader[] =
+      "Texture2D<float2> motionTex : register(t0);\n"
+      "Texture2D<float> depthTex : register(t1);\n"
+      "StructuredBuffer<float4> rows : register(t3);\n"
+      "RWByteAddressBuffer result : register(u0);\n"
+      "cbuffer Constants : register(b0) {\n"
+      "  float2 viewSize; uint slot, count;\n"
+      "};\n"
+      "groupshared uint sums[26];\n"
+      "[numthreads(8, 8, 1)]\n"
+      "void main(uint2 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {\n"
+      "  if (index < 26)\n"
+      "    sums[index] = 0;\n"
+      "  GroupMemoryBarrierWithGroupSync();\n"
+      "  const uint2 p = id * 4 + 2;\n"
+      "  if (all(float2(p) < viewSize)) {\n"
+      "    const float2 mv = motionTex.Load(int3(p, 0));\n"
+      "    if (all(isfinite(mv)) && dot(mv, mv) >= 0.0025f) {\n"
+      "      const float depth = depthTex.Load(int3(p, 0));\n"
+      "      InterlockedAdd(sums[25], 1);\n"
+      "      InterlockedAdd(sums[24], 4096);\n"
+      "      const float2 centre = float2(p) + 0.5f;\n"
+      "      const float2 uv = centre / viewSize;\n"
+      "      const float2 screen = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);\n"
+      "      for (uint k = 0; k < count; k++) {\n"
+      "        const float4 prev = screen.x * rows[k * 4] + screen.y * rows[k * 4 + 1] + depth * rows[k * 4 + 2]\n"
+      "          + rows[k * 4 + 3];\n"
+      "        float e = 4.0f;\n"
+      "        if (prev.w > 1e-6f) {\n"
+      "          const float2 s = prev.xy / prev.w;\n"
+      "          const float2 q = float2(s.x * 0.5f + 0.5f, 0.5f - s.y * 0.5f) * viewSize;\n"
+      "          e = length((q - centre) - mv) < 0.5f ? 0.0f : 4.0f;\n"
+      "        }\n"
+      "        InterlockedAdd(sums[k], uint(e * 1024.0f));\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "  GroupMemoryBarrierWithGroupSync();\n"
+      "  uint ignored;\n"
+      "  if (index < 26 && sums[index])\n"
+      "    result.InterlockedAdd(slot * 128 + index * 4, sums[index], ignored);\n"
+      "}\n";
+
     struct CameraCalConstants {
       float    viewSize[2];
       uint32_t slot, count;
@@ -660,7 +710,9 @@ namespace dxup::d3d12 {
       // camera (resampling the previous one only blurs it).
       if (values[kCalCount] >= 64 && double(values[kCalStill]) / (1024.0 * values[kCalCount]) >= 0.005) {
         std::lock_guard<std::mutex> lock(calibration->mutex);
-        if (m_cameraCalGeneration[slot] == calibration->generation) {
+        // Once measured against the replay, only those results count.
+        const bool motionGeneration = m_cameraCalMotionGeneration == calibration->generation && m_cameraCalMotionUsed;
+        if (m_cameraCalGeneration[slot] == calibration->generation && m_cameraCalSlotMotion[slot] == motionGeneration) {
           for (uint32_t k = 0; k < kCameraCandidates; k++)
             calibration->error[k] += double(values[k]) / (1024.0 * values[kCalCount]);
           calibration->still += double(values[kCalStill]) / (1024.0 * values[kCalCount]);
@@ -709,6 +761,16 @@ namespace dxup::d3d12 {
         pso.pRootSignature = m_cameraCalRootSignature.Get();
         pso.CS = { bytecode->GetBufferPointer(), bytecode->GetBufferSize() };
         hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_cameraCalPso));
+      }
+      if (SUCCEEDED(hr))
+        hr = D3DCompile(kCameraMotionCalShader, sizeof(kCameraMotionCalShader) - 1, "camera_motion_calibration", nullptr,
+          nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, bytecode.ReleaseAndGetAddressOf(),
+          errors.ReleaseAndGetAddressOf());
+      if (SUCCEEDED(hr)) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
+        pso.pRootSignature = m_cameraCalRootSignature.Get();
+        pso.CS = { bytecode->GetBufferPointer(), bytecode->GetBufferSize() };
+        hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_cameraMotionCalPso));
       }
       // The candidates' rows, a set per result slot (rewritten only once the
       // slot's results are back).
@@ -762,24 +824,99 @@ namespace dxup::d3d12 {
       barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       m_cmdList->ResourceBarrier(1, &barrier);
 
+      const uint32_t width = color->getDesc().width, height = color->getDesc().height;
+      // Against the motion vector replay when there is one: the scene's draws
+      // from the frame before found again (camera motion none, so only what
+      // the replay drew moves).
+      const DXGI_FORMAT readFormat = depthReadFormat(depthFormat != DXGI_FORMAT_UNKNOWN ? depthFormat : depth->getDesc().format);
+      const bool motionMode = !m_motionDraws[0].empty() && !m_motionDraws[1].empty() && createUpscaleMotionPass()
+        && ensureUpscaleTextures(width, height) && prepareMotionReplay() > 0;
       const D3D12_CPU_DESCRIPTOR_HANDLE firstHandle = allocateShaderVisibleCbvSrvUav();
       const uint32_t firstIndex = m_cbvSrvUavHeapOffset - 1;
-      for (uint32_t i = 1; i < 4; i++)
+      for (uint32_t i = 1; i < 9; i++)
         allocateShaderVisibleCbvSrvUav();
       auto handle = [&](uint32_t i) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = firstHandle;
         h.ptr += SIZE_T(i) * m_cbvSrvUavDescSize;
         return h;
       };
+      auto gpuHandle = [&](uint32_t i) {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = m_shaderVisibleCbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += uint64_t(firstIndex + i) * m_cbvSrvUavDescSize;
+        return h;
+      };
       D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
       srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
       srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
       srv.Texture2D.MipLevels = 1;
-      srv.Format = colorFormat;
-      device->CreateShaderResourceView(color->getResource(), &srv, handle(0));
-      device->CreateShaderResourceView(m_velocityCalPrevious.Get(), &srv, handle(1));
-      srv.Format = depthReadFormat(depthFormat != DXGI_FORMAT_UNKNOWN ? depthFormat : depth->getDesc().format);
-      device->CreateShaderResourceView(depth->getResource(), &srv, handle(2));
+      if (motionMode) {
+        // 4-8: the motion pass's depth, velocity (the depth), motion and depth
+        // copy; then the copy for the replay. 0-2: the measurement's motion
+        // and depth copy (twice).
+        srv.Format = readFormat;
+        device->CreateShaderResourceView(depth->getResource(), &srv, handle(4));
+        device->CreateShaderResourceView(depth->getResource(), &srv, handle(5));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC motionUav = {};
+        motionUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        motionUav.Format = DXGI_FORMAT_R16G16_FLOAT;
+        device->CreateUnorderedAccessView(m_upscaleMotion.Get(), nullptr, &motionUav, handle(6));
+        motionUav.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateUnorderedAccessView(m_upscaleDepth.Get(), nullptr, &motionUav, handle(7));
+        srv.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateShaderResourceView(m_upscaleDepth.Get(), &srv, handle(8));
+        device->CreateShaderResourceView(m_upscaleDepth.Get(), &srv, handle(1));
+        device->CreateShaderResourceView(m_upscaleDepth.Get(), &srv, handle(2));
+        srv.Format = DXGI_FORMAT_R16G16_FLOAT;
+        device->CreateShaderResourceView(m_upscaleMotion.Get(), &srv, handle(0));
+        MotionConstants motion = {};
+        motion.rows[0] = motion.rows[5] = motion.rows[10] = motion.rows[15] = 1.0f;
+        motion.viewSize[0] = float(width);
+        motion.viewSize[1] = float(height);
+        motion.invViewSize[0] = 1.0f / float(width);
+        motion.invViewSize[1] = 1.0f / float(height);
+        motion.velocityMode = 2.0f;
+        ID3D12DescriptorHeap* motionHeaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
+        m_cmdList->SetDescriptorHeaps(2, motionHeaps);
+        m_cmdList->SetComputeRootSignature(m_upscaleMotionRootSignature.Get());
+        m_cmdList->SetPipelineState(m_upscaleMotionPso.Get());
+        m_cmdList->SetComputeRootDescriptorTable(0, gpuHandle(4));
+        m_cmdList->SetComputeRoot32BitConstants(1, sizeof(motion) / 4, &motion, 0);
+        m_cmdList->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER images[2] = {};
+        for (uint32_t i = 0; i < 2; i++) {
+          images[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          images[i].Transition.pResource = i ? m_upscaleDepth.Get() : m_upscaleMotion.Get();
+          images[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+          images[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+          images[i].Transition.StateAfter = i ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        m_cmdList->ResourceBarrier(2, images);
+        recordMotionReplay(gpuHandle(8), readFormat);
+        for (uint32_t i = 0; i < 2; i++) {
+          images[i].Transition.StateBefore = images[i].Transition.StateAfter;
+          images[i].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        }
+        m_cmdList->ResourceBarrier(2, images);
+        // From now on in this calibration only measurements against the
+        // replay count (those against the colours so far are dropped).
+        std::lock_guard<std::mutex> lock(calibration->mutex);
+        if (m_cameraCalMotionGeneration != generation || !m_cameraCalMotionUsed) {
+          m_cameraCalMotionGeneration = generation;
+          m_cameraCalMotionUsed = true;
+          if (calibration->generation == generation) {
+            std::fill(std::begin(calibration->error), std::end(calibration->error), 0.0);
+            calibration->still = 0.0;
+            calibration->frames = 0;
+          }
+        }
+      } else {
+        srv.Format = colorFormat;
+        device->CreateShaderResourceView(color->getResource(), &srv, handle(0));
+        device->CreateShaderResourceView(m_velocityCalPrevious.Get(), &srv, handle(1));
+        srv.Format = readFormat;
+        device->CreateShaderResourceView(depth->getResource(), &srv, handle(2));
+      }
+      m_cameraCalSlotMotion[slot] = motionMode;
       D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
       uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
       uav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -800,13 +937,24 @@ namespace dxup::d3d12 {
       ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
       m_cmdList->SetDescriptorHeaps(2, heaps);
       m_cmdList->SetComputeRootSignature(m_cameraCalRootSignature.Get());
-      m_cmdList->SetPipelineState(m_cameraCalPso.Get());
+      m_cmdList->SetPipelineState(motionMode ? m_cameraMotionCalPso.Get() : m_cameraCalPso.Get());
       m_cmdList->SetComputeRootDescriptorTable(0, table);
       m_cmdList->SetComputeRoot32BitConstants(1, sizeof(constants) / 4, &constants, 0);
       m_cmdList->SetComputeRootShaderResourceView(2,
         m_cameraCalRows->GetGPUVirtualAddress() + uint64_t(slot) * kCameraCandidates * 64);
-      const uint32_t width = color->getDesc().width, height = color->getDesc().height;
       m_cmdList->Dispatch((width / 4 + 7) / 8, (height / 4 + 7) / 8, 1);
+      if (motionMode) {
+        // The motion textures back to unordered access (as runUpscaler leaves them).
+        D3D12_RESOURCE_BARRIER images[2] = {};
+        for (uint32_t i = 0; i < 2; i++) {
+          images[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          images[i].Transition.pResource = i ? m_upscaleDepth.Get() : m_upscaleMotion.Get();
+          images[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+          images[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          images[i].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        m_cmdList->ResourceBarrier(2, images);
+      }
 
       D3D12_RESOURCE_BARRIER after[2] = {};
       after[0] = barrier;

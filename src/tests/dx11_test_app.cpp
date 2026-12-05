@@ -26975,9 +26975,8 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         context->VSSetConstantBuffers(1, 1, segments.GetAddressOf());
         context->Draw(6, 0);
       }
-      // The light over everything (depth tested, not written, added). Not
-      // with the segments (as the particles).
-      if (!stress) {
+      // The light over everything (depth tested, not written, added).
+      {
         context->VSSetShader(copyVs.Get(), nullptr, 0);
         context->PSSetShader(lightPs.Get(), nullptr, 0);
         context->PSSetShaderResources(0, 1, gbufferSrv.GetAddressOf());
@@ -26987,15 +26986,12 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         ID3D11ShaderResourceView* noView = nullptr;
         context->PSSetShaderResources(0, 1, &noView);
       }
-      // The particles last, as transparencies come (not with the segments:
-      // camera-fixed things would cover too much for the camera search).
+      // The particles last, as transparencies come.
       context->VSSetShader(weaponVs.Get(), nullptr, 0);
       context->PSSetShader(particlePs.Get(), nullptr, 0);
       context->OMSetDepthStencilState(particleDepth.Get(), 0);
       context->OMSetBlendState(additive.Get(), nullptr, 0xffffffff);
       for (const auto& rect : particleRects) {
-        if (stress)
-          break;
         float constants[20];
         std::memcpy(constants, proj, 64);
         std::memcpy(constants + 16, rect, 16);
@@ -27053,7 +27049,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       return 21;
     // The reactive mask against the particles: inside them (2 pixels in from
     // their edges, jitter taken off) set, elsewhere (3 pixels out) clear.
-    if (!stress) {
+    {
       const float unit = focal / 2.0f * 0.5f * size;
       uint32_t both = 0, either = 0, inside = 0;
       for (uint32_t y = 0; y < size; y++) {

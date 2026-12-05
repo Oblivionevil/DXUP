@@ -2933,8 +2933,9 @@ namespace dxup::legacy {
           && !m_injectTaa->inserted() && m_injectReady->load(std::memory_order_relaxed);
         if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
           setInjectJitter(jitter);
-        // Recorded for the motion of moving objects (d3d12_backend_motion.cpp).
-        setInjectCapture(jitter);
+        // Recorded for the motion of moving objects (d3d12_backend_motion.cpp),
+        // and while the camera is measured (against them).
+        setInjectCapture(jitter || (m_injectTaa->state() == InjectTaa::State::Calibrating && !m_injectTaa->inserted()));
         if (const uint32_t wanted = m_injectTaa->cameraSlotsWanted())
           snapshotInjectCameras(wanted);
         return;
