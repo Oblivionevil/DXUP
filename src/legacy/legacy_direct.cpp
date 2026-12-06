@@ -1,3 +1,4 @@
+#include "../util/util_upscaler_cache.h"
 #include "legacy_direct.h"
 
 #include "../d3d11/d3d11_device.h"
@@ -690,7 +691,7 @@ namespace dxup::legacy {
         // turns to the injected one after 600 frames, at once when the
         // game's camera was measured before, as on d3d11.dll.
         const UserOverrides& overrides = UserOverrides::get();
-        static const bool known = dxupSiblingExists("dxup_upscaler_inject.txt");
+        static const bool known = upscaler_cache::has("camera");
         if (!m_injectWanted && overrides.upscaler && overrides.upscalerAuto && (known || ++m_presentsWithoutTaa >= 600))
           m_injectWanted = true;
         if (m_injectTaa) {

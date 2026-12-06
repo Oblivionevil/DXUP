@@ -575,7 +575,7 @@ namespace dxup {
       overrides.upscalerQuality = quality == "quality" ? 1 : quality == "balanced" ? 2 : quality == "performance" ? 3
         : quality == "ultra" || quality == "ultraperformance" ? 4 : 0;
     }
-    overrides.upscalerBuiltin = config.getBool("d3d11.upscalerBuiltin", true);
+    overrides.upscalerBuiltin = config.getBool("d3d11.upscalerBuiltin", false);
     overrides.spatialUpscale = config.getString("dxgi.upscale", "off") == "spatial";
     overrides.spatialSharpness = (std::min)((std::max)(config.getFloat("dxgi.upscaleSharpness", 0.2f), 0.0f), 1.0f);
     overrides.renderScale = (std::min)((std::max)(config.getFloat("dxgi.renderScale", 1.0f), 0.33f), 1.0f);

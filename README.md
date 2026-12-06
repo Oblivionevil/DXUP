@@ -162,7 +162,7 @@ empty) DXUP writes that upscaled frame's motion vectors and depth to
 `d3d11.upscaler` is the only switch: DXUP looks for the game's TAA pass (a
 compute pass or a full-screen pixel shader pass that reads back its own
 output with a velocity and a depth texture) and replaces it; when none shows for 600 frames (at once when the game's camera
-was measured before, `dxup_upscaler_inject.txt`) it brings its own temporal
+was measured before, `dxup_upscaler.txt`) it brings its own temporal
 anti-aliasing, and DXUP's in-game menu (Home key) shows which in its status
 line. The camera is measured against the motion vectors described next, so
 neither low contrast nor much that moves with the camera keeps it from being
@@ -192,7 +192,7 @@ mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at
 Present; the interface stays out of the upscaler and is laid on top. Only for
 games that render at their swap chain's size. A game that sizes its rendering itself (it draws its frame
 with a viewport larger than the smaller back buffer; remembered in
-`dxup_upscaler_fullsize.txt`) keeps its buffers' size: DXUP then draws the scene smaller inside its own targets (viewports and
+`dxup_upscaler.txt`) keeps its buffers' size: DXUP then draws the scene smaller inside its own targets (viewports and
 scissors scaled), the upscaler writes the whole picture and the depth is
 scaled up for the passes after it - unless a pass reads the scene before the
 upscaler (deferred renderers), where it stays at full size.

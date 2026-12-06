@@ -5314,6 +5314,7 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     const std::wstring profile = dir + L"dxup_upscaler_inject.txt";
     DeleteFileW(dumpPath.c_str());
     DeleteFileW(profile.c_str());
+    DeleteFileW((dir + L"dxup_upscaler.txt").c_str());
     if (FILE* file = _wfopen(marker.c_str(), L"w")) {
       std::fputs("120\n", file);
       std::fclose(file);
@@ -5605,6 +5606,7 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
   int upscalerInjectChild(Runtime& runtime, const std::wstring& dir) {
     const std::wstring profile = dir + L"dxup_upscaler_inject.txt";
     DeleteFileW(profile.c_str());
+    DeleteFileW((dir + L"dxup_upscaler.txt").c_str());
     const UINT size = 128;
     IDirect3D9* d3d = runtime.create(D3D_SDK_VERSION);
     HWND window = createWindow(size, size);
@@ -5717,7 +5719,18 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
         device->GetRenderTargetData(back, reads[step - 120]);
       if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr)))
         return 32;
-      if (!foundAt && GetFileAttributesW(profile.c_str()) != INVALID_FILE_ATTRIBUTES)
+      // (The camera entry in DXUP's dxup_upscaler.txt.)
+      bool cameraSaved = false;
+      if (!foundAt) {
+        if (FILE* cache = _wfopen((dir + L"dxup_upscaler.txt").c_str(), L"r")) {
+          char line[256];
+          unsigned a = 0, b = 0, c = 0;
+          while (!cameraSaved && std::fgets(line, sizeof(line), cache))
+            cameraSaved = std::sscanf(line, "camera %u %u %u", &a, &b, &c) == 3;
+          std::fclose(cache);
+        }
+      }
+      if (!foundAt && cameraSaved)
         foundAt = step;
     }
     uint32_t stillChanges = 0;
@@ -5737,13 +5750,18 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     for (IUnknown* object : std::initializer_list<IUnknown*>{ reads[1], reads[0], back, depth, sceneSurface, scene, ps, vs, device, d3d })
       object->Release();
     DestroyWindow(window);
-    FILE* file = _wfopen(profile.c_str(), L"r");
+    // What DXUP learnt: the camera entry of dxup_upscaler.txt.
+    FILE* file = _wfopen((dir + L"dxup_upscaler.txt").c_str(), L"r");
     if (!file)
       return 40;
     unsigned slot = 99, offset = 99, layout = 99;
-    const int read = std::fscanf(file, "%u %u %u", &slot, &offset, &layout);
+    int read = 0;
+    char line[256];
+    while (read != 3 && std::fgets(line, sizeof(line), file))
+      read = std::sscanf(line, "camera %u %u %u", &slot, &offset, &layout);
     std::fclose(file);
     DeleteFileW(profile.c_str());
+    DeleteFileW((dir + L"dxup_upscaler.txt").c_str());
     std::printf("upscaler inject: camera cb%u+%u layout %u, found %u frames after it moved; %u pixels changed while "
       "it stood still\n", slot, offset, layout, foundAt > kStill ? foundAt - kStill : 0, stillChanges);
     if (read != 3 || offset != 128 || layout != 0)

@@ -17,13 +17,14 @@
 // is then read in whichever of six ways (UV, NDC, pixels, either sign)
 // reprojects the previous frame's color best, measured on the GPU while
 // the game's pass still runs. The analysis runs on a thread of its own;
-// the result is kept in dxup_upscaler_auto.txt next to the DLL for the
+// the result is kept in dxup_upscaler.txt next to the DLL for the
 // next start.
 
 #include <windows.h>
 #include <d3d11.h>
 
 #include "../util/util_paths.h"
+#include "../util/util_upscaler_cache.h"
 
 #include <atomic>
 #include <cmath>
@@ -711,32 +712,28 @@ namespace dxup {
       logMessage(LogLevel::Warn, format, args...);
     }
 
-    static constexpr const char* kProfileFile = "dxup_upscaler_auto.txt";
-
+    // The "auto" entry of dxup_upscaler.txt (util_upscaler_cache.h).
     void saveProfile() const {
-      FILE* file = dxupOpenSibling(kProfileFile, "w");
-      if (!file)
-        return;
       const Profile& p = m_profile;
-      std::fprintf(file, "%016llx %u %u %u %u %d %u %u %u %u %.9g %.9g %u %u %u %u %u\n",
+      char line[256];
+      std::snprintf(line, sizeof(line), "%016llx %u %u %u %u %d %u %u %u %u %.9g %.9g %u %u %u %u %u",
         static_cast<unsigned long long>(p.shaderHash), p.colorSlot, p.depthSlot, p.velocitySlot, p.outputSlot,
         p.viewSizeFromTexture ? 1 : 0, p.viewSizeBuffer, p.viewSizeOffset, p.jitterBuffer, p.jitterOffset,
         p.jitterScale[0], p.jitterScale[1], p.clipBuffer, p.clipOffset, p.velocityMode, p.velocityCandidate, p.draw);
-      std::fclose(file);
+      upscaler_cache::write("auto", line);
     }
 
     void loadProfile() {
-      FILE* file = dxupOpenSibling(kProfileFile, "r");
-      if (!file)
+      std::string values;
+      if (!upscaler_cache::read("auto", values))
         return;
       Profile p;
       unsigned long long hash = 0;
       int fromTexture = 1;
-      const int read = std::fscanf(file, "%llx %u %u %u %u %d %u %u %u %u %f %f %u %u %u %u %u", &hash, &p.colorSlot,
+      const int read = std::sscanf(values.c_str(), "%llx %u %u %u %u %d %u %u %u %u %f %f %u %u %u %u %u", &hash, &p.colorSlot,
         &p.depthSlot, &p.velocitySlot, &p.outputSlot, &fromTexture, &p.viewSizeBuffer, &p.viewSizeOffset,
         &p.jitterBuffer, &p.jitterOffset, &p.jitterScale[0], &p.jitterScale[1], &p.clipBuffer, &p.clipOffset,
         &p.velocityMode, &p.velocityCandidate, &p.draw);
-      std::fclose(file);
       // Slots past the pipeline's (a damaged file) are not used.
       constexpr UINT kSrvs = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
       constexpr UINT kBuffers = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
@@ -751,7 +748,7 @@ namespace dxup {
       m_profile = p;
       m_state = State::Found;
       m_fromFile = true;
-      logMessage(LogLevel::Info, "upscalerAuto: profile %016llx from %s", hash, kProfileFile);
+      logMessage(LogLevel::Info, "upscalerAuto: profile %016llx from %s", hash, upscaler_cache::kFile);
     }
 
     State    m_state = State::Searching;

@@ -17,6 +17,7 @@
 #include "../directx/directx_backend.h"
 #include "../util/util_types.h"
 #include "../util/util_paths.h"
+#include "../util/util_upscaler_cache.h"
 #include "../util/com_private_data.h"
 #include "d3d11_d3d12_bridge.h"
 #include "d3d11_draw_history.h"
@@ -2716,11 +2717,11 @@ namespace dxup {
     // d3d11.upscaler alone: DXUP's own temporal anti-aliasing once ten seconds
     // or so (600 frames) showed no TAA pass of the game's (upscalerAuto finds
     // those among the compute passes; a game without any has none), at once
-    // when the game's camera was measured before (dxup_upscaler_inject.txt).
+    // when the game's camera was measured before (camera in dxup_upscaler.txt).
     bool injectWanted() const {
       if (!m_overrides.upscalerAuto || (m_autoTaa && m_autoTaa->sawTaa()))
         return false;
-      static const bool known = dxupSiblingExists("dxup_upscaler_inject.txt");
+      static const bool known = upscaler_cache::has("camera");
       if (known)
         return true;
       return m_autoTaa ? m_autoTaa->noTaaFor(600) : m_upscalerFrames >= 600;
@@ -2757,9 +2758,9 @@ namespace dxup {
 
     // d3d11.upscalerQuality while a swap chain's buffers were made smaller
     // for it (not Direct3D 9's), unless the game was seen drawing at a size
-    // of its own (dxup_upscaler_fullsize.txt: the back buffer keeps its size).
+    // of its own (fullsize in dxup_upscaler.txt: the back buffer keeps its size).
     uint32_t upscalerQualityNow() const {
-      static const bool fullSize = dxupSiblingExists("dxup_upscaler_fullsize.txt");
+      static const bool fullSize = upscaler_cache::has("fullsize");
       return fullSize || !m_device->HasUpscalerQualityBuffers() ? 0u : m_overrides.upscalerQuality;
     }
 
@@ -2798,12 +2799,11 @@ namespace dxup {
         return;
       m_injectSceneSizeNoted = true;
       logMessage(LogLevel::Warn, "d3d11.upscalerQuality: the game draws with a %.0fx%.0f viewport into the %ux%u back buffer - "
-        "it sizes its rendering itself; from the next start on the back buffer keeps its size (dxup_upscaler_fullsize.txt)",
+        "it sizes its rendering itself; from the next start on the back buffer keeps its size (fullsize in dxup_upscaler.txt)",
         viewport.Width, viewport.Height, desc.Width, desc.Height);
-      if (FILE* file = dxupOpenSibling("dxup_upscaler_fullsize.txt", "w")) {
-        std::fprintf(file, "%.0f %.0f\n", viewport.Width, viewport.Height);
-        std::fclose(file);
-      }
+      char size[64];
+      std::snprintf(size, sizeof(size), "%.0f %.0f", viewport.Width, viewport.Height);
+      upscaler_cache::write("fullsize", size);
     }
 
     // This frame's jitter in render pixels. d3d11.upscalerJitterScale

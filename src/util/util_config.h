@@ -51,7 +51,7 @@ namespace dxup {
   //   d3d11.upscalerInject = true    DXUP's own TAA from the start (without
   //                                  waiting 600 frames for a TAA pass of the
   //                                  game's; the camera, once measured, is
-  //                                  kept in dxup_upscaler_inject.txt, which
+  //                                  kept in dxup_upscaler.txt, which
   //                                  starts it at once too)
   //   dxgi.upscale = spatial         a back buffer smaller than the window is
   //                                  scaled up at Present by DXUP (Catmull-Rom
@@ -216,7 +216,7 @@ namespace dxup {
     uint32_t upscalerQuality  = 0;
     // The profiles DXUP brings (Kena); false lets upscalerAuto find the pass
     // there too (diagnostics: d3d11.upscalerBuiltin).
-    bool     upscalerBuiltin  = true;
+    bool     upscalerBuiltin  = false;
     // Present scales a smaller back buffer up to the window (dxgi.upscale).
     bool     spatialUpscale   = false;
     float    spatialSharpness = 0.2f;

@@ -11548,23 +11548,27 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       dir.resize(dir.find_last_of('\\') + 1);
       // No camera of an earlier test (it starts DXUP's own TAA at once).
       DeleteFileA((dir + "dxup_upscaler_inject.txt").c_str());
+      DeleteFileA((dir + "dxup_upscaler.txt").c_str());
       if (!runChildWithConfig("d3d11.upscaler = dxup\n", "--pstaa-child", error))
         return false;
       // With a camera known from before DXUP's TAA starts at once; the game's
       // pass, seen, ends it.
-      if (FILE* file = std::fopen((dir + "dxup_upscaler_inject.txt").c_str(), "w")) {
-        std::fputs("0 0 0\n", file);
+      if (FILE* file = std::fopen((dir + "dxup_upscaler.txt").c_str(), "w")) {
+        std::fputs("camera 0 0 0\n", file);
         std::fclose(file);
       }
       const bool known = runChildWithConfig("d3d11.upscaler = dxup\n", "--pstaa-child known", error);
       DeleteFileA((dir + "dxup_upscaler_inject.txt").c_str());
+      DeleteFileA((dir + "dxup_upscaler.txt").c_str());
       if (!known)
         return false;
       // A pass that reads the depth too: DXUP's upscaler replaces it (the
       // profile it finds is not kept for later tests).
       DeleteFileA((dir + "dxup_upscaler_auto.txt").c_str());
+      DeleteFileA((dir + "dxup_upscaler.txt").c_str());
       const bool replaced = runChildWithConfig("d3d11.upscaler = dxup\n", "--pstaa-child replace", error);
       DeleteFileA((dir + "dxup_upscaler_auto.txt").c_str());
+      DeleteFileA((dir + "dxup_upscaler.txt").c_str());
       return replaced;
     }
 
@@ -11979,7 +11983,7 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       for (const char* kind : { "dxup", "fsr", "xess", "dlss" }) {
         char config[200];
         // With sharpening: DXUP's and FSR's own, RCAS after DLSS and XeSS.
-        sprintf_s(config, "d3d11.upscaler = %s\nd3d11.upscalerShader = %016llx\nd3d11.upscalerSharpness = 0.5\n", kind,
+        sprintf_s(config, "d3d11.upscaler = %s\nd3d11.upscalerBuiltin = true\nd3d11.upscalerShader = %016llx\nd3d11.upscalerSharpness = 0.5\n", kind,
           static_cast<unsigned long long>(hash));
         const std::string argument = std::string("--upscaler-child ") + kind;
         if (!runChildWithConfig(config, argument.c_str(), error)) {
@@ -27034,6 +27038,25 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     return !cameraKnown && ownFrames ? 42 : 0;
   }
 
+  // An entry of DXUP's dxup_upscaler.txt in folder dir (the rest of its
+  // line after the key), as the tests check what DXUP learnt.
+  static bool readUpscalerCacheEntry(const std::string& dir, const char* key, std::string& values) {
+    FILE* file = std::fopen((dir + "dxup_upscaler.txt").c_str(), "r");
+    if (!file)
+      return false;
+    char line[1024];
+    bool found = false;
+    const size_t length = std::strlen(key);
+    while (!found && std::fgets(line, sizeof(line), file)) {
+      if (std::strncmp(line, key, length) == 0 && line[length] == ' ') {
+        values = line + length + 1;
+        found = true;
+      }
+    }
+    std::fclose(file);
+    return found;
+  }
+
   // See testHeadless: a window shown and asked into full screen, a swap
   // chain presenting a cleared colour. Returns 0 or the failed check.
   int runHeadlessChild() {
@@ -27260,6 +27283,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     const std::string profilePath = dir + "dxup_upscaler_inject.txt";
     DeleteFileA(dumpPath.c_str());
     DeleteFileA(profilePath.c_str());
+    DeleteFileA((dir + "dxup_upscaler.txt").c_str());
     // The 120th upscaled frame (DXUP reads the marker when it upscales first;
     // the motion vector replay's pipelines compile in the background, slowly
     // while the suite runs in parallel).
@@ -28137,7 +28161,9 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       if (step == 120 || step == 121)
         context->CopyResource(stillReads[step - 120].Get(), backBuffer.Get());
       swapChain->Present(0, 0);
-      if (!foundAt && !profilePath.empty() && GetFileAttributesA(profilePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+      std::string cameraEntry;
+      if (!foundAt && !profilePath.empty()
+       && readUpscalerCacheEntry(profilePath.substr(0, profilePath.find_last_of("\/") + 1), "camera", cameraEntry))
         foundAt = step;
     }
     uint32_t stillChanges = 0;
@@ -28160,13 +28186,14 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     DestroyWindow(window);
     if (!dxup)
       return 0;
-    FILE* file = profilePath.empty() ? nullptr : std::fopen(profilePath.c_str(), "r");
-    if (!file)
+    const std::string cacheDir = profilePath.substr(0, profilePath.find_last_of("\\/") + 1);
+    std::string entry;
+    if (profilePath.empty() || !readUpscalerCacheEntry(cacheDir, "camera", entry))
       return 20;
     unsigned slot = 99, offset = 99, layout = 99;
-    const int read = std::fscanf(file, "%u %u %u", &slot, &offset, &layout);
-    std::fclose(file);
+    const int read = std::sscanf(entry.c_str(), "%u %u %u", &slot, &offset, &layout);
     DeleteFileA(profilePath.c_str());
+    DeleteFileA((cacheDir + "dxup_upscaler.txt").c_str());
     std::printf("upscaler inject: camera cb%u+%u layout %u, found %u frames after it moved; %u pixels changed while "
       "it stood still\n", slot, offset, layout, foundAt > kStill ? foundAt - kStill : 0, stillChanges);
     if (read != 3 || slot != 0 || offset != 128 || layout != 0)
@@ -28332,18 +28359,19 @@ void main(uint2 id : SV_DispatchThreadID) {
       return 0;
     // The profile: color t0, depth t1, velocity t2, output u0, view size
     // cb0+0, jitter cb0+16 in pixels, ClipToPrevClip cb1+64.
-    FILE* file = profilePath.empty() ? nullptr : std::fopen(profilePath.c_str(), "r");
-    if (!file)
+    const std::string cacheDir = profilePath.substr(0, profilePath.find_last_of("\\/") + 1);
+    std::string entry;
+    if (profilePath.empty() || !readUpscalerCacheEntry(cacheDir, "auto", entry))
       return 20;
     unsigned long long hash = 0;
     unsigned slots[4] = {}, viewBuffer = 0, viewOffset = 0, jitterBuffer = 0, jitterOffset = 0, clipBuffer = 0, clipOffset = 0;
     int fromTexture = 1;
     float scale[2] = {};
-    const int read = std::fscanf(file, "%llx %u %u %u %u %d %u %u %u %u %f %f %u %u", &hash, &slots[0], &slots[1],
+    const int read = std::sscanf(entry.c_str(), "%llx %u %u %u %u %d %u %u %u %u %f %f %u %u", &hash, &slots[0], &slots[1],
       &slots[2], &slots[3], &fromTexture, &viewBuffer, &viewOffset, &jitterBuffer, &jitterOffset, &scale[0], &scale[1],
       &clipBuffer, &clipOffset);
-    std::fclose(file);
     DeleteFileA(profilePath.c_str());
+    DeleteFileA((cacheDir + "dxup_upscaler.txt").c_str());
     if (read != 14)
       return 21;
     std::printf("upscaler auto: slots %u %u %u %u, view %d cb%u+%u, jitter cb%u+%u (%.2f %.2f), clip cb%u+%u\n",

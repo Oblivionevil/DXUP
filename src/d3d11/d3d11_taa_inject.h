@@ -27,12 +27,13 @@
 //   again after a pause, and again when it is gone (new targets).
 // The upscaler runs at the scene's own size (DLAA, FSR and XeSS anti-
 // aliasing); dxgi.renderScale adds the speed. Camera, place and depth
-// direction are kept in dxup_upscaler_inject.txt next to the DLL.
+// direction are kept in dxup_upscaler.txt next to the DLL.
 
 #include <windows.h>
 #include <d3d11.h>
 
 #include "../util/util_paths.h"
+#include "../util/util_upscaler_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -644,7 +645,7 @@ namespace dxup {
         if (m_loaded) {
           m_camera = m_loadedCamera;
           m_state = State::Active;
-          logMessage(LogLevel::Warn, "upscalerInject: camera from %s", kCameraFile);
+          logMessage(LogLevel::Warn, "upscalerInject: camera from %s", upscaler_cache::kFile);
         } else {
           m_state = State::Calibrating;
           m_calibration = std::make_shared<d3d12::VelocityCalibration>();
@@ -904,26 +905,23 @@ namespace dxup {
     }
     uint32_t m_failPause = 0;
 
-    static constexpr const char* kCameraFile = "dxup_upscaler_inject.txt";
 
+    // The "camera" entry of dxup_upscaler.txt (util_upscaler_cache.h).
     void save() const {
-      FILE* out = dxupOpenSibling(kCameraFile, "w");
-      if (!out)
-        return;
-      std::fprintf(out, "%u %u %u\n", m_camera.slot, m_camera.offset, m_camera.layout);
-      std::fclose(out);
+      char line[64];
+      std::snprintf(line, sizeof(line), "%u %u %u", m_camera.slot, m_camera.offset, m_camera.layout);
+      upscaler_cache::write("camera", line);
     }
 
     void load() {
-      FILE* in = dxupOpenSibling(kCameraFile, "r");
-      if (!in)
+      std::string values;
+      if (!upscaler_cache::read("camera", values))
         return;
       unsigned slot = 0, offset = 0, layout = 0;
-      if (std::fscanf(in, "%u %u %u", &slot, &offset, &layout) == 3 && layout < 2 && slot < 14) {
+      if (std::sscanf(values.c_str(), "%u %u %u", &slot, &offset, &layout) == 3 && layout < 2 && slot < 14) {
         m_loaded = true;
         m_loadedCamera = { offset, layout, slot };
       }
-      std::fclose(in);
     }
 
     State    m_state = State::Observing;

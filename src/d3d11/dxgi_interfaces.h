@@ -12,6 +12,7 @@
 #ifdef _WIN32
 
 #include "../util/util_headless.h"
+#include "../util/util_upscaler_cache.h"
 #include <dxgi1_6.h>
 #include <d3d11.h>
 #include <d3d12.h>
@@ -827,13 +828,13 @@ namespace dxup {
       return false;
     // A game seen drawing its scene at its own size, not the back buffer's
     // (Trine 4): the buffers stay real-sized, DXUP's anti-aliasing runs at
-    // the scene's size (dxup_upscaler_fullsize.txt, written then).
-    static const bool fullSize = dxupSiblingExists("dxup_upscaler_fullsize.txt");
+    // the scene's size (fullsize in dxup_upscaler.txt, written then).
+    static const bool fullSize = upscaler_cache::has("fullsize");
     if (fullSize) {
       static bool logged = false;
       if (!logged)
         logMessage(LogLevel::Warn, "d3d11.upscalerQuality: the game draws its scene at a size of its own "
-          "(dxup_upscaler_fullsize.txt), the back buffer keeps its size");
+          "(fullsize in dxup_upscaler.txt), the back buffer keeps its size");
       logged = true;
       return false;
     }
