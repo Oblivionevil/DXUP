@@ -489,6 +489,12 @@ int main(int argc, char** argv) {
   HMODULE ours = LoadLibraryW((dir + L"dxup_d3d8.dll").c_str());
   windows.create = native ? reinterpret_cast<CreateFunction>(GetProcAddress(native, "Direct3DCreate8")) : nullptr;
   dxup.create = ours ? reinterpret_cast<CreateFunction>(GetProcAddress(ours, "Direct3DCreate8")) : nullptr;
+  // Windows has no 64-bit d3d8.dll: nothing to compare with (the 32-bit
+  // run is the comparison).
+  if (!windows.create && referenceDir.empty() && dxup.create && sizeof(void*) == 8) {
+    std::printf("skip: Windows has no 64-bit d3d8.dll to compare with\n0 passed, 0 failed, 1 skipped\n");
+    return 0;
+  }
   if ((!windows.create && referenceDir.empty()) || !dxup.create) {
     std::printf("FAIL: d3d8.dll (Windows %s, DXUP %s)\n", windows.create ? "ok" : "missing", dxup.create ? "ok" : "missing");
     return 1;

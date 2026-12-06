@@ -5793,10 +5793,41 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
 
 }
 
+// Anisotropic filtering the display driver forces on Direct3D 9 and 11 (AMD's
+// UMD AnisoDegree, set in its control panel), 0 when none: it applies to
+// Windows' runtime, not to Direct3D 12 underneath DXUP.
+static int driverAnisotropy() {
+  const wchar_t* const kClass = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+  int degree = 0;
+  for (int index = 0; index < 16 && !degree; index++) {
+    wchar_t key[256];
+    swprintf(key, 256, L"%s\\%04d\\UMD", kClass, index);
+    wchar_t text[16] = {};
+    DWORD size = sizeof(text) - sizeof(wchar_t), type = 0;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"AnisoDegree", RRF_RT_ANY, &type, text, &size) != ERROR_SUCCESS)
+      continue;
+    if (type == REG_DWORD)
+      degree = int(*reinterpret_cast<DWORD*>(text));
+    else if (type == REG_SZ || type == REG_BINARY)
+      degree = _wtoi(text);
+  }
+  return degree > 1 ? (std::min)(degree, 16) : 0;
+}
+
 int main(int argc, char** argv) {
   // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
   dxup::headless::installForThisThread();
   setvbuf(stdout, nullptr, _IONBF, 0);
+  // Windows' runtime is the reference: DXUP filters as the driver makes it
+  // (DXUP_CONFIG, inherited by the children; their dxup.conf stays below it).
+  if (!GetEnvironmentVariableA("DXUP_CONFIG", nullptr, 0)) {
+    if (const int degree = driverAnisotropy()) {
+      char setting[64];
+      std::snprintf(setting, sizeof(setting), "d3d11.samplerAnisotropy = %d", degree);
+      SetEnvironmentVariableA("DXUP_CONFIG", setting);
+      std::printf("note: the display driver forces %dx anisotropic filtering on Windows' Direct3D 9 - DXUP too (DXUP_CONFIG)\n", degree);
+    }
+  }
   bool dumpImages = false, memory = false;
   const char* filter = nullptr;
   int benchFrames = 0, benchDraws = 0;

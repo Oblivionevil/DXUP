@@ -48,7 +48,9 @@ game's own, and **Reset all** puts a game back to the global settings (or the
 global ones back to DXUP's defaults).
 Without the manager, put a `dxup.conf` next to the DLLs (it takes precedence
 over `games.cfg`). The environment variable `DXUP_CONFIG_FILE` can name a
-`dxup.conf` anywhere else, which then takes precedence over both. The manager
+`dxup.conf` anywhere else, which then takes precedence over both;
+`DXUP_CONFIG` holds settings itself, separated by `;` (for example
+`DXUP_CONFIG=d3d11.samplerAnisotropy = 16`), and comes over all of them. The manager
 offers these per game, and under
 **Direct3D 7-9** and **Advanced** the rarer ones (shader float rules, NaN
 depth, threads, barriers, the GPU identity). One `key = value` per line, `#`

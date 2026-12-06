@@ -299,9 +299,30 @@ namespace dxup {
     }
 #endif
 
+    std::string readConfigFiles();
+
     // Settings for this process: dxup.conf next to the DLL, else the game's
-    // block in games.cfg of the DXUP installation.
+    // block in games.cfg of the DXUP installation; then DXUP_CONFIG, settings
+    // in the environment separated by ';' (as DXVK_CONFIG), over the rest
+    // (the later line of a key wins).
     std::string readConfigFile() {
+      std::string text = readConfigFiles();
+#ifdef _WIN32
+      char env[2048] = {};
+      const DWORD length = GetEnvironmentVariableA("DXUP_CONFIG", env, DWORD(sizeof(env)));
+      if (length && length < sizeof(env)) {
+        std::string extra = env;
+        for (char& c : extra)
+          if (c == ';')
+            c = '\n';
+        text += "\n" + extra + "\n";
+        configSource() += (configSource().empty() ? "" : " + ") + std::string("DXUP_CONFIG");
+      }
+#endif
+      return text;
+    }
+
+    std::string readConfigFiles() {
 #ifdef _WIN32
       HMODULE module = nullptr;
       GetModuleHandleExW(
