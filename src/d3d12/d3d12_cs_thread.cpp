@@ -1632,7 +1632,7 @@ namespace dxup {
     }
     m_pacingSleptMs += sleepMs;
     if (++m_pacingFrames == 1000) {
-      double median = 0.0, p95 = 0.0, presentMedian = 0.0, presentP95 = 0.0, intervalMedian = 0.0, intervalP99 = 0.0;
+      double median = 0.0, p95 = 0.0, presentMedian = 0.0, presentP95 = 0.0, intervalMedian = 0.0, intervalP99 = 0.0, intervalMean = 0.0;
       if (!m_frameLatencies.empty()) {
         std::sort(m_frameLatencies.begin(), m_frameLatencies.end());
         median = m_frameLatencies[m_frameLatencies.size() / 2];
@@ -1647,12 +1647,17 @@ namespace dxup {
         std::sort(m_presentIntervals.begin(), m_presentIntervals.end());
         intervalMedian = m_presentIntervals[m_presentIntervals.size() / 2];
         intervalP99 = m_presentIntervals[m_presentIntervals.size() * 99 / 100];
+        // (The rate: the median snaps to the compositor's steps when it runs
+        // slower than the display, as beside a VRR game.)
+        for (double interval : m_presentIntervals)
+          intervalMean += interval;
+        intervalMean /= double(m_presentIntervals.size());
       }
       // The marker asks for them; else with the info log.
       static const bool asked = dxupSiblingExists("dxup_latency_stats.txt");
-      logMessage(asked ? LogLevel::Warn : LogLevel::Info, "frame latency: frame start to GPU done %.2f ms (p95 %.2f), to Present and GPU done %.2f ms (p95 %.2f), Present every %.2f ms (p99 %.2f) over %zu frames; "
+      logMessage(asked ? LogLevel::Warn : LogLevel::Info, "frame latency: frame start to GPU done %.2f ms (p95 %.2f), to Present and GPU done %.2f ms (p95 %.2f), Present every %.2f ms (p99 %.2f, mean %.2f) over %zu frames; "
         "low latency %s: held back %.3f ms a frame, margin %.2f ms, %llu frames late so far",
-        median, p95, presentMedian, presentP95, intervalMedian, intervalP99, m_frameLatencies.size(), m_lowLatency ? "on" : "off", m_pacingSleptMs / m_pacingFrames,
+        median, p95, presentMedian, presentP95, intervalMedian, intervalP99, intervalMean, m_frameLatencies.size(), m_lowLatency ? "on" : "off", m_pacingSleptMs / m_pacingFrames,
         m_latencyPacer.marginMs(), static_cast<unsigned long long>(m_latencyPacer.lateFrames()));
       m_frameLatencies.clear();
       m_presentLatencies.clear();

@@ -11902,7 +11902,7 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       ReleaseDC(nullptr, screen);
       const double rate = refresh >= 130 ? 125.0 : (std::max)(refresh, 30) * 0.5;
       const double step = 1000.0 / rate;
-      struct Numbers { double toPresent = 0.0, every = 0.0, p99 = 0.0; };
+      struct Numbers { double toPresent = 0.0, every = 0.0, p99 = 0.0, mean = 0.0; };
       auto run = [&](const char* mode, Numbers& numbers) {
         const std::string config = formatString("dxgi.maxFrameRate = %.1f\ndxgi.frameLimiter = %s\n", rate, mode);
         const std::string argument = formatString("--frame-limiter-child %.3f", step);
@@ -11917,7 +11917,7 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
           const size_t every = at == std::string::npos ? at : text.find("Present every ", at);
           if (every != std::string::npos
            && std::sscanf(text.c_str() + at + std::strlen(kLine), "%lf", &numbers.toPresent) == 1
-           && std::sscanf(text.c_str() + every, "Present every %lf ms (p99 %lf", &numbers.every, &numbers.p99) == 2)
+           && std::sscanf(text.c_str() + every, "Present every %lf ms (p99 %lf, mean %lf", &numbers.every, &numbers.p99, &numbers.mean) == 3)
             return true;
         }
         error = "no statistics in the child's log";
@@ -11932,8 +11932,10 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
           break;
         std::printf("  frame limiter %.1f fps: latency %.2f ms to Present, every %.2f ms (p99 %.2f); smooth %.2f ms, every %.2f ms (p99 %.2f)\n",
           rate, latency.toPresent, latency.every, latency.p99, smooth.toPresent, smooth.every, smooth.p99);
-        if (std::abs(latency.every - step) > step * 0.06 || std::abs(smooth.every - step) > step * 0.06)
-          error = formatString("Presents every %.2f ms (latency), %.2f ms (smooth), %.2f ms asked for", latency.every, smooth.every, step);
+        // The rate by the mean (the median snaps to the compositor's steps
+        // when it runs slower than the display, as beside a VRR game).
+        if (std::abs(latency.mean - step) > step * 0.06 || std::abs(smooth.mean - step) > step * 0.06)
+          error = formatString("Presents every %.2f ms (latency), %.2f ms (smooth) on average, %.2f ms asked for", latency.mean, smooth.mean, step);
         else if (latency.toPresent > smooth.toPresent - step * 0.5)
           error = formatString("%.2f ms from a frame's start to its Present (latency), %.2f ms (smooth)", latency.toPresent, smooth.toPresent);
         else if (smooth.p99 > latency.p99 - step * 0.1)
