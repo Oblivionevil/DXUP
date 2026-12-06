@@ -3096,10 +3096,18 @@ namespace dxup {
     }
 
     IBackendSampler* GetBackendSampler() const { return static_cast<IBackendSampler*>(bindData(0)); }
+    // The same with bias more on its mip level of detail (the scene drawn
+    // scaled inside its targets: textures as sharp as at the whole size).
+    // Made on first use.
+    IBackendSampler* GetScaledBackendSampler(float bias);
 
   private:
     D3D11_SAMPLER_DESC  m_desc;
     Rc<IBackendSampler> m_sampler;
+    std::mutex          m_scaledMutex;
+    Rc<IBackendSampler> m_scaledSampler;
+    float               m_scaledBias = 0.0f;
+    std::vector<Rc<IBackendSampler>> m_oldScaledSamplers;
 
     D3D10SamplerState m_d3d10{this};
   };
@@ -6516,6 +6524,23 @@ namespace dxup {
   inline D3D11SamplerState::~D3D11SamplerState() {
     if (m_device)
       m_device->forgetSamplerState(m_desc, this);
+  }
+
+  inline IBackendSampler* D3D11SamplerState::GetScaledBackendSampler(float bias) {
+    std::lock_guard<std::mutex> lock(m_scaledMutex);
+    if (!m_scaledSampler || m_scaledBias != bias) {
+      D3D11_SAMPLER_DESC desc = m_desc;
+      desc.MipLODBias = (std::max)(-16.0f, (std::min)(15.99f, desc.MipLODBias + bias));
+      Rc<IBackendSampler> sampler = m_device ? m_device->GetBackendDevice()->createSampler(&desc) : nullptr;
+      if (!sampler)
+        return GetBackendSampler();
+      // (The previous one may still be bound: kept until the state goes.)
+      if (m_scaledSampler)
+        m_oldScaledSamplers.push_back(std::move(m_scaledSampler));
+      m_scaledSampler = std::move(sampler);
+      m_scaledBias = bias;
+    }
+    return m_scaledSampler.get();
   }
 
   inline D3D11BlendState::~D3D11BlendState() {

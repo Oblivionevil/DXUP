@@ -1251,7 +1251,14 @@ namespace dxup {
         m_backendCtx->setViewports(0, nullptr);
       }
       m_injectViewportJittered = false;
-      m_injectViewportScaled = false;
+      if (m_injectViewportScaled) {
+        // (The pixel shader's samplers without the scaled scene's bias.)
+        m_injectViewportScaled = false;
+        for (UINT slot = 0; slot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT_MAX; slot++) {
+          if (m_state.ps.samplers[slot])
+            m_backendCtx->bindSampler(ShaderStage::Pixel, slot, getBackendSampler(m_state.ps.samplers[slot]));
+        }
+      }
       if (!rasterizerScissorEnabled())
         applyRasterizerScissorState();
     }
@@ -2815,7 +2822,14 @@ namespace dxup {
       // The viewports change behind applyRasterizerScissorState's back.
       invalidateSentScissors();
       m_injectViewportJittered = on;
-      m_injectViewportScaled = scaled;
+      if (m_injectViewportScaled != scaled) {
+        m_injectViewportScaled = scaled;
+        // The pixel shader's samplers with or without the scaled scene's bias.
+        for (UINT slot = 0; slot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT_MAX; slot++) {
+          if (m_state.ps.samplers[slot])
+            m_backendCtx->bindSampler(ShaderStage::Pixel, slot, stageSampler(ShaderStage::Pixel, m_state.ps.samplers[slot]));
+        }
+      }
       m_injectScaledDraws |= scaled;
       m_injectJitterFrame = m_injectTaa ? m_injectTaa->frame() : 0;
       if (!m_state.rs.numViewports)
@@ -7517,7 +7531,7 @@ namespace dxup {
         }
         for (UINT slot = 0; slot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT_MAX; slot++) {
           if (state.samplers[slot])
-            m_backendCtx->bindSampler(stage, slot, getBackendSampler(state.samplers[slot]));
+            m_backendCtx->bindSampler(stage, slot, stageSampler(stage, state.samplers[slot]));
         }
       };
       reapplyStage(ShaderStage::Vertex, m_state.vs);
@@ -8832,7 +8846,7 @@ namespace dxup {
 
         ID3D11SamplerState* sampler = ppSamplers ? ppSamplers[i] : nullptr;
         if (replaceContextReference(stateSlots[slot], sampler)) {
-          IBackendSampler* backendSampler = getBackendSampler(stateSlots[slot]);
+          IBackendSampler* backendSampler = stageSampler(stage, stateSlots[slot]);
           m_backendCtx->bindSampler(stage, slot, backendSampler);
         }
       }
@@ -8906,6 +8920,16 @@ namespace dxup {
     }
     static IBackendSampler* getBackendSampler(ID3D11SamplerState* sampler) {
       if (!sampler) return nullptr;
+      return static_cast<D3D11SamplerState*>(sampler)->GetBackendSampler();
+    }
+    // Pixel shader samplers of draws scaled inside their targets: their mip
+    // level of detail biased by log2 of the scale (textures as sharp as at the
+    // whole size, as upscalers expect).
+    IBackendSampler* stageSampler(ShaderStage stage, ID3D11SamplerState* sampler) {
+      if (!sampler)
+        return nullptr;
+      if (stage == ShaderStage::Pixel && m_injectViewportScaled && m_injectScale < 1.0f)
+        return static_cast<D3D11SamplerState*>(sampler)->GetScaledBackendSampler(std::log2(m_injectScale));
       return static_cast<D3D11SamplerState*>(sampler)->GetBackendSampler();
     }
     static IBackendImage* getBackendImage(ID3D11Resource* res) {
