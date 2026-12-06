@@ -3143,6 +3143,21 @@ namespace dxup {
         return;
       }
       const taa_inject::Candidate camera = m_injectTaa->camera();
+      // The camera in use checked against the picture now and then
+      // (InjectTaa::validationWanted), before the upscaler writes into it.
+      if (m_injectTaa->validationWanted()) {
+        auto validation = m_injectTaa->validation();
+        const uint32_t generation = validation->generation;
+        injectOnBackend([colorImage, colorFormat, depthImage, cameras, frame, camera, validation, generation](IBackendContext* backend) {
+          std::vector<uint8_t> current, previous;
+          float rows[1][16] = {};
+          if (!cameras->pair(camera.slot, frame, current, previous)
+           || !taa_inject::clipToPrevClip(current, previous, camera.offset, camera.layout, rows[0]))
+            return;
+          static_cast<d3d12::D3D12BackendContext*>(backend)->calibrateCamera(colorImage, colorFormat, depthImage,
+            DXGI_FORMAT_UNKNOWN, 1, rows, validation, generation);
+        });
+      }
       auto ready = m_injectReady;
       auto infinite = m_injectTaa->depthInfinite();
       injectOnBackend([colorImage, request, cameras, frame, camera, ready, atPresent, infinite](IBackendContext* backend) mutable {
