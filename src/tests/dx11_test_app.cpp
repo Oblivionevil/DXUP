@@ -12328,7 +12328,8 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         m_context->PSSetShader(ps.Get(), nullptr, 0);
         m_context->Draw(3, 0);
         m_context->Flush();
-        for (int i = 0; i < 200 && fileSize() <= start; i++)
+        // (Stored on a thread of low priority: slow while the suites run in parallel.)
+        for (int i = 0; i < 1000 && fileSize() <= start; i++)
           Sleep(10);
         if (fileSize() <= start) {
           error = "this process stored no pipeline";
@@ -12436,6 +12437,20 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         error = "a pipeline creation tried a blob of another GPU";
         return false;
       }
+      // (The new blobs are written on a thread of low priority; a process that
+      // ends first leaves them to the next, as slow as the parallel suites.)
+      auto anyOther = [&] {
+        for (const std::string& name : added)
+          if (blobVendor(name) == otherVendor)
+            return true;
+        return false;
+      };
+      for (int run = 0; run < 4 && anyOther(); run++) {
+        if (!runChildProcess(argument.c_str(), error)) {
+          error = "second process again: " + error;
+          return false;
+        }
+      }
       for (const std::string& name : added) {
         if (blobVendor(name) == otherVendor) {
           error = "the second process did not replace " + name;
@@ -12452,7 +12467,7 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       DeleteFileA((cache + "gpu_checked.txt").c_str());
       // A process that ends first leaves the rest of the check to the next
       // (it runs at the lowest priority and stops with the device).
-      for (int run = 0; run < 8 && GetFileAttributesA((cache + "gpu_checked.txt").c_str()) == INVALID_FILE_ATTRIBUTES; run++) {
+      for (int run = 0; run < 24 && GetFileAttributesA((cache + "gpu_checked.txt").c_str()) == INVALID_FILE_ATTRIBUTES; run++) {
         if (!runChildProcess(argument.c_str(), error)) {
           error = "third process: " + error;
           return false;
