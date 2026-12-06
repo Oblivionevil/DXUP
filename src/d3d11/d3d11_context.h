@@ -2273,11 +2273,18 @@ namespace dxup {
         m_backendCtx->executeOnBackend(std::move(fn));
     }
 
-    // The game's TAA pass took over (d3d11.upscalerAuto found one, also a
-    // pixel shader pass: two TAAs on top of each other are worse than one).
+    // d3d11.upscalerAuto found a TAA pass of the game's (also a pixel shader
+    // pass DXUP cannot replace).
+    bool gameTaaSeen() const {
+      return m_autoTaa && (m_autoTaa->state() != AutoTaa::State::Searching || m_autoTaa->sawDrawTaa());
+    }
+
+    // The game's TAA pass took over: two TAAs on top of each other are worse
+    // than one (also with d3d11.upscalerInject, which older DXUP Managers
+    // wrote: Kena ran the game's pass replaced by FSR and DXUP's own FSR on
+    // top, one upscaler made anew for each in every frame - 26 fps).
     bool injectTakenOver() {
-      if (!m_injectTaa || m_overrides.upscalerInject || !m_autoTaa
-       || (m_autoTaa->state() == AutoTaa::State::Searching && !m_autoTaa->sawDrawTaa()))
+      if (!m_injectTaa || !gameTaaSeen())
         return false;
       if (m_injectViewportJittered)
         setInjectJitter(false);
@@ -2464,7 +2471,7 @@ namespace dxup {
           used = true;
           continue;
         }
-        if (injectTakenOver() || !(m_injectTaa || m_overrides.upscalerInject || injectWanted()))
+        if (injectTakenOver() || !(m_injectTaa || (m_overrides.upscalerInject && !gameTaaSeen()) || injectWanted()))
           continue;
         ensureInjectTaa();
         if (m_injectTaa->state() == InjectTaa::State::Failed)
@@ -7467,7 +7474,7 @@ namespace dxup {
         setInjectJitter(false);
       }
       if (upscalerNow() && !m_isDeferred) {
-        if (!injectTakenOver() && (m_injectTaa || m_overrides.upscalerInject || injectWanted()))
+        if (!injectTakenOver() && (m_injectTaa || (m_overrides.upscalerInject && !gameTaaSeen()) || injectWanted()))
           injectObserveDraw();
       } else if (injectRecording()) {
         recordInjectDraw();
