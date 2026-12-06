@@ -3154,6 +3154,14 @@ namespace dxup {
           if (!cameras->pair(camera.slot, frame, current, previous)
            || !taa_inject::clipToPrevClip(current, previous, camera.offset, camera.layout, rows[0]))
             return;
+          // Only frames in which the camera moves say anything: standing
+          // still, its motion is no motion, as good as no motion by itself
+          // (moving things in the picture then make both equally wrong).
+          float moved = 0.0f;
+          for (int i = 0; i < 16; i++)
+            moved = (std::max)(moved, std::fabs(rows[0][i] - ((i % 5) == 0 ? 1.0f : 0.0f)));
+          if (moved < 1e-5f)
+            return;
           static_cast<d3d12::D3D12BackendContext*>(backend)->calibrateCamera(colorImage, colorFormat, depthImage,
             DXGI_FORMAT_UNKNOWN, 1, rows, validation, generation);
         });

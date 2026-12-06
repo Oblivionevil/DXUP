@@ -422,8 +422,9 @@ namespace dxup {
     const std::vector<taa_inject::Candidate>& calibrationCandidates() const { return m_candidates; }
     const std::shared_ptr<d3d12::VelocityCalibration>& calibration() const { return m_calibration; }
     // Upscaling: every 600 frames the camera in use is measured again for 40
-    // frames (against no motion, as when it was found); worse than no motion
-    // twice in a row and it is measured anew (a level of DXUP's ladder back).
+    // frames (against no motion, as when it was found; only frames in which
+    // it moves count); worse than no motion twice in a row and it is measured
+    // anew (a level of DXUP's ladder back).
     bool validationWanted() const { return m_state == State::Active && (m_activeFrames % 600) < 40 && m_activeFrames >= 600; }
     const std::shared_ptr<d3d12::VelocityCalibration>& validation() const { return m_validation; }
     taa_inject::Candidate camera() const { return m_camera; }
@@ -506,7 +507,7 @@ namespace dxup {
       // Too little measured or too little motion: no verdict.
       if (frames < 20 || still / frames < 0.02)
         return;
-      const bool worse = error >= still * 0.95;
+      const bool worse = error >= still;
       logMessage(LogLevel::Info, "upscalerInject: camera check over %u frames: error %.3f, still %.3f%s", frames,
         error / frames, still / frames, worse ? " (no better than no motion)" : "");
       m_badChecks = worse ? m_badChecks + 1 : 0;

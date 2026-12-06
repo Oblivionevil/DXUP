@@ -10,6 +10,8 @@
 //   adoptWindow, the swap chains' windows) refuses activation and places
 //   new top-level windows off the desktop; a subclass keeps them there
 //   (games move their windows to the monitor for borderless full screen).
+//   Windows of other threads are adopted as soon as they are shown or come
+//   to the front (a WinEvent watcher thread, startWatcher).
 // - DXGI swap chains stay windowed (full screen is only pretended) and do
 //   not report occlusion (dxgi_interfaces.h); a cursor clip on the
 //   process's window is let go at each Present.
@@ -175,10 +177,61 @@ namespace dxup::headless {
     return CallNextHookEx(nullptr, code, wParam, lParam);
   }
 
-  // The CBT hook on the calling thread (once per thread and module).
+  // Windows of threads DXUP's hooks do not cover yet (made before DXUP was
+  // loaded, or on a thread of their own before a swap chain names them): a
+  // thread of DXUP's watches this process's windows being shown or brought
+  // to the front and adopts them at once (out of context, in this process).
+  inline void CALLBACK windowEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
+    if (object != OBJID_WINDOW || child != CHILDID_SELF || !topLevel(window))
+      return;
+    adoptWindow(window);
+    if (event == EVENT_SYSTEM_FOREGROUND)
+      giveFrontAway(window);
+  }
+
+  inline DWORD WINAPI watchThread(void*) {
+    const DWORD process = GetCurrentProcessId();
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &windowEvent, process, 0, WINEVENT_OUTOFCONTEXT);
+    SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, &windowEvent, process, 0, WINEVENT_OUTOFCONTEXT);
+    // The windows there already.
+    EnumWindows([](HWND window, LPARAM) -> BOOL {
+      DWORD owner = 0;
+      GetWindowThreadProcessId(window, &owner);
+      if (owner == GetCurrentProcessId() && IsWindowVisible(window))
+        adoptWindow(window);
+      return TRUE;
+    }, 0);
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0)
+      DispatchMessageW(&message);
+    return 0;
+  }
+
+  // One watcher per process (the first of DXUP's modules or the test
+  // program); its module stays loaded (the thread runs its code).
+  inline void startWatcher() {
+    wchar_t name[64];
+    wsprintfW(name, L"Local\\DXUP.Headless.%lu", GetCurrentProcessId());
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, name);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+      if (mutex)
+        CloseHandle(mutex);
+      return;
+    }
+    // (The mutex stays open: its name marks the watcher for the process.)
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&watchThread), &self);
+    if (HANDLE thread = CreateThread(nullptr, 64 * 1024, &watchThread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))
+      CloseHandle(thread);
+  }
+
+  // The CBT hook on the calling thread (once per thread and module) and the
+  // process's window watcher.
   inline void installForThisThread() {
-    if (enabled())
-      installForThread(GetCurrentThreadId());
+    if (!enabled())
+      return;
+    installForThread(GetCurrentThreadId());
+    startWatcher();
   }
 
   // A cursor clip on this process's window (games confine the cursor to
