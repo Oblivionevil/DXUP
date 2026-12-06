@@ -360,6 +360,14 @@ namespace dxup {
     // with no motion. Every eighth frame the image is compared with the one
     // eight frames before (the same jitter) by the still probe.
     bool stillUpscaling() const { return m_state == State::Calibrating && m_stillMode; }
+    // While the camera is measured: upscaled all the same when DXUP's motion
+    // vector replay draws most of the scene again (its motion includes the
+    // camera's; what it leaves, the sky, counts as still). Per mille of the
+    // scene's draws drawn again, from the worker (prepareMotionReplay).
+    const std::shared_ptr<std::atomic<uint32_t>>& replayCoverage() const { return m_replayCoverage; }
+    bool upscalingWhileMeasuring() const {
+      return m_state == State::Calibrating && !m_stillMode && m_replayCoverage->load(std::memory_order_relaxed) >= 700;
+    }
     bool stillProbeFrame() const { return (m_frame % 8) == 0; }
     // A change in the camera buffers drops the history (not for a quiet
     // image, whose buffers change all the time).
@@ -543,7 +551,16 @@ namespace dxup {
       updateStillMode();
       if (m_stillMode)
         return;
-      if (++m_calibrateFrames > 7200) {
+      if (m_calibrateFrames++ == 0)
+        m_calibrateStart = GetTickCount64();
+      if (upscalingWhileMeasuring() && !m_replayNoted) {
+        m_replayNoted = true;
+        logMessage(LogLevel::Warn, "upscalerInject: %u per mille of the scene's draws drawn again - upscaling while the camera "
+          "is measured", m_replayCoverage->load(std::memory_order_relaxed));
+      }
+      // (A minute at least: 7200 frames are 9 seconds at 800 fps. Upscaled
+      // through the replay meanwhile, the search goes on.)
+      if (m_calibrateFrames > 7200 && GetTickCount64() - m_calibrateStart > 60000 && !upscalingWhileMeasuring()) {
         // A still camera (menus): again later, from the scene on.
         restart("upscalerInject: the camera could not be measured (too little motion?) - again later", 3600);
         return;
@@ -830,6 +847,9 @@ namespace dxup {
     std::shared_ptr<taa_inject::CameraStore> m_cameras = std::make_shared<taa_inject::CameraStore>();
     std::vector<taa_inject::Candidate> m_candidates;
     uint32_t m_calibrateFrames = 0;
+    uint64_t m_calibrateStart = 0;
+    bool     m_replayNoted = false;
+    std::shared_ptr<std::atomic<uint32_t>> m_replayCoverage = std::make_shared<std::atomic<uint32_t>>(0);
     // Upscaling while the camera stands still (updateStillMode).
     uint32_t m_stillFrames = 0;
     bool     m_stillMode = false;

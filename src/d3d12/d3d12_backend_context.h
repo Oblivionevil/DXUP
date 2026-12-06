@@ -430,6 +430,9 @@ namespace dxup::d3d12 {
     void endDeferredInject(bool capture, uint64_t frame);
     // Added to every viewport set from now on (and to the bound ones).
     void setViewportShift(float x, float y);
+    // Where prepareMotionReplay tells how much of the scene it draws again
+    // (per mille of the captured draws; InjectTaa::upscalingWhileMeasuring).
+    void setMotionCoverageSink(std::shared_ptr<std::atomic<uint32_t>> sink) { m_motionCoverage = std::move(sink); }
     // At Present: the frame without its interface at presentImage's size for
     // frame generation (null: none this frame); kept until the frame after.
     ID3D12Resource* takeFrameGenerationHudless(IBackendImage* presentImage);
@@ -1574,6 +1577,7 @@ namespace dxup::d3d12 {
     std::shared_ptr<DeferredInjectTable> m_deferredInject;
     bool                         m_deferredInjectHeld = false;
     float                        m_viewportShift[2] = {};
+    std::shared_ptr<std::atomic<uint32_t>> m_motionCoverage;
     uint64_t                     m_motionHeldBytes[2] = {};
     std::vector<std::pair<uint32_t, uint32_t>> m_motionPairs;   // this frame's draw, last frame's
     static constexpr uint32_t    kMotionSrvDescriptors = 16384;

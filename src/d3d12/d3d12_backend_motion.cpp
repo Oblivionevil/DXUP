@@ -626,6 +626,8 @@ float2 main(In i) : SV_Target {
       m_motionPairs[kept++] = pair;
     }
     m_motionPairs.resize(kept);
+    if (m_motionCoverage)
+      m_motionCoverage->store(current.empty() ? 0u : uint32_t(kept * 1000 / current.size()), std::memory_order_relaxed);
     if (report)
       logMessage(LogLevel::Warn, "upscaler motion debug: %zu draws captured, %zu last frame, %zu paired, %u written in place, "
         "%u shaders not copyable, %u compiling, %zu drawn again", current.size(), previous.size(), paired, written,

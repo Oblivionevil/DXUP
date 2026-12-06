@@ -2116,6 +2116,10 @@ namespace dxup {
       static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
       const float ratio = kRatios[(std::min)(upscalerQualityNow(), 4u)];
       m_injectTaa->setJitterPhases(uint32_t(8.0f * ratio * ratio + 0.5f));
+      auto coverage = m_injectTaa->replayCoverage();
+      m_backendCtx->executeOnBackend([coverage](IBackendContext* backend) {
+        static_cast<d3d12::D3D12BackendContext*>(backend)->setMotionCoverageSink(coverage);
+      });
     }
 
     void injectObserveDraw() {
@@ -2204,7 +2208,8 @@ namespace dxup {
         // pixels, a different part each frame: flickering glow).
         const bool equalDepth = e.depthFunc == D3D11_COMPARISON_EQUAL || e.depthFunc == D3D11_COMPARISON_LESS_EQUAL
           || e.depthFunc == D3D11_COMPARISON_GREATER_EQUAL;
-        const bool jitter = (m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling())
+        const bool jitter = (m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling()
+            || m_injectTaa->upscalingWhileMeasuring())
           && (!m_injectTaa->inserted() || (equalDepth && !e.swapChainTarget))
           && m_injectReady->load(std::memory_order_relaxed);
         // Recorded for the motion of moving objects: the jittered scene
@@ -2660,6 +2665,21 @@ namespace dxup {
       });
     }
 
+    // The upscaler with the camera's motion unknown (InjectTaa::
+    // upscalingWhileMeasuring): the motion vector replay's motion only.
+    void runReplayOnlyUpscale(d3d12::D3D12BackendImage* colorImage, d3d12::UpscaleRequest request, bool atPresent) {
+      std::memset(request.clipRows, 0, sizeof(request.clipRows));
+      request.clipRows[0] = request.clipRows[5] = request.clipRows[10] = request.clipRows[15] = 1.0f;
+      auto ready = m_injectReady;
+      injectOnBackend([colorImage, request, ready, atPresent](IBackendContext* backend) {
+        auto* d3d12Backend = static_cast<d3d12::D3D12BackendContext*>(backend);
+        if (atPresent)
+          d3d12Backend->deferInjectedUpscale(request, ready);
+        else
+          ready->store(d3d12Backend->runInjectedUpscaler(colorImage, request), std::memory_order_relaxed);
+      });
+    }
+
     // d3d11.upscalerQuality while a swap chain's buffers were made smaller
     // for it (not Direct3D 9's), unless the game was seen drawing at a size
     // of its own (dxup_upscaler_fullsize.txt: the back buffer keeps its size).
@@ -3001,8 +3021,11 @@ namespace dxup {
           });
         }
         auto candidates = m_injectTaa->calibrationCandidates();
-        if (candidates.empty())
+        if (candidates.empty()) {
+          if (m_injectTaa->upscalingWhileMeasuring())
+            runReplayOnlyUpscale(colorImage, request, atPresent);
           return;
+        }
         auto calibration = m_injectTaa->calibration();
         const uint32_t generation = calibration->generation;   // written on this thread only
         injectOnBackend([colorImage, colorFormat, depthImage, cameras, frame, candidates, calibration, generation](IBackendContext* backend) {
@@ -3019,6 +3042,10 @@ namespace dxup {
           static_cast<d3d12::D3D12BackendContext*>(backend)->calibrateCamera(colorImage, colorFormat, depthImage,
             DXGI_FORMAT_UNKNOWN, uint32_t(count), rows, calibration, generation);
         });
+        // Most of the scene drawn again with its motion: upscaled meanwhile,
+        // the camera (sky, what is not drawn again) counted as still.
+        if (m_injectTaa->upscalingWhileMeasuring())
+          runReplayOnlyUpscale(colorImage, request, atPresent);
         return;
       }
       const taa_inject::Candidate camera = m_injectTaa->camera();
