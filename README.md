@@ -192,6 +192,15 @@ mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at
 Present; the interface stays out of the upscaler and is laid on top. Only for
 games that render at their swap chain's size.
 
+## Screenshots
+
+An empty file `dxup_screenshot.txt` next to DXUP's DLLs makes DXUP save the
+next presented picture (after its upscaling and sharpening, without its own
+overlays) as `dxup_screenshot_<date>_<time>.png` and delete the file; a name
+written into it is used instead (relative to the DLL's folder, or a full
+path). The picture is read back on the GPU, so the game need not be the
+window in front.
+
 ## Status and known issues
 
 - DXUP is tested on one PC with an NVIDIA GeForce RTX 5090. Other NVIDIA,

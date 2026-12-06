@@ -1687,6 +1687,54 @@ namespace dxup {
     GlitchDetector               m_glitches;
     uint64_t                     m_traceGoLastCheck = 0;   // GetTickCount64
 
+    // Screenshots: dxup_screenshot.txt next to the DLL (looked for four
+    // times a second) takes one of the next presented picture and goes. It
+    // may hold the file name (relative to the DLL's folder, or a full path);
+    // empty, dxup_screenshot_<date>_<time>.png. The picture is read back on
+    // the GPU, so any window may be in front.
+    void checkScreenshotRequest() {
+      const uint64_t now = GetTickCount64();
+      if (now - m_screenshotLastCheck < 250)
+        return;
+      m_screenshotLastCheck = now;
+      const std::wstring marker = dxupSiblingPathW(L"dxup_screenshot.txt");
+      if (marker.empty() || GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return;
+      std::string name;
+      if (FILE* file = _wfopen(marker.c_str(), L"rb")) {
+        char text[MAX_PATH * 2] = {};
+        const size_t read = std::fread(text, 1, sizeof(text) - 1, file);
+        std::fclose(file);
+        name.assign(text, read);
+      }
+      DeleteFileW(marker.c_str());
+      while (!name.empty() && (name.back() == '\r' || name.back() == '\n' || name.back() == ' ' || name.back() == '\t'))
+        name.pop_back();
+      while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '\xEF' || name.front() == '\xBB'
+          || name.front() == '\xBF'))
+        name.erase(name.begin());
+      if (name.empty()) {
+        SYSTEMTIME time = {};
+        GetLocalTime(&time);
+        char generated[64];
+        sprintf_s(generated, "dxup_screenshot_%04u%02u%02u_%02u%02u%02u_%03u.png", time.wYear, time.wMonth, time.wDay,
+          time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
+        name = generated;
+      }
+      std::wstring path;
+      const int length = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), int(name.size()), nullptr, 0);
+      path.resize(size_t(length));
+      MultiByteToWideChar(CP_UTF8, 0, name.c_str(), int(name.size()), path.data(), length);
+      const bool absolute = path.size() > 2 && (path[1] == L':' || (path[0] == L'\\' && path[1] == L'\\'));
+      if (!absolute)
+        path = dxupSiblingPathW(path.c_str());
+      std::lock_guard<std::mutex> lock(m_screenshotMutex);
+      m_screenshotPath = std::move(path);
+    }
+    std::mutex                   m_screenshotMutex;
+    std::wstring                 m_screenshotPath;   // taken at the next preparePresent
+    uint64_t                     m_screenshotLastCheck = 0;
+
     bool traceGoDue() {
       const uint64_t now = GetTickCount64();
       if (now - m_traceGoLastCheck < 2000)
@@ -1953,6 +2001,8 @@ namespace dxup {
           logMessage(LogLevel::Warn, "draw trace: go");
         }
       }
+      if (!(flags & DXGI_PRESENT_TEST))
+        checkScreenshotRequest();
       if (dxupFrameDumpEnabled() && !(flags & DXGI_PRESENT_TEST)) {
         const uint32_t frame = ++m_dumpPresentCount;
         detectGlitches(frame);
@@ -2367,6 +2417,17 @@ namespace dxup {
         } else {
           backendContext->copyImage(presentImage, {}, m_proxyBackendImage, {});
         }
+      }
+      // A screenshot asked for (dxup_screenshot.txt): the picture as DXUP made
+      // it, without its own overlays.
+      if (presentImage) {
+        std::wstring screenshot;
+        {
+          std::lock_guard<std::mutex> lock(m_screenshotMutex);
+          screenshot.swap(m_screenshotPath);
+        }
+        if (!screenshot.empty())
+          static_cast<d3d12::D3D12BackendContext*>(backendContext)->saveScreenshot(presentImage, std::move(screenshot));
       }
       if (fpsOverlayShown() && m_proxyBackendImage && presentImage)
         m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backendContext), presentImage);

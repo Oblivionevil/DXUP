@@ -399,6 +399,10 @@ namespace dxup::d3d12 {
     // into it after the injected upscaler's place: the frame without its
     // interface (on the worker, from the application thread's draw).
     void captureHudless(IBackendImage* backBuffer);
+    // A screenshot of image (a swap chain buffer) into path: read back now
+    // (waits for the GPU once), written as a PNG on a thread of its own
+    // (d3d12_backend_screenshot.cpp).
+    bool saveScreenshot(IBackendImage* image, std::wstring path);
     // The scene color before its first transparent draw (the opaque part):
     // the reactive mask of transparencies is where the frame differs from
     // it. dropOpaqueScene: an opaque draw came after it.

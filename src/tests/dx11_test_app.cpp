@@ -12,6 +12,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <d3d10_1.h>
+#include <wincodec.h>
 
 #include "../d3d12/d3d12_dxbc.h"
 #include "../util/util_live.h"
@@ -540,6 +541,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_motion_deferred", &Dx11TestApp::testUpscalerMotionDeferred},
         {"upscaler_motion_deferred_all", &Dx11TestApp::testUpscalerMotionDeferredAll},
         {"upscaler_pixel_shader_taa", &Dx11TestApp::testUpscalerPixelShaderTaa},
+        {"screenshot", &Dx11TestApp::testScreenshot},
         {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
@@ -11466,6 +11468,16 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         return false;
       }
       return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child deferred_all", error);
+    }
+
+    // dxup_screenshot.txt: DXUP saves the presented picture as a PNG (read
+    // back on the GPU, so any window may be in front).
+    bool testScreenshot(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildProcess("--screenshot-child", error);
     }
 
     // A game whose TAA is a pixel shader pass (history ping-pong, a velocity
@@ -26947,6 +26959,118 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     return !cameraKnown && ownFrames ? 42 : 0;
   }
 
+  // See testScreenshot: a 256x256 swap chain cleared to a blue-ish colour
+  // with a red top left quadrant; dxup_screenshot.txt asks DXUP for a
+  // screenshot, which is decoded and checked. Returns 0 or the failed step.
+  int runScreenshotChild() {
+    char dllPath[MAX_PATH] = {};
+    HMODULE module = GetModuleHandleA("d3d11.dll");
+    if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
+      return 2;
+    std::string dir = dllPath;
+    dir.resize(dir.find_last_of("\\/") + 1);
+    const std::string marker = dir + "dxup_screenshot.txt", shot = dir + "dxup_test_screenshot.png";
+    DeleteFileA(shot.c_str());
+    constexpr UINT size = 256;
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestScreenshot";
+    RegisterClassA(&windowClass);
+    HWND window = CreateWindowExA(0, windowClass.lpszClassName, "screenshot", WS_OVERLAPPEDWINDOW,
+      CW_USEDEFAULT, CW_USEDEFAULT, 400, 400, nullptr, nullptr, windowClass.hInstance, nullptr);
+    if (!window)
+      return 3;
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = size;
+    scDesc.BufferDesc.Height = size;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGISwapChain> swapChain;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 4;
+    ComPtr<ID3D11DeviceContext1> context1;
+    ComPtr<ID3D11Texture2D> backBuffer;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(context.As(&context1)) || FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))
+     || FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, rtv.GetAddressOf())))
+      return 5;
+    const float background[4] = { 0.25f, 0.5f, 0.75f, 1.0f }, red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    const D3D11_RECT quadrant = { 0, 0, LONG(size / 2), LONG(size / 2) };
+    bool found = false;
+    for (uint32_t frame = 0; frame < 600 && !found; frame++) {
+      context->ClearRenderTargetView(rtv.Get(), background);
+      context1->ClearView(rtv.Get(), red, &quadrant, 1);
+      swapChain->Present(0, 0);
+      if (frame == 10) {
+        if (FILE* file = std::fopen(marker.c_str(), "w")) {
+          std::fputs("dxup_test_screenshot.png\n", file);
+          std::fclose(file);
+        }
+      }
+      if (frame > 10 && GetFileAttributesA(marker.c_str()) == INVALID_FILE_ATTRIBUTES
+       && GetFileAttributesA(shot.c_str()) != INVALID_FILE_ATTRIBUTES)
+        found = true;
+      Sleep(5);
+    }
+    swapChain.Reset();
+    context->ClearState();
+    DestroyWindow(window);
+    DeleteFileA(marker.c_str());
+    if (!found)
+      return 10;
+    // The file is written on a thread of DXUP's: decode it once it is whole.
+    std::vector<uint8_t> pixels(size_t(size) * size * 3);
+    bool decoded = false;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+      const GUID clsidFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+      const GUID bgr24 = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c } };
+      ComPtr<IWICImagingFactory> factory;
+      if (SUCCEEDED(CoCreateInstance(clsidFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.GetAddressOf())))) {
+        const std::wstring widePath(shot.begin(), shot.end());
+        for (int attempt = 0; attempt < 40 && !decoded; attempt++) {
+          Sleep(50);
+          ComPtr<IWICBitmapDecoder> decoder;
+          ComPtr<IWICBitmapFrameDecode> frame;
+          ComPtr<IWICFormatConverter> converter;
+          UINT width = 0, height = 0;
+          decoded = SUCCEEDED(factory->CreateDecoderFromFilename(widePath.c_str(), nullptr, GENERIC_READ,
+                      WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf()))
+                 && SUCCEEDED(decoder->GetFrame(0, frame.GetAddressOf()))
+                 && SUCCEEDED(frame->GetSize(&width, &height)) && width == size && height == size
+                 && SUCCEEDED(factory->CreateFormatConverter(converter.GetAddressOf()))
+                 && SUCCEEDED(converter->Initialize(frame.Get(), bgr24, WICBitmapDitherTypeNone, nullptr, 0.0,
+                      WICBitmapPaletteTypeCustom))
+                 && SUCCEEDED(converter->CopyPixels(nullptr, size * 3, UINT(pixels.size()), pixels.data()));
+        }
+      }
+    }
+    CoUninitialize();
+    DeleteFileA(shot.c_str());
+    if (!decoded)
+      return 11;
+    auto matches = [&](UINT x, UINT y, int b, int g, int r) {
+      const uint8_t* p = pixels.data() + (size_t(y) * size + x) * 3;
+      return std::abs(int(p[0]) - b) <= 2 && std::abs(int(p[1]) - g) <= 2 && std::abs(int(p[2]) - r) <= 2;
+    };
+    const uint8_t* q = pixels.data() + (size_t(32) * size + 32) * 3;
+    const uint8_t* c = pixels.data() + (size_t(192) * size + 192) * 3;
+    std::printf("screenshot: top left %u %u %u, bottom right %u %u %u (BGR)\n", q[0], q[1], q[2], c[0], c[1], c[2]);
+    if (!matches(32, 32, 0, 0, 255) || !matches(192, 192, 191, 128, 64) || !matches(192, 32, 191, 128, 64))
+      return 12;
+    return 0;
+  }
+
   // See testUpscalerMotionObjects. Returns 0 or the failed check. Prints the
   // mean motion error on the scene and on the camera-fixed object.
   int runUpscalerMotionChild(bool stress, bool msaa, bool deferred, bool deferredAll) {
@@ -29930,6 +30054,8 @@ int main(int argc, char** argv) {
     return runAsyncShadersChild();
   if (argc > 3 && std::strcmp(argv[1], "--upscaler-image-child") == 0)
     return runUpscalerImageChild(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
+  if (argc > 1 && std::strcmp(argv[1], "--screenshot-child") == 0)
+    return runScreenshotChild();
   if (argc > 1 && std::strcmp(argv[1], "--pstaa-child") == 0)
     return runPixelShaderTaaChild(argc > 2 && std::strcmp(argv[2], "known") == 0,
       argc > 2 && std::strcmp(argv[2], "replace") == 0);
