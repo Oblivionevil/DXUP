@@ -11422,6 +11422,37 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         const double upscaledPsnr = psnr(up, ref);
         std::printf("upscaler image %s: %.2f dB against the supersampled picture (aliased %.2f dB)\n", kind.c_str(),
           upscaledPsnr, aliasedPsnr);
+        // The same with the scene drawn at 59 % inside its targets
+        // (upscalerQuality balanced; the back buffer keeps its size).
+        if (kind == "dxup") {
+          char exe[MAX_PATH] = {};
+          GetModuleFileNameA(nullptr, exe, MAX_PATH);
+          std::string marker = exe;
+          marker.resize(marker.find_last_of('\\') + 1);
+          marker += "dxup_upscaler_fullsize.txt";
+          if (FILE* file = std::fopen(marker.c_str(), "w"))
+            std::fclose(file);
+          SetEnvironmentVariableA("DXUP_EXPECT_SCALED", "1");
+          const bool scaledRan = runChildWithConfig((config + "d3d11.upscalerQuality = balanced\n").c_str(),
+            ("--upscaler-image-child upscaled \"" + upscaled + "\"").c_str(), error);
+          SetEnvironmentVariableA("DXUP_EXPECT_SCALED", nullptr);
+          DeleteFileA(marker.c_str());
+          if (!scaledRan) {
+            error = "scaled: " + error;
+            return false;
+          }
+          if (!load(upscaled, up)) {
+            error = "scaled: the child wrote no picture";
+            return false;
+          }
+          const double scaledPsnr = psnr(up, ref);
+          std::printf("upscaler image dxup, scene at 59 %%: %.2f dB against the supersampled picture\n", scaledPsnr);
+          // From fewer pixels, near the aliased picture of all of them.
+          if (scaledPsnr < aliasedPsnr - 1.5) {
+            error = "the scaled scene upscaled too poorly";
+            passed = false;
+          }
+        }
         // DXUP's own must clearly beat the aliased picture.
         if (kind == "dxup" && upscaledPsnr < aliasedPsnr + 4.0) {
           error = "DXUP's upscaler gained too little over the aliased picture";
@@ -26724,6 +26755,19 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     present();
     if (!readScene(picture, false))
       return 11;
+    // DXUP_EXPECT_SCALED: the scene was drawn smaller inside its targets
+    // (d3d11.upscalerQuality without a smaller back buffer): the render size
+    // DXUP's shared block reports is below the output's.
+    if (std::getenv("DXUP_EXPECT_SCALED")) {
+      char blockName[64];
+      std::snprintf(blockName, sizeof(blockName), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
+      HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, blockName);
+      auto* block = mapping ? static_cast<dxup::LiveBlock*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(dxup::LiveBlock))) : nullptr;
+      const uint32_t render = block ? block->upscalerRender.load() : 0, output = block ? block->upscalerOutput.load() : 0;
+      std::printf("upscaler image: render %ux%u, output %ux%u\n", render >> 16, render & 0xffff, output >> 16, output & 0xffff);
+      if (!render || (render >> 16) >= (output >> 16))
+        return 13;
+    }
     swapChain.Reset();
     context->ClearState();
     context->Flush();

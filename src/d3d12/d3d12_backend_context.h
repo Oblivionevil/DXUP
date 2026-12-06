@@ -98,6 +98,13 @@ namespace dxup::d3d12 {
     DXGI_FORMAT         depthFormat = DXGI_FORMAT_UNKNOWN;     // the game's view formats
     DXGI_FORMAT         velocityFormat = DXGI_FORMAT_UNKNOWN;
     Constant            viewSize;          // float2: render width, height (none: the color's size)
+    // The render size as values (the injected upscaler's internal scene
+    // scaling: the scene drawn into the top left of its targets).
+    bool                directViewSize = false;
+    float               viewSizeValue[2] = {};
+    // runInjectedUpscaler, scaled scene: this depth (the game's) is scaled up
+    // to its whole size afterwards, for the passes after the upscaler.
+    D3D12BackendImage*  scaleDepth = nullptr;
     Constant            jitter;            // float2: render pixels
     Constant            clipToPrevClip;    // four float4 rows
     float               jitterScale[2] = { 1.0f, 1.0f };
@@ -1620,8 +1627,8 @@ namespace dxup::d3d12 {
 
     // Forced multisampling passes: a fullscreen triangle reads one image and
     // writes another, on the mip generation root signature.
-    enum class MsaaPass : uint32_t { UpsampleColor, UpsampleDepth, ResolveDepth, ResolveColor, ResolveFinite };
-    ComPtr<ID3DBlob> m_msaaPassPs[5];
+    enum class MsaaPass : uint32_t { UpsampleColor, UpsampleDepth, ResolveDepth, ResolveColor, ResolveFinite, ScaleDepth };
+    ComPtr<ID3DBlob> m_msaaPassPs[6];
     // ResolveFinite per source sample count (1 << index): with the count
     // known the shader issues all its loads at once, as fast as the hardware
     // resolve; a loop over the count taken from the texture is not.
@@ -1631,7 +1638,11 @@ namespace dxup::d3d12 {
     ID3D12PipelineState* getOrCreateMsaaPassPso(MsaaPass pass, DXGI_FORMAT format, uint32_t samples,
                                                 uint32_t srcSamples);
     void runMsaaPass(MsaaPass pass, D3D12BackendImage* dst, D3D12BackendImage* src, DXGI_FORMAT format,
-                     DXGI_FORMAT readFormat);
+                     DXGI_FORMAT readFormat, float constant = 0.0f);
+    // The scene's depth drawn into its top left at scale: the whole of it
+    // from there (point sampled), stencil untouched.
+    void scaleDepthUp(D3D12BackendImage* depth, float scale);
+    Rc<IBackendImage>           m_scaleDepthCopy;
     // copyStencil: without SV_StencilRef (NVIDIA) one draw per stencil bit
     // sets it where the source has it, after a clear to 0. Pixel shaders for
     // a single-sampled and a multisampled source.

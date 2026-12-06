@@ -190,7 +190,12 @@ With DXUP's own TAA, `d3d11.upscalerQuality = quality|balanced|
 performance|ultra` makes the game render smaller (FidelityFX's size for the
 mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at
 Present; the interface stays out of the upscaler and is laid on top. Only for
-games that render at their swap chain's size.
+games that render at their swap chain's size. A game that sizes its rendering itself (it draws its frame
+with a viewport larger than the smaller back buffer; remembered in
+`dxup_upscaler_fullsize.txt`) keeps its buffers' size: DXUP then draws the scene smaller inside its own targets (viewports and
+scissors scaled), the upscaler writes the whole picture and the depth is
+scaled up for the passes after it - unless a pass reads the scene before the
+upscaler (deferred renderers), where it stays at full size.
 
 ## Screenshots
 

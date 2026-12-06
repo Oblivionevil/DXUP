@@ -1251,6 +1251,7 @@ namespace dxup {
         m_backendCtx->setViewports(0, nullptr);
       }
       m_injectViewportJittered = false;
+      m_injectViewportScaled = false;
       if (!rasterizerScissorEnabled())
         applyRasterizerScissorState();
     }
@@ -1914,6 +1915,7 @@ namespace dxup {
         m_injectOpaqueTaken = false;
         m_injectOpaqueCaptures = 0;
         m_injectSceneTargets.clear();
+        m_injectScaledDraws = false;
       }
       m_injectHudlessTaken = false;
       if (m_injectCaptureUsed)
@@ -2114,7 +2116,7 @@ namespace dxup {
       // d3d11.upscalerQuality: the render size's share of the output, and
       // as many jitter phases as cover each output pixel.
       static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
-      const float ratio = kRatios[(std::min)(upscalerQualityNow(), 4u)];
+      const float ratio = kRatios[(std::min)(m_overrides.upscalerQuality, 4u)];
       m_injectTaa->setJitterPhases(uint32_t(8.0f * ratio * ratio + 0.5f));
       auto coverage = m_injectTaa->replayCoverage();
       m_backendCtx->executeOnBackend([coverage](IBackendContext* backend) {
@@ -2223,9 +2225,18 @@ namespace dxup {
             injectJitterValue(decision->jitter);
           decision->capture = capture;
           decision->frame = m_injectTaa->frame();
+          // (Command lists' draws are not scaled: no scaling for the game.)
+          if (injectSceneScale() < 1.0f)
+            stopSceneScaling("the scene is drawn through command lists");
         } else {
-          if (jitter != m_injectViewportJittered || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
-            setInjectJitter(jitter);
+          // d3d11.upscalerQuality without a smaller back buffer: the scene
+          // drawn smaller into the top left of its targets.
+          const bool scaled = injectSceneScale() < 1.0f && !m_injectTaa->inserted();
+          if (scaled && (eventReads(e, m_injectTaa->color()) || eventReads(e, m_injectTaa->depth())))
+            stopSceneScaling("a scene draw reads the scene");
+          if (jitter != m_injectViewportJittered || scaled != m_injectViewportScaled
+           || (jitter && m_injectJitterFrame != m_injectTaa->frame()))
+            setInjectJitter(jitter, scaled);
           setInjectCapture(capture);
         }
         if (jitter && !m_injectTaa->inserted())
@@ -2244,18 +2255,62 @@ namespace dxup {
         }
         return;
       }
+      ID3D11Resource* color = m_injectTaa->color();
       if (!decision) {
         setInjectCapture(false);
-        if (m_injectViewportJittered)
-          setInjectJitter(false);
+        bool sceneTarget = e.depth && e.depth == m_injectTaa->depth();
+        for (ID3D11Resource* target : e.targets)
+          sceneTarget |= target && target == color;
+        const bool scaled = sceneTarget && injectSceneScale() < 1.0f && !m_injectTaa->inserted();
+        if (m_injectViewportJittered || scaled != m_injectViewportScaled)
+          setInjectJitter(false, scaled);
       }
-      ID3D11Resource* color = m_injectTaa->color();
       if (m_injectTaa->wantsColorReads() && eventReads(e, color))
         m_injectTaa->noteColorRead(e.hash);
       if (m_injectTaa->wantsLitWrites() && e.targets[0] && !e.swapChainTarget && eventReads(e, color))
         m_injectTaa->noteLitWrite(injectLitTarget(e.targets[0], color));
-      if (m_injectTaa->beforeOtherEvent(e.hash))
+      const bool insertNow = m_injectTaa->beforeOtherEvent(e.hash);
+      // A pass reading the scaled scene before the upscaler (lights of a
+      // deferred renderer, soft particles) would read it at the wrong place.
+      if (!insertNow && m_injectScaledDraws && !m_injectTaa->inserted()
+       && (eventReads(e, color) || eventReads(e, m_injectTaa->depth())))
+        stopSceneScaling("a pass reads the scene before the upscaler");
+      if (insertNow)
         runInjectedPass();
+    }
+
+    // ---- d3d11.upscalerQuality without a smaller back buffer ----
+    // A game drawing its scene at a size of its own (or through Direct3D 9,
+    // whose back buffers keep their size): DXUP draws the scene into the top
+    // left of its targets at the quality's scale (viewports and scissors
+    // scaled), the upscaler takes that part and writes the whole picture,
+    // and the depth is scaled up for the passes after it. While DXUP's own
+    // anti-aliasing runs with a known camera (or a still one); off for good
+    // when a pass reads the scene before the upscaler.
+    float injectSceneScale() {
+      const uint64_t frame = m_injectTaa ? m_injectTaa->frame() : 0;
+      if (frame == m_injectScaleFrame)
+        return m_injectScale;
+      m_injectScaleFrame = frame;
+      m_injectScale = 1.0f;
+      static const float kRatios[5] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+      if (m_injectScaleOff || !m_overrides.upscalerQuality || upscalerQualityNow() != 0 || m_device->HasForcedMsaa()
+       || !m_injectTaa || !(m_injectTaa->state() == InjectTaa::State::Active || m_injectTaa->stillUpscaling())
+       || !m_injectReady->load(std::memory_order_relaxed))
+        return m_injectScale;
+      m_injectScale = 1.0f / kRatios[(std::min)(m_overrides.upscalerQuality, 4u)];
+      if (!m_injectScaleNoted) {
+        m_injectScaleNoted = true;
+        logMessage(LogLevel::Warn, "d3d11.upscalerQuality: the scene drawn at %.0f %% of its size inside its targets",
+          double(m_injectScale) * 100.0);
+      }
+      return m_injectScale;
+    }
+    void stopSceneScaling(const char* why) {
+      if (m_injectScaleOff)
+        return;
+      m_injectScaleOff = true;
+      logMessage(LogLevel::Warn, "d3d11.upscalerQuality: no scaling inside the targets (%s)", why);
     }
 
     // A dispatch a command list recorded.
@@ -2569,7 +2624,20 @@ namespace dxup {
         m_state.cs.uavs[0]->GetResource(uavResource.GetAddressOf());
         m_injectTaa->noteLitWrite(injectLitTarget(uavResource.Get(), m_injectTaa->color()));
       }
-      if (m_injectTaa->beforeOtherEvent(hash))
+      const bool insertNow = m_injectTaa->beforeOtherEvent(hash);
+      if (!insertNow && m_injectScaledDraws && !m_injectTaa->inserted()) {
+        bool writesScene = false;
+        for (UINT slot = 0; slot < 8 && !writesScene; slot++) {
+          if (m_state.cs.uavs[slot]) {
+            ComPtr<ID3D11Resource> uavResource;
+            m_state.cs.uavs[slot]->GetResource(uavResource.GetAddressOf());
+            writesScene = uavResource.Get() == m_injectTaa->color() || uavResource.Get() == m_injectTaa->depth();
+          }
+        }
+        if (writesScene || readsResource(m_state.cs, m_injectTaa->color()) || readsResource(m_state.cs, m_injectTaa->depth()))
+          stopSceneScaling("a compute pass uses the scene before the upscaler");
+      }
+      if (insertNow)
         runInjectedPass();
     }
 
@@ -2741,25 +2809,29 @@ namespace dxup {
     }
 
     // The bound viewports, shifted by this frame's jitter or not.
-    void setInjectJitter(bool on) {
+    void setInjectJitter(bool on, bool scaled = false) {
       if (!on)
         setInjectCapture(false);
       // The viewports change behind applyRasterizerScissorState's back.
       invalidateSentScissors();
       m_injectViewportJittered = on;
+      m_injectViewportScaled = scaled;
+      m_injectScaledDraws |= scaled;
       m_injectJitterFrame = m_injectTaa ? m_injectTaa->frame() : 0;
       if (!m_state.rs.numViewports)
         return;
       float jitter[2] = {};
       if (on)
         injectJitterValue(jitter);
+      // (Scaled: the scene drawn into the top left at the quality's scale.)
+      const float k = scaled ? m_injectScale : 1.0f;
       Viewport viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX];
       for (UINT i = 0; i < m_state.rs.numViewports; i++) {
         const auto& viewport = m_state.rs.viewports[i];
-        viewports[i].x        = viewport.TopLeftX + jitter[0];
-        viewports[i].y        = viewport.TopLeftY + jitter[1];
-        viewports[i].width    = viewport.Width;
-        viewports[i].height   = viewport.Height;
+        viewports[i].x        = viewport.TopLeftX * k + jitter[0];
+        viewports[i].y        = viewport.TopLeftY * k + jitter[1];
+        viewports[i].width    = viewport.Width * k;
+        viewports[i].height   = viewport.Height * k;
         viewports[i].minDepth = viewport.MinDepth;
         viewports[i].maxDepth = viewport.MaxDepth;
       }
@@ -2929,7 +3001,7 @@ namespace dxup {
       // ours again after it; sending them once more costs one command).
       invalidateSentScissors();
       m_injectTaa->markInserted();
-      if (m_injectViewportJittered)
+      if (m_injectViewportJittered || m_injectViewportScaled)
         setInjectJitter(false);
       ID3D11Resource* color = m_injectTaa->color();
       ID3D11Resource* depth = m_injectTaa->depth();
@@ -2977,6 +3049,14 @@ namespace dxup {
       request.hdr = colorFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || colorFormat == DXGI_FORMAT_R11G11B10_FLOAT
                  || colorFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
       request.depthInverted = m_injectTaa->depthInverted();
+      // The scene drawn scaled inside its targets: that part upscaled, the
+      // depth scaled up after.
+      if (m_injectScaledDraws && m_injectScale < 1.0f) {
+        request.directViewSize = true;
+        request.viewSizeValue[0] = std::floor(float(colorImage->getDesc().width) * m_injectScale + 0.5f);
+        request.viewSizeValue[1] = std::floor(float(colorImage->getDesc().height) * m_injectScale + 0.5f);
+        request.scaleDepth = depthImage;
+      }
       // Until the camera tells: no far plane where depth is inverted (as
       // engines with inverted depth make it), one where it is not.
       const int infiniteKnown = m_injectTaa->depthInfinite()->load(std::memory_order_relaxed);
@@ -4644,9 +4724,9 @@ namespace dxup {
         reapplyBackendState();
       else
         ClearState();
-      // Our viewports again with the frame's jitter.
-      if (m_injectViewportJittered && !m_isDeferred)
-        setInjectJitter(true);
+      // Our viewports again with the frame's jitter (and scale).
+      if ((m_injectViewportJittered || m_injectViewportScaled) && !m_isDeferred)
+        setInjectJitter(m_injectViewportJittered, m_injectViewportScaled);
     }
 
     // ============================================================
@@ -5455,6 +5535,13 @@ namespace dxup {
     bool     m_injectCapture = false;        // the backend records scene draws (setInjectCapture)
     RecordedInjectEvent m_injectScratch;     // the bound draw as the upscaler looks at it
     bool     m_injectSceneSizeNoted = false;  // injectSceneAtBackBufferSize
+    // The scene scaled inside its targets (injectSceneScale).
+    float    m_injectScale = 1.0f;
+    uint64_t m_injectScaleFrame = UINT64_MAX;
+    bool     m_injectScaleOff = false;
+    bool     m_injectScaleNoted = false;
+    bool     m_injectViewportScaled = false;
+    bool     m_injectScaledDraws = false;            // this frame
     bool     m_injectSizesDiffer = false;
     // Deferred contexts: the list's draws for the upscaler (recordInjectDraw)
     // and the vertex shader constant slots taken for the camera.
@@ -7358,13 +7445,16 @@ namespace dxup {
     }
 
     void applyRasterizerScissorState() {
+      // (The scene scaled inside its targets: the scissors with it.)
+      const float k = m_injectViewportScaled ? m_injectScale : 1.0f;
+      auto scale = [k](LONG v) { return k == 1.0f ? int32_t(v) : int32_t(std::floor(float(v) * k + 0.5f)); };
       if (rasterizerScissorEnabled() && m_state.rs.numScissorRects) {
         Rect backendRects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
         for (UINT i = 0; i < m_state.rs.numScissorRects; i++) {
-          backendRects[i].left = m_state.rs.scissorRects[i].left;
-          backendRects[i].top = m_state.rs.scissorRects[i].top;
-          backendRects[i].right = m_state.rs.scissorRects[i].right;
-          backendRects[i].bottom = m_state.rs.scissorRects[i].bottom;
+          backendRects[i].left = scale(m_state.rs.scissorRects[i].left);
+          backendRects[i].top = scale(m_state.rs.scissorRects[i].top);
+          backendRects[i].right = scale(m_state.rs.scissorRects[i].right);
+          backendRects[i].bottom = scale(m_state.rs.scissorRects[i].bottom);
         }
         sendScissorRects(m_state.rs.numScissorRects, backendRects);
       } else if (rasterizerScissorEnabled()) {
@@ -7375,10 +7465,10 @@ namespace dxup {
         Rect backendRects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
         for (UINT i = 0; i < m_state.rs.numViewports; i++) {
           const auto& viewport = m_state.rs.viewports[i];
-          backendRects[i].left = static_cast<int32_t>(viewport.TopLeftX);
-          backendRects[i].top = static_cast<int32_t>(viewport.TopLeftY);
-          backendRects[i].right = static_cast<int32_t>(viewport.TopLeftX + viewport.Width);
-          backendRects[i].bottom = static_cast<int32_t>(viewport.TopLeftY + viewport.Height);
+          backendRects[i].left = static_cast<int32_t>(viewport.TopLeftX * k);
+          backendRects[i].top = static_cast<int32_t>(viewport.TopLeftY * k);
+          backendRects[i].right = static_cast<int32_t>(std::ceil((viewport.TopLeftX + viewport.Width) * k));
+          backendRects[i].bottom = static_cast<int32_t>(std::ceil((viewport.TopLeftY + viewport.Height) * k));
         }
         sendScissorRects(m_state.rs.numViewports, backendRects);
       }
@@ -7500,7 +7590,7 @@ namespace dxup {
       // without the interface, as with DXUP's own TAA.
       if (m_gameTaaReplaced && m_overrides.frameGeneration && !m_injectHudlessTaken)
         watchHudless(static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[0]));
-      if (m_injectViewportJittered && !upscalerNow()) {
+      if ((m_injectViewportJittered || m_injectViewportScaled) && !upscalerNow()) {
         // DXUP's in-game menu turned the upscaler off: no more jitter.
         setInjectJitter(false);
       }

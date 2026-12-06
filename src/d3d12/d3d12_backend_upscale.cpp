@@ -1505,7 +1505,40 @@ namespace dxup::d3d12 {
       upsampleImage(sceneColor, output, passFormat, passFormat);
     else
       copyImage(sceneColor, ImageSubresource{}, output, ImageSubresource{});
+    // A scaled scene: its depth to the whole size for the passes after.
+    if (request.scaleDepth && request.directViewSize && request.viewSizeValue[0] > 0.0f)
+      scaleDepthUp(request.scaleDepth, request.viewSizeValue[0] / float(sceneDesc.width));
     return true;
+  }
+
+  void D3D12BackendContext::scaleDepthUp(D3D12BackendImage* depth, float scale) {
+    if (!depth || depth->getDesc().sampleCount > 1 || !(scale > 0.0f && scale < 1.0f))
+      return;
+    const ImageDesc& depthDesc = depth->getDesc();
+    const DXGI_FORMAT imageFormat = depthDesc.format;
+    const ImageDesc* have = m_scaleDepthCopy ? &m_scaleDepthCopy->getDesc() : nullptr;
+    if (!have || have->width != depthDesc.width || have->height != depthDesc.height || have->format != imageFormat) {
+      if (m_scaleDepthCopy)
+        synchronize();
+      ImageDesc desc = {};
+      desc.type = ImageType::Tex2D;
+      desc.width = depthDesc.width;
+      desc.height = depthDesc.height;
+      desc.depth = 1;
+      desc.mipLevels = 1;
+      desc.arraySize = 1;
+      desc.format = imageFormat;
+      desc.sampleCount = 1;
+      desc.bindFlags = BindFlags::DepthStencil | BindFlags::ShaderResource;
+      m_scaleDepthCopy = m_device->createImage(desc);
+    }
+    if (!m_scaleDepthCopy)
+      return;
+    auto* copy = static_cast<D3D12BackendImage*>(m_scaleDepthCopy.get());
+    const bool paused = pausePredication();
+    copyImage(copy, ImageSubresource{}, depth, ImageSubresource{});
+    runMsaaPass(MsaaPass::ScaleDepth, depth, copy, depthViewFormat(imageFormat), depthReadFormat(imageFormat), scale);
+    resumePredication(paused);
   }
 
   bool D3D12BackendContext::ensureUpscaleTextures(uint32_t width, uint32_t height) {
@@ -1787,6 +1820,10 @@ namespace dxup::d3d12 {
       return true;
     };
     float viewSize[2] = { float(request.color->getDesc().width), float(request.color->getDesc().height) };
+    if (request.directViewSize) {
+      viewSize[0] = request.viewSizeValue[0];
+      viewSize[1] = request.viewSizeValue[1];
+    }
     float jitter[2] = {};
     MotionConstants constants = {};
     if (request.directJitter)
