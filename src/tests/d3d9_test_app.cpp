@@ -6365,6 +6365,62 @@ int main(int argc, char** argv) {
   }
   // The scenes again with the fixed-function pixel shader compiled for each
   // setup before its draw, as a game gets it soon after the first one.
+  // dxup_screenshot.txt beside the DLLs: the next presented picture goes to
+  // the PNG it names (on the way the backend choice takes: default D3D12
+  // itself, DXUP_D3D9_BACKEND = d3d11 through DXUP's DXGI swap chain).
+  if (!filter || std::strstr("screenshot", filter)) {
+    const std::wstring marker = dir + L"dxup_screenshot.txt";
+    const std::wstring shot = dir + L"d3d9_test_shot.png";
+    DeleteFileW(shot.c_str());
+    std::string detail = "no device";
+    bool ok = false;
+    IDirect3D9* d3d = dxup.create(D3D_SDK_VERSION);
+    HWND window = createWindow();
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = kWidth;
+    pp.BackBufferHeight = kHeight;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.hDeviceWindow = window;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    IDirect3DDevice9* device = nullptr;
+    if (d3d && SUCCEEDED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device))) {
+      for (int frame = 0; frame < 200 && GetFileAttributesW(shot.c_str()) == INVALID_FILE_ATTRIBUTES; frame++) {
+        if (frame == 5) {
+          if (FILE* f = _wfopen(marker.c_str(), L"w")) {
+            std::fputs("d3d9_test_shot.png", f);
+            std::fclose(f);
+          }
+        }
+        device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff2060a0u, 1.0f, 0);
+        device->Present(nullptr, nullptr, nullptr, nullptr);
+        Sleep(15);
+      }
+      device->Release();
+      // (The PNG is written on a thread of its own.)
+      for (int wait = 0; wait < 100 && GetFileAttributesW(shot.c_str()) == INVALID_FILE_ATTRIBUTES; wait++)
+        Sleep(30);
+      Sleep(200);
+      unsigned char head[8] = {};
+      size_t read = 0;
+      long size = 0;
+      if (FILE* f = _wfopen(shot.c_str(), L"rb")) {
+        read = std::fread(head, 1, sizeof(head), f);
+        std::fseek(f, 0, SEEK_END);
+        size = std::ftell(f);
+        std::fclose(f);
+      }
+      ok = read == 8 && std::memcmp(head, "\x89PNG\r\n\x1a\n", 8) == 0 && size > 64;
+      detail = ok ? "PNG of " + std::to_string(size) + " bytes" : read ? "not a PNG" : "no picture written";
+    }
+    if (d3d) d3d->Release();
+    DestroyWindow(window);
+    DeleteFileW(marker.c_str());
+    DeleteFileW(shot.c_str());
+    std::printf("%s %-20s %s\n", ok ? "ok  " : "FAIL", "screenshot", detail.c_str());
+    ok ? passed++ : failed++;
+  }
   if (!filter || std::strstr("ffp_variants", filter)) {
     const std::wstring marker = dir + L"dxup_ffp_wait.txt";
     int code = -1;

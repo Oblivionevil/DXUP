@@ -14,6 +14,8 @@
 #include "../upscale/upscaler.h"
 #include "../util/util_exception_trace.h"
 #include "../util/util_paths.h"
+#include "../util/util_screenshot.h"
+#include "../util/util_headless.h"
 #include "../util/util_topmost.h"
 #include "../util/util_optiscaler.h"
 
@@ -3571,6 +3573,16 @@ namespace dxup::legacy {
           noteWindow();
         if (!m_texture && !createBuffer())
           return E_FAIL;
+        // dxup_screenshot.txt (util_screenshot.h): taken in preparePresent.
+        {
+          std::wstring path;
+          if (takeScreenshotRequest(m_screenshotLastCheck, path)) {
+            std::lock_guard<std::mutex> lock(m_screenshotMutex);
+            m_screenshotPath = std::move(path);
+          }
+        }
+        // Headless: a cursor clip on the window (off the desktop) is let go.
+        headless::releaseCursorClip(m_window);
         if (fpsShown())
           m_fpsOverlay.count();
         // With dxup_trace_go.txt next to the DLL (looked for every two
@@ -3753,6 +3765,16 @@ namespace dxup::legacy {
         } else {
           retarget(backend);
         }
+        // A screenshot asked for: the picture without DXUP's overlays.
+        if (target) {
+          std::wstring screenshot;
+          {
+            std::lock_guard<std::mutex> lock(m_screenshotMutex);
+            screenshot.swap(m_screenshotPath);
+          }
+          if (!screenshot.empty())
+            static_cast<d3d12::D3D12BackendContext*>(backend)->saveScreenshot(target, std::move(screenshot));
+        }
         if (fpsShown() && target)
           m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target);
         // DXUP's in-game menu on top.
@@ -3886,6 +3908,9 @@ namespace dxup::legacy {
 
       DirectDevice*           m_device;
       ComPtr<IDXGISwapChain3> m_real;
+      std::mutex              m_screenshotMutex;
+      std::wstring            m_screenshotPath;        // taken at the next preparePresent
+      uint64_t                m_screenshotLastCheck = 0;
       HWND                    m_window;
       UINT                    m_flags;
       bool                    m_tearing;
@@ -3929,6 +3954,15 @@ namespace dxup::legacy {
   }
 
   void setLegacyBackend(LegacyBackend backend) {
+    // Frame generation (dxgi.frameGeneration) lives in DXUP's DXGI swap
+    // chains: with it the way through d3d11.dll (d3d12only stays).
+    if (backend == LegacyBackend::D3D12 && UserOverrides::get().frameGeneration) {
+      static bool logged = false;
+      if (!logged)
+        logMessage(LogLevel::Warn, "dxgi.frameGeneration: Direct3D 7-9 through d3d11.dll (frame generation is not on the direct way)");
+      logged = true;
+      backend = LegacyBackend::D3D11;
+    }
     g_legacyBackend.store(backend, std::memory_order_relaxed);
   }
 

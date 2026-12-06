@@ -12,6 +12,7 @@
 #ifdef _WIN32
 
 #include "../util/util_headless.h"
+#include "../util/util_screenshot.h"
 #include "../util/util_upscaler_cache.h"
 #include <dxgi1_6.h>
 #include <d3d11.h>
@@ -1714,41 +1715,9 @@ namespace dxup {
     // empty, dxup_screenshot_<date>_<time>.png. The picture is read back on
     // the GPU, so any window may be in front.
     void checkScreenshotRequest() {
-      const uint64_t now = GetTickCount64();
-      if (now - m_screenshotLastCheck < 250)
-        return;
-      m_screenshotLastCheck = now;
-      const std::wstring marker = dxupSiblingPathW(L"dxup_screenshot.txt");
-      if (marker.empty() || GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES)
-        return;
-      std::string name;
-      if (FILE* file = _wfopen(marker.c_str(), L"rb")) {
-        char text[MAX_PATH * 2] = {};
-        const size_t read = std::fread(text, 1, sizeof(text) - 1, file);
-        std::fclose(file);
-        name.assign(text, read);
-      }
-      DeleteFileW(marker.c_str());
-      while (!name.empty() && (name.back() == '\r' || name.back() == '\n' || name.back() == ' ' || name.back() == '\t'))
-        name.pop_back();
-      while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '\xEF' || name.front() == '\xBB'
-          || name.front() == '\xBF'))
-        name.erase(name.begin());
-      if (name.empty()) {
-        SYSTEMTIME time = {};
-        GetLocalTime(&time);
-        char generated[64];
-        sprintf_s(generated, "dxup_screenshot_%04u%02u%02u_%02u%02u%02u_%03u.png", time.wYear, time.wMonth, time.wDay,
-          time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
-        name = generated;
-      }
       std::wstring path;
-      const int length = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), int(name.size()), nullptr, 0);
-      path.resize(size_t(length));
-      MultiByteToWideChar(CP_UTF8, 0, name.c_str(), int(name.size()), path.data(), length);
-      const bool absolute = path.size() > 2 && (path[1] == L':' || (path[0] == L'\\' && path[1] == L'\\'));
-      if (!absolute)
-        path = dxupSiblingPathW(path.c_str());
+      if (!takeScreenshotRequest(m_screenshotLastCheck, path))
+        return;
       std::lock_guard<std::mutex> lock(m_screenshotMutex);
       m_screenshotPath = std::move(path);
     }
