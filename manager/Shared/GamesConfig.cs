@@ -53,9 +53,9 @@ namespace Dxup.Shared
         public string NanDepth;          // Direct3D 7-9 vertices with NaN depth: discard, zero; null = auto
         public bool FxcCompiler;         // Direct3D 7-9 shaders through Microsoft's compiler instead of DXUP's
         public bool D3d9WorkerThread;    // Direct3D 8/9 calls translated on a thread of their own
-        public bool D3d9Direct;          // Direct3D 9 on the D3D12 backend itself, without d3d11.dll
-        public bool D3d8Direct;          // Direct3D 8 the same way
-        public bool DdrawDirect;         // DirectDraw and Direct3D 7 the same way
+        public bool D3d9Direct = true;   // Direct3D 9 on the D3D12 backend itself, without d3d11.dll
+        public bool D3d8Direct = true;   // Direct3D 8 the same way
+        public bool DdrawDirect = true;  // DirectDraw and Direct3D 7 the same way
         public bool SubmitThread;        // command lists go to the GPU on a thread of their own
         public bool RecordThread;        // command lists are recorded on a second thread
         public bool PixelOutputMasks = true; // pixel shader outputs no target takes leave the shader
@@ -248,9 +248,9 @@ namespace Dxup.Shared
             if (!string.IsNullOrEmpty(NanDepth)) yield return Entry("d3d9.nanDepth", NanDepth);
             if (FxcCompiler) yield return Entry("d3d9.shaderCompiler", "fxc");
             if (D3d9WorkerThread) yield return Entry("d3d9.workerThread", "true");
-            if (D3d9Direct) yield return Entry("d3d9.backend", "d3d12");
-            if (D3d8Direct) yield return Entry("d3d8.backend", "d3d12");
-            if (DdrawDirect) yield return Entry("ddraw.backend", "d3d12");
+            if (!D3d9Direct) yield return Entry("d3d9.backend", "d3d11");
+            if (!D3d8Direct) yield return Entry("d3d8.backend", "d3d11");
+            if (!DdrawDirect) yield return Entry("ddraw.backend", "d3d11");
             if (SubmitThread) yield return Entry("d3d12.submitThread", "true");
             if (RecordThread) yield return Entry("d3d12.recordThread", "true");
             if (!PixelOutputMasks) yield return Entry("d3d12.pixelOutputMasks", "false");
@@ -330,8 +330,8 @@ namespace Dxup.Shared
             Entry("dxgi.menu", "true"), Entry("dxgi.menuKey", DefaultMenuKey),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
-            Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d11"), Entry("d3d8.backend", "d3d11"),
-            Entry("ddraw.backend", "d3d11"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),
+            Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d12"), Entry("d3d8.backend", "d3d12"),
+            Entry("ddraw.backend", "d3d12"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),
             Entry("d3d12.pixelOutputMasks", "true"), Entry("d3d12.barrierHoisting", "true"),
             Entry("d3d11.relaxedUavBarriers", "auto"), Entry("d3d12.lazyTargets", "auto"),
         };

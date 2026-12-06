@@ -6144,7 +6144,12 @@ int main(int argc, char** argv) {
   // sample, glitch reports, scaling at Present, the frame rate overlay, the
   // injected upscaler.
   for (const char* prefix : { "", "d3d9.backend = d3d12only\n" }) {
-    const bool onDirect = prefix[0] || !_stricmp(backendChoice, "d3d12only");
+    // DXUP_D3D9_BACKEND beats the child's dxup.conf: the way it names alone.
+    if (prefix[0] && backendChoice[0])
+      continue;
+    // The default way is D3D12 itself (d3d9.backend = d3d12), unless
+    // DXUP_D3D9_BACKEND = d3d11.
+    const bool onDirect = prefix[0] || _stricmp(backendChoice, "d3d11") != 0;
     const std::string label = prefix[0] ? "direct" : "default";
     auto settings = [&](const char* more) { return std::string(prefix) + more; };
     auto wantScene = [&](const char* name) { return !filter || std::strstr(name, filter); };

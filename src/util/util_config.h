@@ -133,9 +133,10 @@ namespace dxup {
   //                                  them (see d3d9::Worker)
   //   d3d9.backend = d3d12           Direct3D 9 straight on DXUP's D3D12
   //                                  backend, without its d3d11.dll (see
-  //                                  legacy_direct.h); d3d11 (default): on
-  //                                  its d3d11.dll; d3d12only: no way back
-  //                                  without a D3D12 device (tests)
+  //                                  legacy_direct.h; default, back to
+  //                                  d3d11.dll without a D3D12 device);
+  //                                  d3d11: on its d3d11.dll; d3d12only: no
+  //                                  way back (tests)
   //   d3d8.backend = d3d12           the same for Direct3D 8
   //   ddraw.backend = d3d12          the same for DirectDraw and Direct3D 7
   class Config {
@@ -276,9 +277,9 @@ namespace dxup {
     // (d3d9.workerThread, see d3d9::Worker).
     bool     d3d9WorkerThread = false;
     // What Direct3D 9, 8 and 7 run on (d3d9.backend, d3d8.backend, ddraw.backend).
-    LegacyBackend d3d9Backend = LegacyBackend::D3D11;
-    LegacyBackend d3d8Backend = LegacyBackend::D3D11;
-    LegacyBackend ddrawBackend = LegacyBackend::D3D11;
+    LegacyBackend d3d9Backend = LegacyBackend::D3D12;
+    LegacyBackend d3d8Backend = LegacyBackend::D3D12;
+    LegacyBackend ddrawBackend = LegacyBackend::D3D12;
     // Flip model applications draw into the real swap chain buffers, no
     // proxy copied at Present (dxgi.directBackBuffer).
     bool     directBackBuffer = true;

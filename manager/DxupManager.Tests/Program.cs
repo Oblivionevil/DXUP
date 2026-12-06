@@ -98,9 +98,9 @@ namespace Dxup.Tests
             game.Settings.NanDepth = "zero";
             game.Settings.FxcCompiler = true;
             game.Settings.D3d9WorkerThread = true;
-            game.Settings.D3d9Direct = true;
-            game.Settings.D3d8Direct = true;
-            game.Settings.DdrawDirect = true;
+            game.Settings.D3d9Direct = false;
+            game.Settings.D3d8Direct = false;
+            game.Settings.DdrawDirect = false;
             game.Settings.SubmitThread = true;
             game.Settings.RecordThread = true;
             game.Settings.PixelOutputMasks = false;
@@ -129,7 +129,7 @@ namespace Dxup.Tests
             Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sharpen = 0\n")[0].Settings.Sharpen == null, "dxgi.sharpen 0 is off");
             Check(more.SpatialSharpness == 0.5f && more.CustomVendorId == "10de" && more.CustomDeviceId == "2684"
                && more.CustomDeviceDesc == "NVIDIA GeForce RTX 4090" && !more.DirectBackBuffer && more.FloatEmulation == "strict"
-               && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread && more.D3d9Direct && more.D3d8Direct && more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks
+               && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread && !more.D3d9Direct && !more.D3d8Direct && !more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks
                && !more.BarrierHoisting && more.RelaxedUavBarriers == false && more.LazyTargets == true,
                 "games.cfg keeps the advanced and Direct3D 7-9 settings");
             Check(more.DisableWinKey && more.DisableAltTab && text.Contains("dxgi.disableWinKey = true") && text.Contains("dxgi.disableAltTab = true"),
@@ -152,7 +152,7 @@ namespace Dxup.Tests
                && text.Contains("dxgi.directBackBuffer = false") && text.Contains("d3d9.floatEmulation = strict")
                && text.Contains("d3d9.nanDepth = zero") && text.Contains("d3d9.shaderCompiler = fxc")
                && text.Contains("d3d9.workerThread = true")
-               && text.Contains("d3d9.backend = d3d12") && text.Contains("d3d8.backend = d3d12") && text.Contains("ddraw.backend = d3d12")
+               && text.Contains("d3d9.backend = d3d11") && text.Contains("d3d8.backend = d3d11") && text.Contains("ddraw.backend = d3d11")
                && text.Contains("d3d12.submitThread = true") && text.Contains("d3d12.recordThread = true")
                && text.Contains("d3d12.pixelOutputMasks = false") && text.Contains("d3d12.barrierHoisting = false")
                && text.Contains("d3d11.relaxedUavBarriers = false") && text.Contains("d3d12.lazyTargets = true"),
