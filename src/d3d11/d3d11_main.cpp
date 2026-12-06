@@ -1,5 +1,6 @@
 #ifdef _WIN32
 
+#include "../util/util_headless.h"
 #include "d3d11_device.h"
 #include "d3d11_context.h"
 #include "dxgi_interfaces.h"
@@ -340,6 +341,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
       d3d12::setUpscalerFactory(&createUpscaler);
       installExceptionTrace(hinstDLL);
       loadOptiScalerIfPresent();
+      // Headless tests: no window of the process comes to the front.
+      dxup::headless::installForThisThread();
       break;
     case DLL_PROCESS_DETACH:
       logMessage(LogLevel::Info, "DXUP d3d11.dll unloading (DLL_PROCESS_DETACH)");

@@ -201,6 +201,16 @@ written into it is used instead (relative to the DLL's folder, or a full
 path). The picture is read back on the GPU, so the game need not be the
 window in front.
 
+## Headless tests
+
+With `DXUP_HEADLESS=1` in the environment, or a file `dxup_headless.txt`
+next to DXUP's DLLs (for games started through a launcher), no window of the
+process comes to the front: windows are placed beyond the right edge of the
+desktop and kept there, never activated (the game is told it is active),
+full screen is only pretended and Present reports no occlusion. Meant for
+automated tests while someone works at the PC, not for play, and not for
+games with anti-cheat. DXUP's test programs honour it too.
+
 ## Status and known issues
 
 - DXUP is tested on one PC with an NVIDIA GeForce RTX 5090. Other NVIDIA,

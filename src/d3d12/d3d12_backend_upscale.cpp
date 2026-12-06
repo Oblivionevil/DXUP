@@ -1316,7 +1316,10 @@ namespace dxup::d3d12 {
       desc.arraySize = 1;
       desc.format = format;
       desc.sampleCount = 1;
-      desc.bindFlags = BindFlags::ShaderResource | (uav ? BindFlags::UnorderedAccess : BindFlags::ShaderResource);
+      // (Inputs allow render targets too: OptiScaler's FSR 4 path moves the
+      // color input to RENDER_TARGET, invalid for a resource without the
+      // flag - the whole command list failed to close.)
+      desc.bindFlags = BindFlags::ShaderResource | (uav ? BindFlags::UnorderedAccess : BindFlags::RenderTarget);
       image = m_device->createImage(desc);
       return image != nullptr;
     };
@@ -1463,7 +1466,10 @@ namespace dxup::d3d12 {
       desc.arraySize = 1;
       desc.format = typed;
       desc.sampleCount = 1;
-      desc.bindFlags = BindFlags::ShaderResource | (uav ? BindFlags::UnorderedAccess : BindFlags::ShaderResource);
+      // (Inputs allow render targets too: OptiScaler's FSR 4 path moves the
+      // color input to RENDER_TARGET, invalid for a resource without the
+      // flag - the whole command list failed to close.)
+      desc.bindFlags = BindFlags::ShaderResource | (uav ? BindFlags::UnorderedAccess : BindFlags::RenderTarget);
       // 8-bit colors in their sRGB view too (resolving and writing back a
       // multisampled sRGB scene).
       if (isEightBitFamily(typed))

@@ -1,5 +1,6 @@
 // ddraw.dll: DirectDraw 7 and Direct3D 7 on DXUP (see ddraw_objects.h).
 
+#include "../util/util_headless.h"
 #include "ddraw_objects.h"
 
 #include "../legacy/legacy_direct.h"
@@ -16,6 +17,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     DisableThreadLibraryCalls(instance);
     logMessage(LogLevel::Info, "DXUP ddraw.dll loaded (DLL_PROCESS_ATTACH)");
     loadOptiScalerIfPresent();
+    // Headless tests: no window of the process comes to the front.
+    dxup::headless::installForThisThread();
   }
   return TRUE;
 }

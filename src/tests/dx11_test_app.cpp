@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
+#include "../util/util_headless.h"
 #include <windows.h>
 #include <d3d11_4.h>
 #include <atomic>
@@ -542,6 +543,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"upscaler_motion_deferred_all", &Dx11TestApp::testUpscalerMotionDeferredAll},
         {"upscaler_pixel_shader_taa", &Dx11TestApp::testUpscalerPixelShaderTaa},
         {"screenshot", &Dx11TestApp::testScreenshot},
+        {"headless", &Dx11TestApp::testHeadless},
         {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
@@ -10711,6 +10713,10 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
     // hotkey window, nothing is pressed) takes it off and puts it back, and
     // a swap chain created while it is off leaves its window where it is.
     bool testAlwaysOnTop(std::string& error) {
+      if (dxup::headless::enabled()) {
+        error = "SKIP: headless (DXUP_HEADLESS)";
+        return false;
+      }
       if (!runChildWithConfig("dxgi.alwaysOnTop = true\ndxgi.alwaysOnTopHotkey = ctrl+alt+shift+f12\n", "--topmost-child", error))
         return false;
       // F12 alone, which Windows does not register (DXUP watches the key), and
@@ -11470,6 +11476,23 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
       return runChildWithConfig("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n", "--upscaler-motion-child deferred_all", error);
     }
 
+    // DXUP_HEADLESS: a window the application shows, brings to the front,
+    // moves onto the monitor and asks into full screen stays behind every
+    // other window, off the desktop, never active; Present is not occluded
+    // and the picture is drawn (DXUP's screenshot of it).
+    bool testHeadless(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char previous[8] = {};
+      const DWORD had = GetEnvironmentVariableA("DXUP_HEADLESS", previous, DWORD(sizeof(previous)));
+      SetEnvironmentVariableA("DXUP_HEADLESS", "1");
+      const bool passed = runChildProcess("--headless-child", error);
+      SetEnvironmentVariableA("DXUP_HEADLESS", had && had < sizeof(previous) ? previous : nullptr);
+      return passed;
+    }
+
     // dxup_screenshot.txt: DXUP saves the presented picture as a PNG (read
     // back on the GPU, so any window may be in front).
     bool testScreenshot(std::string& error) {
@@ -11641,6 +11664,10 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
     // DXGI's own Alt+Enter takes one to full screen too, where it presents
     // (see runAltEnterChild).
     bool testFullscreenSwapChain(std::string& error) {
+      if (dxup::headless::enabled()) {
+        error = "SKIP: headless (DXUP_HEADLESS)";
+        return false;
+      }
       for (const char* mode : { "--fullscreen-child", "--fullscreen-child toggle", "--alt-enter-child" }) {
         if (!runChildProcess(mode, error)) {
           if (error == "the child exited with 77")
@@ -11660,6 +11687,10 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
     // of the Storm). A window with a frame keeps it (see
     // runWindowGhostingChild).
     bool testWindowGhosting(std::string& error) {
+      if (dxup::headless::enabled()) {
+        error = "SKIP: headless (DXUP_HEADLESS; needs a window covering the monitor)";
+        return false;
+      }
       if (runChildProcess("--window-ghosting-child", error))
         return true;
       if (error == "the child exited with 77")
@@ -26959,6 +26990,107 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     return !cameraKnown && ownFrames ? 42 : 0;
   }
 
+  // See testHeadless: a window shown and asked into full screen, a swap
+  // chain presenting a cleared colour. Returns 0 or the failed check.
+  int runHeadlessChild() {
+    if (!dxup::headless::enabled())
+      return 2;
+    char dllPath[MAX_PATH] = {};
+    HMODULE module = GetModuleHandleA("d3d11.dll");
+    if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
+      return 3;
+    std::string dir = dllPath;
+    dir.resize(dir.find_last_of("\\/") + 1);
+    const std::string marker = dir + "dxup_screenshot.txt", shot = dir + "dxup_test_headless.png";
+    DeleteFileA(shot.c_str());
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestHeadless";
+    RegisterClassA(&windowClass);
+    // As games do: a window on the monitor, shown and brought to the front.
+    HWND window = CreateWindowExA(0, windowClass.lpszClassName, "headless", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+      100, 100, 400, 300, nullptr, nullptr, windowClass.hInstance, nullptr);
+    if (!window)
+      return 4;
+    ShowWindow(window, SW_SHOW);
+    SetForegroundWindow(window);
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = 256;
+    scDesc.BufferDesc.Height = 256;
+    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGISwapChain> swapChain;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 5;
+    // Full screen only pretended.
+    BOOL fullscreen = FALSE;
+    if (FAILED(swapChain->SetFullscreenState(TRUE, nullptr)) || FAILED(swapChain->GetFullscreenState(&fullscreen, nullptr))
+     || !fullscreen)
+      return 6;
+    // Moved onto the monitor as for borderless full screen: it stays away.
+    SetWindowPos(window, HWND_TOP, 0, 0, 400, 300, SWP_SHOWWINDOW);
+    ComPtr<ID3D11Texture2D> backBuffer;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))
+     || FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr, rtv.GetAddressOf())))
+      return 7;
+    const float colour[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    bool found = false;
+    HRESULT occluded = S_OK;
+    for (uint32_t frame = 0; frame < 400 && !found; frame++) {
+      MSG msg;
+      while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+      }
+      context->ClearRenderTargetView(rtv.Get(), colour);
+      const HRESULT hr = swapChain->Present(0, 0);
+      if (hr == DXGI_STATUS_OCCLUDED)
+        occluded = hr;
+      if (frame == 10) {
+        if (FILE* file = std::fopen(marker.c_str(), "w")) {
+          std::fputs("dxup_test_headless.png\n", file);
+          std::fclose(file);
+        }
+      }
+      if (frame > 10 && GetFileAttributesA(marker.c_str()) == INVALID_FILE_ATTRIBUTES
+       && GetFileAttributesA(shot.c_str()) != INVALID_FILE_ATTRIBUTES)
+        found = true;
+      Sleep(5);
+    }
+    RECT rect = {};
+    GetWindowRect(window, &rect);
+    const bool front = GetForegroundWindow() == window || GetActiveWindow() == window;
+    const LONG desktopRight = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    std::printf("headless: window at %ld,%ld (desktop right edge %ld), in front %d, occluded %d, picture %d\n",
+      rect.left, rect.top, desktopRight, front ? 1 : 0, occluded == DXGI_STATUS_OCCLUDED ? 1 : 0, found ? 1 : 0);
+    swapChain.Reset();
+    context->ClearState();
+    DestroyWindow(window);
+    DeleteFileA(marker.c_str());
+    Sleep(500);
+    DeleteFileA(shot.c_str());
+    if (front)
+      return 10;
+    if (rect.left < desktopRight)
+      return 11;
+    if (occluded == DXGI_STATUS_OCCLUDED)
+      return 12;
+    if (!found)
+      return 13;
+    return 0;
+  }
+
   // See testScreenshot: a 256x256 swap chain cleared to a blue-ish colour
   // with a red top left quadrant; dxup_screenshot.txt asks DXUP for a
   // screenshot, which is decoded and checked. Returns 0 or the failed step.
@@ -30042,6 +30174,8 @@ float4 main(float4 position : SV_Position, float2 pixel : TEXCOORD0) : SV_Target
 }
 
 int main(int argc, char** argv) {
+  // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
+  dxup::headless::installForThisThread();
   if (argc > 1 && std::strcmp(argv[1], "--exit-release-child") == 0)
     return runExitReleaseChild();
   if (argc > 1 && std::strcmp(argv[1], "--msaa-force-child") == 0)
@@ -30054,6 +30188,8 @@ int main(int argc, char** argv) {
     return runAsyncShadersChild();
   if (argc > 3 && std::strcmp(argv[1], "--upscaler-image-child") == 0)
     return runUpscalerImageChild(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
+  if (argc > 1 && std::strcmp(argv[1], "--headless-child") == 0)
+    return runHeadlessChild();
   if (argc > 1 && std::strcmp(argv[1], "--screenshot-child") == 0)
     return runScreenshotChild();
   if (argc > 1 && std::strcmp(argv[1], "--pstaa-child") == 0)

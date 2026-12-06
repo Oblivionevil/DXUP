@@ -1,6 +1,7 @@
 // DirectDraw 7 / Direct3D 7 tests: the same checks with Windows' ddraw.dll
 // and with DXUP's next to the executable.
 
+#include "../util/util_headless.h"
 #include <windows.h>
 #include <ddraw.h>
 #include <d3d.h>
@@ -1363,6 +1364,8 @@ static bool forcedMsaa(Context&, std::string& error) {
 }
 
 int main(int argc, char** argv) {
+  // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
+  dxup::headless::installForThisThread();
   if (argc > 1 && std::strcmp(argv[1], "--forced-msaa-child") == 0) {
     const int partial = forcedMsaaEdgePixels();
     return partial < 0 ? 255 : (std::min)(partial, 254);

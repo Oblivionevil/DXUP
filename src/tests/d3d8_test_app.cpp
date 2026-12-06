@@ -4,6 +4,7 @@
 // declarations (src/d3d8/d3d8_types.h) too.
 
 #define WIN32_LEAN_AND_MEAN
+#include "../util/util_headless.h"
 #include <windows.h>
 
 #include "../d3d8/d3d8_types.h"
@@ -466,6 +467,8 @@ static std::wstring widen(const char* text) {
 }
 
 int main(int argc, char** argv) {
+  // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
+  dxup::headless::installForThisThread();
   setvbuf(stdout, nullptr, _IONBF, 0);
   const char* filter = nullptr;
   std::wstring saveDir, referenceDir;

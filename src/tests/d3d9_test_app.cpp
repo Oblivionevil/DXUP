@@ -9,6 +9,7 @@
 //     needs the display on), DXUP_BENCH_CHECK pixels and failures of the first shaders)
 
 #define WIN32_LEAN_AND_MEAN
+#include "../util/util_headless.h"
 #include <windows.h>
 #include <psapi.h>
 #include <d3d9.h>
@@ -5775,6 +5776,8 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
 }
 
 int main(int argc, char** argv) {
+  // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
+  dxup::headless::installForThisThread();
   setvbuf(stdout, nullptr, _IONBF, 0);
   bool dumpImages = false, memory = false;
   const char* filter = nullptr;

@@ -1,5 +1,6 @@
 #ifdef _WIN32
 
+#include "../util/util_headless.h"
 #include "dxgi_interfaces.h"
 #include "../util/util_types.h"
 #include <windows.h>
@@ -103,6 +104,29 @@ namespace {
     });
   }
 
+  // Whether OptiScaler makes the factory for itself: its hook (one frame of
+  // OptiScaler's above DXUP's) called from OptiScaler's own code (a second
+  // one), not passing on the application's or another module's call.
+  bool optiScalerOwnFactory() {
+    HMODULE optiScaler = GetModuleHandleW(L"OptiScaler.dll");
+    if (!optiScaler)
+      return false;
+    void* frames[16] = {};
+    const USHORT count = RtlCaptureStackBackTrace(0, 16, frames, nullptr);
+    uint32_t optiScalerFrames = 0;
+    for (USHORT i = 0; i < count; i++) {
+      HMODULE module = nullptr;
+      GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        static_cast<LPCWSTR>(frames[i]), &module);
+      if (module == s_dxgiDllInstance && !optiScalerFrames)
+        continue;
+      if (module != optiScaler)
+        break;
+      optiScalerFrames++;
+    }
+    return optiScalerFrames >= 2;
+  }
+
   HRESULT createWrappedFactory(
       FactoryEntryPoint entryPoint,
       UINT flags,
@@ -140,6 +164,10 @@ namespace {
     auto* factory = new (std::nothrow) dxup::DXGIFactory(std::move(realFactory));
     if (!factory)
       return E_OUTOFMEMORY;
+    if (optiScalerOwnFactory()) {
+      factory->setOptiScalerOwn(true);
+      logMessage(dxup::LogLevel::Info, "DXGI: factory for OptiScaler itself (it sees Windows' factory behind it)");
+    }
 
     hr = factory->QueryInterface(requestedIid, ppFactory);
     factory->Release();
@@ -178,6 +206,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
       DisableThreadLibraryCalls(hinstDLL);
       logMessage(LogLevel::Info, "DXUP dxgi.dll loaded (DLL_PROCESS_ATTACH)");
       loadOptiScalerIfPresent();
+      // Headless tests: no window of the process comes to the front.
+      dxup::headless::installForThisThread();
       break;
     case DLL_PROCESS_DETACH:
       logMessage(LogLevel::Info, "DXUP dxgi.dll unloading (DLL_PROCESS_DETACH)");

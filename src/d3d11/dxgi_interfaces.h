@@ -11,6 +11,7 @@
 
 #ifdef _WIN32
 
+#include "../util/util_headless.h"
 #include <dxgi1_6.h>
 #include <d3d11.h>
 #include <d3d12.h>
@@ -104,6 +105,9 @@ namespace dxup {
 
     ~DXGIFactory() = default;
 
+    // Made by OptiScaler for itself (see QueryInterface).
+    void setOptiScalerOwn(bool own) { m_optiScalerOwn = own; }
+
     // ---- IUnknown ----
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
@@ -130,10 +134,13 @@ namespace dxup {
       // Direct3D 12 queue, as for a Direct3D 12 game (its menu, its frame
       // generation), and leaves the application's Direct3D 11 swap chains
       // alone (on those its Direct3D 11 menu and frame generation ran a
-      // second time). Only while OptiScaler is loaded.
+      // second time). Only factories OptiScaler makes for itself: it hands
+      // the unwrapped factory on to whoever asked, and an application given
+      // Windows' factory enumerates Windows' adapters (DXUP's D3D11 then
+      // falls back to Windows' D3D11: Kena did not run on DXUP at all).
       static const GUID kStreamlineBaseInterface =
         { 0xadec44e2, 0x61f0, 0x45c3, { 0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff } };
-      if (riid == kStreamlineBaseInterface && m_realFactory && GetModuleHandleW(L"OptiScaler.dll")) {
+      if (riid == kStreamlineBaseInterface && m_realFactory && m_optiScalerOwn && GetModuleHandleW(L"OptiScaler.dll")) {
         *ppvObject = m_realFactory.Get();
         m_realFactory->AddRef();
         return S_OK;
@@ -379,6 +386,7 @@ namespace dxup {
   private:
     std::atomic<ULONG>    m_refCount;
     ComPtr<IDXGIFactory4> m_realFactory;
+    bool                  m_optiScalerOwn = false;
     ComPtr<IDXGIFactory4> m_backendFactory;   // of the last swap chain created
     bool                  m_backendWindowed = false;
     HWND                  m_associatedWindow = nullptr;
@@ -1199,6 +1207,11 @@ namespace dxup {
     }
 
     HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget) override {
+      // Headless (tests): full screen only pretended, the window stays.
+      if (headless::enabled()) {
+        m_headlessFullscreen = Fullscreen != FALSE;
+        return S_OK;
+      }
       waitForPresents();
       m_fullscreenKnown = false;
       ComPtr<IDXGIOutput> target = swapChainOutputFor(pTarget);
@@ -1250,6 +1263,13 @@ namespace dxup {
     }
 
     HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* pFullscreen, IDXGIOutput** ppTarget) override {
+      if (headless::enabled()) {
+        if (pFullscreen)
+          *pFullscreen = m_headlessFullscreen ? TRUE : FALSE;
+        if (ppTarget)
+          *ppTarget = nullptr;
+        return S_OK;
+      }
       if (!ppTarget)
         return m_realSwapChain->GetFullscreenState(pFullscreen, nullptr);
       ComPtr<IDXGIOutput> target;
@@ -1743,6 +1763,8 @@ namespace dxup {
       return dxupSiblingExists("dxup_trace_go.txt");
     }
     uint32_t                     m_traceGoFrames = 0;
+    bool                         m_headlessFullscreen = false;   // what SetFullscreenState asked for (headless)
+    uint32_t                     m_headlessPresents = 0;
     bool                         m_traceGoDone = false;
     uint32_t                     m_windowSizePresents = 0;
     IBackendImage*               m_proxyBackendImage = nullptr;
@@ -2081,6 +2103,20 @@ namespace dxup {
       if (!(flags & DXGI_PRESENT_TEST))
         limitPresent();
       HRESULT hr = presentReal(syncInterval, flags, present1, dxupTearing);
+      // Headless (tests): the window beyond the desktop is no reason to stop
+      // drawing; a cursor clip on it is let go.
+      if (headless::enabled()) {
+        if (hr == DXGI_STATUS_OCCLUDED)
+          hr = S_OK;
+        HWND window = nullptr;
+        if ((m_headlessPresents++ % 30) == 0 && SUCCEEDED(m_realSwapChain->GetHwnd(&window))) {
+          headless::releaseCursorClip(window);
+          // (Activated after all, by a thread without the hook: the front back.)
+          const HWND root = GetAncestor(window, GA_ROOT);
+          headless::adoptWindow(root ? root : window);
+          headless::giveFrontAway(root ? root : window);
+        }
+      }
       if (SUCCEEDED(hr) && !(flags & DXGI_PRESENT_TEST)) {
         if (ctx && m_direct)
           ctx->executeOnBackend([this](IBackendContext* backend) { retargetDirectBackBuffer(backend); });
@@ -2932,6 +2968,14 @@ namespace dxup {
       ID3D12CommandQueue* queue, HWND window, DXGI_SWAP_CHAIN_DESC1* desc,
       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, IDXGIOutput* restrictToOutput,
       ComPtr<IDXGISwapChain1>& swapChain, std::shared_ptr<framegen::FrameGeneration>& frameGeneration) {
+    // Headless (tests): a swap chain asked for in full screen is made in its
+    // window (full screen pretended, see SetFullscreenState).
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC headlessWindowed = {};
+    if (headless::enabled() && fullscreenDesc && !fullscreenDesc->Windowed) {
+      headlessWindowed = *fullscreenDesc;
+      headlessWindowed.Windowed = TRUE;
+      fullscreenDesc = &headlessWindowed;
+    }
     // Not for the small swap chains games make for a moment or on the side
     // (Trine 4 makes a 2x2 one first): OptiScaler takes those for overlays
     // and does not make them frame generation swap chains.

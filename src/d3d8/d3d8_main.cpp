@@ -1,5 +1,6 @@
 // d3d8.dll: Direct3D 8 on DXUP's Direct3D 9 (see d3d8_objects.h).
 
+#include "../util/util_headless.h"
 #include "d3d8_objects.h"
 
 #include "../d3d9/d3d9_objects.h"
@@ -13,6 +14,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     DisableThreadLibraryCalls(instance);
     logMessage(LogLevel::Info, "DXUP d3d8.dll loaded (DLL_PROCESS_ATTACH)");
     loadOptiScalerIfPresent();
+    // Headless tests: no window of the process comes to the front.
+    dxup::headless::installForThisThread();
   }
   return TRUE;
 }

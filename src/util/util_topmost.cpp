@@ -1,3 +1,4 @@
+#include "util_headless.h"
 #include "util_menu.h"
 #include "util_topmost.h"
 
@@ -451,6 +452,12 @@ namespace dxup {
   void noteGameWindow(HWND window, bool windowed) {
     // DXUP's in-game menu reads its key from the first game window on.
     startMenu(window);
+    // Headless (tests): beyond the desktop, never in front; nothing on top.
+    if (headless::enabled()) {
+      const HWND root = window ? GetAncestor(window, GA_ROOT) : nullptr;
+      headless::adoptWindow(root ? root : window);
+      return;
+    }
     const UserOverrides& overrides = UserOverrides::get();
     if (!(overrides.alwaysOnTop || overrides.disableWinKey || overrides.disableAltTab) || !window)
       return;

@@ -15,6 +15,7 @@
 //   FILE: a d3d9_variants.bin (dxup_pso_cache next to a game).
 
 #define WIN32_LEAN_AND_MEAN
+#include "../util/util_headless.h"
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d11.h>
@@ -2257,6 +2258,8 @@ static bool nvidiaModelled(const char* name) {
 }
 
 int main(int argc, char** argv) {
+  // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
+  dxup::headless::installForThisThread();
   // Each line as it is printed: a run that ends early shows where.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   bool dumpAll = false, compileBench = false, floatEmulation = false, dxbcBackend = false, dxupReference = false;
