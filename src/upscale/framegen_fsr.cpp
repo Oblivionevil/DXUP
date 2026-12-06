@@ -181,10 +181,14 @@ namespace dxup::framegen {
         prepare.viewSpaceToMetersFactor = 1.0f;
         prepare.depth = ffxApiGetResourceDX12(data.depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
         prepare.motionVectors = ffxApiGetResourceDX12(data.motion, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        // No camera orientation is known: an upright camera looking along +z.
-        prepare.cameraUp[1] = 1.0f;
-        prepare.cameraRight[0] = 1.0f;
-        prepare.cameraForward[2] = 1.0f;
+        // The camera's place and axes (when unknown: an upright camera at
+        // the origin looking along +z).
+        for (int i = 0; i < 3; i++) {
+          prepare.cameraPosition[i] = data.cameraPosition[i];
+          prepare.cameraUp[i] = data.cameraUp[i];
+          prepare.cameraRight[i] = data.cameraRight[i];
+          prepare.cameraForward[i] = data.cameraForward[i];
+        }
         if (m_dispatch(&m_context, &prepare.header) == FFX_API_RETURN_OK)
           m_preparedFrame = m_frameId;
       }

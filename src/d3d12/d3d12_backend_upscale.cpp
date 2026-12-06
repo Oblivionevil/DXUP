@@ -2113,6 +2113,13 @@ namespace dxup::d3d12 {
       data.cameraNear = frame.cameraNear;
       data.cameraFar = frame.cameraFar;
       data.fovY = frame.fovY;
+      if (request.cameraAxesKnown) {
+        data.cameraKnown = true;
+        std::memcpy(data.cameraPosition, request.cameraPosition, sizeof(data.cameraPosition));
+        std::memcpy(data.cameraUp, request.cameraUp, sizeof(data.cameraUp));
+        std::memcpy(data.cameraRight, request.cameraRight, sizeof(data.cameraRight));
+        std::memcpy(data.cameraForward, request.cameraForward, sizeof(data.cameraForward));
+      }
       data.depthInverted = request.depthInverted;
       // As the upscaler takes it (decided once: frame by frame the far plane
       // can come out finite in one and infinite in the next, and every

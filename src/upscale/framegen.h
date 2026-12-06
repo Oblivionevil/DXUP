@@ -36,6 +36,12 @@ namespace dxup::framegen {
     float cameraNear = 10.0f;
     float cameraFar  = 100000.0f;
     float fovY       = 1.0f;
+    // The camera's place and axes in world space (cameraKnown).
+    bool  cameraKnown = false;
+    float cameraPosition[3] = {};
+    float cameraUp[3] = { 0.0f, 1.0f, 0.0f };
+    float cameraRight[3] = { 1.0f, 0.0f, 0.0f };
+    float cameraForward[3] = { 0.0f, 0.0f, 1.0f };
     bool  depthInverted = true;
     bool  depthInfinite = true;
     bool  hdr   = false;

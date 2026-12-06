@@ -158,6 +158,71 @@ namespace dxup {
       return true;
     }
 
+    // The camera's place and axes in world space from its ViewProj (row
+    // vectors: column k gives clip component k): forward along clip w
+    // (view z), right and up from clip x and y without their forward part,
+    // the position where clip x, y and w are 0. For frame generation.
+    inline bool cameraAxes(const float m[16], float position[3], float up[3], float right[3], float forward[3]) {
+      double x[4], y[4], w[4];
+      for (int i = 0; i < 4; i++) {
+        x[i] = m[i * 4 + 0];
+        y[i] = m[i * 4 + 1];
+        w[i] = m[i * 4 + 3];
+      }
+      auto length = [](const double v[3]) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+      const double wl = length(w);
+      if (!(wl > 1e-12))
+        return false;
+      double f[3] = { w[0] / wl, w[1] / wl, w[2] / wl };
+      auto orthonormal = [&](const double v[4], double out[3]) {
+        const double d = v[0] * f[0] + v[1] * f[1] + v[2] * f[2];
+        out[0] = v[0] - d * f[0];
+        out[1] = v[1] - d * f[1];
+        out[2] = v[2] - d * f[2];
+        const double l = length(out);
+        if (!(l > 1e-12))
+          return false;
+        out[0] /= l;
+        out[1] /= l;
+        out[2] /= l;
+        return true;
+      };
+      double r[3], u[3];
+      if (!orthonormal(x, r) || !orthonormal(y, u))
+        return false;
+      // x . p = -x3, y . p = -y3, w . p = -w3 (Cramer's rule).
+      const double a[3][3] = { { x[0], x[1], x[2] }, { y[0], y[1], y[2] }, { w[0], w[1], w[2] } };
+      const double c[3] = { -x[3], -y[3], -w[3] };
+      auto det3 = [](const double q[3][3]) {
+        return q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0])
+             + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
+      };
+      const double det = det3(a);
+      if (!(std::fabs(det) > 1e-18))
+        return false;
+      for (int k = 0; k < 3; k++) {
+        double q[3][3];
+        for (int i = 0; i < 3; i++)
+          for (int j = 0; j < 3; j++)
+            q[i][j] = j == k ? c[i] : a[i][j];
+        position[k] = float(det3(q) / det);
+        if (!std::isfinite(position[k]))
+          return false;
+      }
+      for (int i = 0; i < 3; i++) {
+        up[i] = float(u[i]);
+        right[i] = float(r[i]);
+        forward[i] = float(f[i]);
+      }
+      return true;
+    }
+
+    inline bool cameraAxes(const std::vector<uint8_t>& bytes, uint32_t offset, uint32_t layout,
+                           float position[3], float up[3], float right[3], float forward[3]) {
+      float m[16];
+      return matrixAt(bytes, offset, layout, m) && cameraAxes(m, position, up, right, forward);
+    }
+
     inline bool cameraValues(const std::vector<uint8_t>& bytes, uint32_t offset, uint32_t layout,
                              float& nearZ, float& farZ, float& fovY) {
       float m[16];

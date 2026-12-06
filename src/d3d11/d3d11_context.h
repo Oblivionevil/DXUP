@@ -3067,6 +3067,10 @@ namespace dxup {
               request.cameraFar >= FLT_MAX ? "without a" : "with a", double(request.cameraNear), double(request.cameraFar));
           request.depthInfinite = infinite->load(std::memory_order_relaxed) == 1;
         }
+        // Its place and axes for frame generation.
+        if (!current.empty())
+          request.cameraAxesKnown = taa_inject::cameraAxes(current, camera.offset, camera.layout, request.cameraPosition,
+            request.cameraUp, request.cameraRight, request.cameraForward);
         auto* d3d12Backend = static_cast<d3d12::D3D12BackendContext*>(backend);
         if (atPresent)
           d3d12Backend->deferInjectedUpscale(request, ready);

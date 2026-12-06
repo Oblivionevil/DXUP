@@ -118,6 +118,13 @@ namespace dxup::d3d12 {
     float               cameraNear = 0.0f;
     float               cameraFar = 0.0f;
     float               cameraFovY = 0.0f;
+    // The camera's place and axes in world space when known
+    // (taa_inject::cameraAxes): for frame generation.
+    bool                cameraAxesKnown = false;
+    float               cameraPosition[3] = {};
+    float               cameraUp[3] = {};
+    float               cameraRight[3] = {};
+    float               cameraForward[3] = {};
     // Scene color with values above 1, depth 1 at the near plane.
     bool                hdr = true;
     bool                depthInverted = true;
