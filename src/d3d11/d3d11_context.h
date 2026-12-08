@@ -1890,6 +1890,7 @@ namespace dxup {
     // At each Present of the swap chain (application thread).
     void NoteFramePresented() {
       DXUP_CONTEXT_MT_GUARD;
+      m_upscaler = upscalerLive();
       if (upscalerNow() && !m_isDeferred && !m_injectTaa)
         m_upscalerFrames++;
       // The in-game menu's status line.
@@ -2112,7 +2113,11 @@ namespace dxup {
     // draws get the jittered viewport and hand the camera constants over
     // once a frame; other draws may be where the upscaler goes in.
     // d3d11.upscaler, or what DXUP's in-game menu set (0 off).
-    uint32_t upscalerNow() const {
+    // The upscaler in use: d3d11.upscaler, or what DXUP's in-game menu set.
+    // Read on every draw, so kept in m_upscaler and taken anew at each
+    // Present (NoteFramePresented) and command list (FinishCommandList).
+    uint32_t upscalerNow() const { return m_upscaler; }
+    uint32_t upscalerLive() const {
       return uint32_t(liveInt(LiveSetting::Upscaler, int32_t(m_overrides.upscaler)));
     }
 
@@ -4656,6 +4661,8 @@ namespace dxup {
         return DXGI_ERROR_INVALID_CALL;
       if (!ppCommandList)
         return E_INVALIDARG;
+      // (The next list's draws: the upscaler as it is now.)
+      struct RefreshUpscaler { D3D11ImmediateContext* context; ~RefreshUpscaler() { context->m_upscaler = context->upscalerLive(); } } refresh{ this };
       if (m_device->diagTraceDraws.load(std::memory_order_relaxed))
         logMessage(LogLevel::Warn, "draw trace (deferred): FinishCommandList restore=%d", RestoreDeferredContextState);
 
@@ -5558,6 +5565,7 @@ namespace dxup {
     const bool           m_renameSrvUavUpdates = renameSrvUavUpdatesEnabled();
     const bool           m_batchSrvUavUpdates = batchSrvUavUpdatesEnabled();
     const UserOverrides& m_overrides = UserOverrides::get();
+    uint32_t m_upscaler = upscalerLive();   // upscalerNow
     // d3d11.upscalerAuto (immediate context only).
     std::unique_ptr<AutoTaa> m_autoTaa;
     // d3d11.upscalerInject (immediate context only); whether the backend has
@@ -7622,7 +7630,9 @@ namespace dxup {
       invalidatePipelines();
     }
 
-    void rebindGraphicsDrawState() {
+    // rebindGraphicsDrawState's part for the upscalers (out of line: draws
+    // without one stay short).
+    __declspec(noinline) void upscalerDrawState() {
       // The game's TAA pass replaced this frame: frame generation's picture
       // without the interface, as with DXUP's own TAA.
       if (m_gameTaaReplaced && m_overrides.frameGeneration && !m_injectHudlessTaken)
@@ -7637,6 +7647,12 @@ namespace dxup {
       } else if (injectRecording()) {
         recordInjectDraw();
       }
+    }
+
+    void rebindGraphicsDrawState() {
+      // Without an upscaler (or its jitter left over) one test per draw.
+      if (m_upscaler || m_injectViewportJittered || m_injectViewportScaled)
+        upscalerDrawState();
       if (m_device->HasForcedMsaa()) {
         readForcedMsaaShaderResources(ShaderStage::Vertex, m_state.vs);
         readForcedMsaaShaderResources(ShaderStage::Hull, m_state.hs);

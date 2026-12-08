@@ -62,7 +62,13 @@ namespace dxup {
 
   // The process's block (zeroed by Windows: nothing set); null when shared
   // memory is not available.
-  LiveBlock* liveBlock();
+  // The block, made (or opened) on first use (util_menu.cpp).
+  LiveBlock* liveBlockOpen();
+  // Read on every draw (upscalerNow): inline, the pointer once per module.
+  inline LiveBlock* liveBlock() {
+    static LiveBlock* const block = liveBlockOpen();
+    return block;
+  }
 
   inline bool liveIsSet(LiveSetting setting) {
     LiveBlock* block = liveBlock();

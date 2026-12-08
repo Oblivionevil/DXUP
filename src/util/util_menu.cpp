@@ -20,7 +20,7 @@ namespace dxup {
 
   // ---- the shared block ----------------------------------------------------
 
-  LiveBlock* liveBlock() {
+  LiveBlock* liveBlockOpen() {
     static LiveBlock* block = [] {
       wchar_t name[64];
       // The layout's version in the name: DLLs of another release keep their own.
