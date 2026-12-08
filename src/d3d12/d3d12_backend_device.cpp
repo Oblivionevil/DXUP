@@ -2002,6 +2002,7 @@ namespace dxup::d3d12 {
         static_cast<unsigned long long>(errors), static_cast<unsigned long long>(count));
     }
     stopPsoDiskWriter();
+    m_imageRecycler->clear();
     m_textureAllocator->shutdown();
     m_bufferAllocator->shutdown();
     m_dynamicBufferAllocator->shutdown();
@@ -3208,8 +3209,43 @@ namespace dxup::d3d12 {
 #endif
   }
 
+  // With dxup_create_stats.txt next to the DLL: the images made, by
+  // description, once a second in the log (games that make and drop images
+  // every frame).
+  static void noteCreateStats(const ImageDesc& desc) {
+    static const bool enabled = dxupSiblingExists("dxup_create_stats.txt");
+    if (!enabled)
+      return;
+    static std::mutex mutex;
+    static std::map<std::string, uint32_t> counts;
+    static uint64_t last = GetTickCount64();
+    static uint32_t total = 0;
+    char key[160];
+    snprintf(key, sizeof(key), "%ux%ux%u mips %u fmt %u bind 0x%x usage %u misc 0x%x", desc.width, desc.height,
+      desc.type == ImageType::Tex3D ? desc.depth : desc.arraySize, desc.mipLevels, unsigned(desc.format),
+      unsigned(desc.bindFlags), unsigned(desc.usage), desc.miscFlags);
+    std::lock_guard<std::mutex> lock(mutex);
+    counts[key]++;
+    total++;
+    const uint64_t now = GetTickCount64();
+    if (now - last < 1000)
+      return;
+    std::vector<std::pair<uint32_t, std::string>> sorted;
+    for (auto& entry : counts)
+      sorted.emplace_back(entry.second, entry.first);
+    std::sort(sorted.rbegin(), sorted.rend());
+    std::string line;
+    for (size_t i = 0; i < sorted.size() && i < 6; i++)
+      line += " | " + std::to_string(sorted[i].first) + "x " + sorted[i].second;
+    logMessage(LogLevel::Warn, "create stats: %u images in %.1f s%s", total, double(now - last) / 1000.0, line.c_str());
+    counts.clear();
+    total = 0;
+    last = now;
+  }
+
   Rc<IBackendImage> D3D12BackendDevice::createImage(const ImageDesc& desc) {
     HitchScope hitch("createImage", uint64_t(desc.width) * desc.height);
+    noteCreateStats(desc);
 #ifdef _WIN32
     D3D12_HEAP_PROPERTIES heapProps = {};
     heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3386,7 +3422,18 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12Resource> resource;
     HRESULT hr = E_FAIL;
     uint32_t lazyTiles = 0;
-    if (desc.miscFlags & kResourceMiscTiled) {
+    // Render targets and depth buffers of their own resource: one dropped a
+    // moment ago with this description comes back (D3D12ImageRecycler).
+    constexpr uint32_t kSharedMiscRecycle = 0x2 | 0x200 | 0x100 | 0x800;
+    const bool recyclable = !(desc.miscFlags & (kResourceMiscTiled | kSharedMiscRecycle)) && !shared
+      && (resourceDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+      && !m_gpuSyncValidationEnabled;
+    D3D12_RESOURCE_STATES recycledState = initialState;
+    bool recycled = false;
+    if (recyclable && m_imageRecycler->take(resourceDesc, resource, recycledState, lazyTiles)) {
+      hr = S_OK;
+      recycled = true;
+    } else if (desc.miscFlags & kResourceMiscTiled) {
       // Tiled textures are reserved resources in the standard tile layout.
       resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
       resourceDesc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -3428,8 +3475,10 @@ namespace dxup::d3d12 {
       std::move(resource),
       desc,
       (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0);
-    image->setCurrentState(initialState);
+    image->setCurrentState(recycled ? recycledState : initialState);
     image->m_lazyTiles.store(lazyTiles, std::memory_order_release);
+    if (recyclable)
+      image->setRecycler(m_imageRecycler, resourceDesc);
     if (shared)
       image->setSharedSync(std::make_shared<D3D12SharedSync>());
 

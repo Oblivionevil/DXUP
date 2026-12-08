@@ -22,6 +22,7 @@
 #include <dxgi1_4.h>
 #include "../util/com_ptr.h"
 #include "d3d12_placed_allocator.h"
+#include "d3d12_image_recycler.h"
 #include "d3d12_submit_queue.h"
 #include "d3d12_shared_sync.h"
 
@@ -500,6 +501,19 @@ namespace dxup::d3d12 {
       bool                     simultaneousAccess = false);
 
 #ifdef _WIN32
+    // Render targets and depth buffers: the resource goes back to the
+    // device's recycler when the image goes (D3D12ImageRecycler), under the
+    // description createImage asked for.
+    ~D3D12BackendImage() override {
+      if (auto recycler = m_recycler.lock()) {
+        if (m_resource && !m_sharedSync && !m_retargetable && !m_stagingBuffer && hasUniformState())
+          recycler->put(m_recycleDesc, std::move(m_resource), m_currentState, m_lazyTiles.load(std::memory_order_acquire));
+      }
+    }
+    void setRecycler(const std::shared_ptr<D3D12ImageRecycler>& recycler, const D3D12_RESOURCE_DESC& desc) {
+      m_recycler = recycler;
+      m_recycleDesc = desc;
+    }
     // A render target whose memory comes with its first write (a reserved
     // resource without tiles until then, which reads as zero): the tiles it
     // still needs, 0 once it has them (D3D12BackendDevice::commitLazyImage).
@@ -677,6 +691,8 @@ namespace dxup::d3d12 {
     bool                      m_retargetable = false;
     std::shared_ptr<D3D12SharedSync> m_sharedSync;
     ClearRecord               m_clearRecord;
+    std::weak_ptr<D3D12ImageRecycler> m_recycler;
+    D3D12_RESOURCE_DESC       m_recycleDesc = {};
 #endif
     ImageDesc                 m_desc;
   };
@@ -1382,6 +1398,10 @@ namespace dxup::d3d12 {
     D3D12UploadSuballocator   m_defaultSuballocator{ D3D12_HEAP_TYPE_DEFAULT };
     std::shared_ptr<D3D12PlacedAllocator> m_textureAllocator =
       std::make_shared<D3D12PlacedAllocator>(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, 16ull << 20);
+#ifdef _WIN32
+    // Render targets and depth buffers dropped a moment ago (D3D12ImageRecycler).
+    std::shared_ptr<D3D12ImageRecycler> m_imageRecycler = std::make_shared<D3D12ImageRecycler>();
+#endif
     // Streamed vertex and index buffers reach tens of megabytes; a committed
     // resource that size takes a millisecond or more to create.
     std::shared_ptr<D3D12PlacedAllocator> m_bufferAllocator =
@@ -1399,6 +1419,7 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
       trimRecycledBuffers();
       trimStagingSpares();
+      m_imageRecycler->trim();
 #endif
       m_uploadSuballocator.trim();
       m_textureAllocator->trim();
