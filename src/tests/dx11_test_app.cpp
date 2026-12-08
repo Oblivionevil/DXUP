@@ -466,6 +466,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"stripped_reflection_shaders", &Dx11TestApp::testStrippedReflectionShaders},
         {"output_closest_mode", &Dx11TestApp::testOutputClosestMode},
         {"swap_chain_one_buffer_resize", &Dx11TestApp::testSwapChainOneBufferResize},
+        {"swap_chain_buffer_refs", &Dx11TestApp::testSwapChainBufferRefs},
         {"unbound_resources_read_zero", &Dx11TestApp::testUnboundResourcesReadZero},
         {"unbound_constant_buffers_after_clear", &Dx11TestApp::testUnboundConstantBuffersAfterClear},
         {"recreated_texture_uav", &Dx11TestApp::testRecreatedTextureUav},
@@ -13279,6 +13280,94 @@ float4 main(float4 p : SV_Position) : SV_Target { return tex.SampleLevel(smp, fl
       return true;
     }
 
+    // Unreal Engine 4 (What Remains of Edith Finch) checks before
+    // ResizeBuffers that its back buffer has exactly one reference, its own
+    // (AddRef/Release: 1), with its render target view still alive: the swap
+    // chain and the views hold theirs privately, as Direct3D 11's do.
+    bool testSwapChainBufferRefs(std::string& error) {
+      ComPtr<IDXGIDevice> dxgiDevice;
+      ComPtr<IDXGIAdapter> adapter;
+      ComPtr<IDXGIFactory> factory;
+      if (FAILED(m_device.As(&dxgiDevice)) || FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf()))
+       || FAILED(adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(factory.GetAddressOf())))) {
+        error = "no DXGI factory";
+        return false;
+      }
+      WNDCLASSA windowClass = {};
+      windowClass.lpfnWndProc = DefWindowProcA;
+      windowClass.hInstance = GetModuleHandleA(nullptr);
+      windowClass.lpszClassName = "Dx11TestBufferRefs";
+      RegisterClassA(&windowClass);
+      struct Kind { DXGI_SWAP_EFFECT effect; UINT buffers; const char* name; };
+      const Kind kinds[] = { { DXGI_SWAP_EFFECT_DISCARD, 1, "discard, 1 buffer" },
+                             { DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, "flip discard, 2 buffers" },
+                             { DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 3, "flip sequential, 3 buffers" } };
+      bool ok = true;
+      for (const Kind& kind : kinds) {
+        HWND window = CreateWindowExA(0, windowClass.lpszClassName, "buffer refs", WS_OVERLAPPEDWINDOW,
+          CW_USEDEFAULT, CW_USEDEFAULT, 320, 240, nullptr, nullptr, windowClass.hInstance, nullptr);
+        DXGI_SWAP_CHAIN_DESC desc = {};
+        desc.BufferDesc.Width = 256;
+        desc.BufferDesc.Height = 128;
+        desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
+        desc.BufferCount = kind.buffers;
+        desc.OutputWindow = window;
+        desc.Windowed = TRUE;
+        desc.SwapEffect = kind.effect;
+        ComPtr<IDXGISwapChain> swapChain;
+        HRESULT hr = window ? factory->CreateSwapChain(m_device.Get(), &desc, swapChain.GetAddressOf()) : E_FAIL;
+        if (FAILED(hr)) {
+          error = formatString("%s: CreateSwapChain failed: %s", kind.name, formatHResult(hr).c_str());
+          ok = false;
+        }
+        for (int round = 0; ok && round < 2; round++) {
+          ComPtr<ID3D11Texture2D> buffer;
+          ComPtr<ID3D11RenderTargetView> rtv;
+          if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf())))
+           || FAILED(m_device->CreateRenderTargetView(buffer.Get(), nullptr, rtv.GetAddressOf()))) {
+            error = formatString("%s: GetBuffer or CreateRenderTargetView failed", kind.name);
+            ok = false;
+            break;
+          }
+          const float color[4] = { 0.2f, 0.4f, 0.6f, 1.0f };
+          m_context->ClearRenderTargetView(rtv.Get(), color);
+          swapChain->Present(0, 0);
+          // As UE4's checkComRefCount: AddRef, then Release's count.
+          buffer->AddRef();
+          const ULONG refs = buffer->Release();
+          // The DXGI side of the same buffer counts the same.
+          ComPtr<IDXGISurface> surface;
+          ULONG surfaceRefs = 0;
+          if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(surface.GetAddressOf())))) {
+            surface->AddRef();
+            surfaceRefs = surface->Release();
+          }
+          if (refs != 1 || surfaceRefs != 2) {
+            error = formatString("%s, round %d: the application's back buffer has %lu refs (expected 1), with its surface %lu (expected 2)",
+              kind.name, round, refs, surfaceRefs);
+            ok = false;
+            break;
+          }
+          surface.Reset();
+          rtv.Reset();
+          buffer.Reset();
+          m_context->OMSetRenderTargets(0, nullptr, nullptr);
+          m_context->Flush();
+          hr = swapChain->ResizeBuffers(0, 288 + round * 16, 144, DXGI_FORMAT_UNKNOWN, 0);
+          if (FAILED(hr)) {
+            error = formatString("%s, round %d: ResizeBuffers failed: %s", kind.name, round, formatHResult(hr).c_str());
+            ok = false;
+          }
+        }
+        swapChain.Reset();
+        if (window)
+          DestroyWindow(window);
+      }
+      return ok;
+    }
+
     // The Witcher 3 creates a bitblt model swap chain with one buffer and
     // resizes it with one buffer and the mode switch flag.
     bool testSwapChainOneBufferResize(std::string& error) {
@@ -24813,16 +24902,20 @@ namespace {
       DXGI_ADAPTER_DESC1 desc1 = {};
       if (FAILED(adapter->GetDesc1(&desc1)))
         return 4;
-      // Microsoft's software adapter keeps its own.
-      if (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+      // Microsoft's software adapter keeps its own (newer Windows builds list
+      // its Basic Render Driver without the software flag: vendor 0x1414).
+      if ((desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || desc1.VendorId == 0x1414) {
         if (desc1.VendorId != 0x1414)
           return 5;
         continue;
       }
       DXGI_ADAPTER_DESC desc = {};
       if (FAILED(adapter->GetDesc(&desc)) || !spoofed(desc.VendorId, desc.DeviceId, desc.Description)
-       || !spoofed(desc1.VendorId, desc1.DeviceId, desc1.Description))
+       || !spoofed(desc1.VendorId, desc1.DeviceId, desc1.Description)) {
+        std::printf("adapter %u: %04x:%04x '%ls' (GetDesc1 %04x:%04x '%ls')\n", i, desc.VendorId, desc.DeviceId, desc.Description,
+          desc1.VendorId, desc1.DeviceId, desc1.Description);
         return 6;
+      }
       // The later interfaces too, when the GPU has them.
       ComPtr<IDXGIAdapter2> adapter2;
       DXGI_ADAPTER_DESC2 desc2 = {};

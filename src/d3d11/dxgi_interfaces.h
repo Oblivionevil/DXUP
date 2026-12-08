@@ -928,6 +928,74 @@ namespace dxup {
     logMessage(LogLevel::Info, "DXGI: window ghosting off (borderless full screen window 0x%p)", window);
   }
 
+  // A swap chain's buffer texture, held as Direct3D 11's swap chains hold
+  // theirs: by a private reference, so that the application's references
+  // are all its public ones (Unreal Engine 4 checks that its back buffer has
+  // exactly one before ResizeBuffers). Get() is the texture's IUnknown
+  // (the same pointer as its ID3D11Texture2D).
+  class SwapChainBufferRef {
+  public:
+    SwapChainBufferRef() = default;
+    SwapChainBufferRef(const SwapChainBufferRef& other) { set(other.m_unknown); }
+    SwapChainBufferRef(SwapChainBufferRef&& other) noexcept
+      : m_unknown(other.m_unknown), m_resource(other.m_resource) { other.m_unknown = nullptr; other.m_resource = nullptr; }
+    ~SwapChainBufferRef() { Reset(); }
+    SwapChainBufferRef& operator=(const SwapChainBufferRef& other) {
+      if (this != &other) { IUnknown* unknown = other.m_unknown; SwapChainBufferRef keep(other); Reset(); set(unknown); }
+      return *this;
+    }
+    SwapChainBufferRef& operator=(SwapChainBufferRef&& other) noexcept {
+      if (this != &other) {
+        Reset();
+        m_unknown = other.m_unknown; m_resource = other.m_resource;
+        other.m_unknown = nullptr; other.m_resource = nullptr;
+      }
+      return *this;
+    }
+    SwapChainBufferRef& operator=(const ComPtr<IUnknown>& unknown) {
+      // (Taken before the old one goes: the same texture again stays alive.)
+      SwapChainBufferRef next;
+      next.set(unknown.Get());
+      *this = std::move(next);
+      return *this;
+    }
+    void Reset() {
+      if (m_resource)
+        releaseResourcePrivateRef(m_resource);
+      m_resource = nullptr;
+      m_unknown = nullptr;
+    }
+    IUnknown* Get() const { return m_unknown; }
+    IUnknown* operator->() const { return m_unknown; }
+    explicit operator bool() const { return m_unknown != nullptr; }
+    template<typename T>
+    HRESULT As(ComPtr<T>* out) const {
+      return m_unknown ? m_unknown->QueryInterface(__uuidof(T), reinterpret_cast<void**>(out->ReleaseAndGetAddressOf())) : E_NOINTERFACE;
+    }
+    // The application's references (public ones).
+    ULONG applicationRefs() const {
+      if (!m_unknown)
+        return 0;
+      m_unknown->AddRef();
+      return m_unknown->Release();
+    }
+
+  private:
+    void set(IUnknown* unknown) {
+      if (!unknown)
+        return;
+      ID3D11Resource* resource = nullptr;
+      if (FAILED(unknown->QueryInterface(__uuidof(ID3D11Resource), reinterpret_cast<void**>(&resource))) || !resource)
+        return;
+      addResourcePrivateRef(resource);
+      resource->Release();
+      m_unknown = unknown;
+      m_resource = resource;
+    }
+    IUnknown*       m_unknown  = nullptr;
+    ID3D11Resource* m_resource = nullptr;
+  };
+
   class DXGISwapChain : public IDXGISwapChain4 {
   public:
     DXGISwapChain(
@@ -1235,7 +1303,7 @@ namespace dxup {
       if (FAILED(m_realSwapChain->GetDesc1(&desc)))
         return;
       for (const auto& texture : m_backBufferTextures) {
-        if (texture && (texture.Get()->AddRef(), texture.Get()->Release()) > 1)
+        if (texture.applicationRefs() > 0)
           return;
       }
       m_backBufferTextures.clear();
@@ -1699,9 +1767,9 @@ namespace dxup {
     std::shared_ptr<framegen::FrameGeneration> m_frameGeneration;
     ID3D12CommandQueue*          m_commandQueue;
     D3D11ImmediateContext*       m_immediateContext = nullptr;
-    std::vector<ComPtr<IUnknown>> m_backBufferTextures;
+    std::vector<SwapChainBufferRef> m_backBufferTextures;  // private references (SwapChainBufferRef)
     std::vector<IBackendImage*>  m_backBufferBackendImages;
-    ComPtr<IUnknown>             m_proxyRenderTarget;  // Game renders to this instead of swap chain buffers
+    SwapChainBufferRef           m_proxyRenderTarget;  // Game renders to this instead of swap chain buffers
     uint32_t                     m_dumpPresentCount = 0;
     uint64_t                     m_lastPeriodicDump = 0;   // GetTickCount64
     std::vector<uint32_t>        m_periodicDumps;           // the frames still on disk
@@ -2143,7 +2211,7 @@ namespace dxup {
       IBackendImage* image = m_proxyBackendImage;
       pruneDetachedImages();
       ComPtr<IUnknown> standIn;
-      if (m_proxyRenderTarget && (m_proxyRenderTarget.Get()->AddRef(), m_proxyRenderTarget.Get()->Release()) > 1)
+      if (m_proxyRenderTarget.applicationRefs() > 0)
         standIn = standInFor(image);
       retargetNow(image, standIn.Get());
       m_directBuffers.clear();
