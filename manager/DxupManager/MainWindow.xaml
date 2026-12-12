@@ -263,6 +263,10 @@
                   <CheckBox x:Name="DisableAltTabBox" Margin="0,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
                     <TextBlock Text="{DynamicResource DisableAltTab}" TextWrapping="Wrap" />
                   </CheckBox>
+                  <CheckBox x:Name="HighPriorityBox" Margin="0,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                            ToolTip="{DynamicResource HighPriorityHint}">
+                    <TextBlock Text="{DynamicResource HighPriority}" TextWrapping="Wrap" />
+                  </CheckBox>
                   <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                     <TextBlock Text="{DynamicResource AlwaysOnTopHotkey}" VerticalAlignment="Center" Margin="0,0,6,0" />
                     <TextBox x:Name="HotkeyBox" Width="140" MaxLength="40" VerticalContentAlignment="Center" LostFocus="OnSettingChanged" KeyDown="OnSettingKeyDown"

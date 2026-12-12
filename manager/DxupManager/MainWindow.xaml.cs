@@ -431,6 +431,7 @@ namespace Dxup.Manager
             AlwaysOnTopFocusBox.IsChecked = settings.AlwaysOnTopFocus;
             DisableWinKeyBox.IsChecked = settings.DisableWinKey;
             DisableAltTabBox.IsChecked = settings.DisableAltTab;
+            HighPriorityBox.IsChecked = settings.HighPriority;
             HotkeyBox.Text = settings.AlwaysOnTopHotkey ?? GameSettings.DefaultHotkey;
             MenuBox.IsChecked = !settings.MenuOff;
             MenuKeyBox.Text = settings.MenuKey ?? GameSettings.DefaultMenuKey;
@@ -813,6 +814,7 @@ namespace Dxup.Manager
             settings.AlwaysOnTopFocus = AlwaysOnTopFocusBox.IsChecked == true;
             settings.DisableWinKey = DisableWinKeyBox.IsChecked == true;
             settings.DisableAltTab = DisableAltTabBox.IsChecked == true;
+            settings.HighPriority = HighPriorityBox.IsChecked == true;
             // A key DXUP would not understand keeps the one before.
             string hotkey = HotkeyBox.Text.Trim();
             if (hotkey.Length == 0 || GameSettings.NormalizeHotkey(hotkey) != null || hotkey.Equals(GameSettings.DefaultHotkey, StringComparison.OrdinalIgnoreCase))

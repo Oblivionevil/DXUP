@@ -2316,10 +2316,33 @@ namespace dxup::d3d12 {
     return true;
   }
 
+  // dxgi.highPriority: the process at high CPU priority (not realtime,
+  // which would starve the system's own input and audio threads) and in the
+  // GPU scheduler's high class (realtime needs administrator rights). Once
+  // per process.
+  static void raiseProcessPriority() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+      const BOOL cpu = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+      // D3DKMTSetProcessSchedulingPriorityClass (gdi32), 3 = high.
+      using SetClassFn = LONG(APIENTRY*)(HANDLE, int);
+      LONG gpu = -1;
+      if (HMODULE gdi = LoadLibraryW(L"gdi32.dll")) {
+        if (auto setClass = reinterpret_cast<SetClassFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
+          gpu = setClass(GetCurrentProcess(), 3);
+      }
+      logMessage(LogLevel::Warn, "dxgi.highPriority: CPU priority class high %s, GPU scheduling class high %s (status 0x%08lx)",
+        cpu ? "set" : "refused", gpu == 0 ? "set" : "refused", static_cast<unsigned long>(gpu));
+    });
+  }
+
   void D3D12BackendDevice::createCommandQueue() {
+    const bool high = UserOverrides::get().highPriority;
+    if (high)
+      raiseProcessPriority();
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type     = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    queueDesc.Priority = high ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
     queueDesc.Flags    = D3D12_COMMAND_QUEUE_FLAG_NONE;
 
     HRESULT hr = m_device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&m_commandQueue));

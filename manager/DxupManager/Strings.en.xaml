@@ -151,6 +151,8 @@
   <sys:String x:Key="AlwaysOnTopFocus">Keep the focus: the game takes the keyboard back as soon as another program gets it</sys:String>
   <sys:String x:Key="DisableWinKey">Disable the Windows key while the game is in the foreground</sys:String>
   <sys:String x:Key="DisableAltTab">Disable Alt+Tab while the game is in the foreground</sys:String>
+  <sys:String x:Key="HighPriority">High CPU and GPU priority for the game</sys:String>
+  <sys:String x:Key="HighPriorityHint">The game's process runs at high CPU priority and its GPU work in the high priority class of the Windows GPU scheduler. Other programs (browser, recording, streaming) then get less time. Realtime is not used on purpose: it could block Windows' own mouse, keyboard and sound.</sys:String>
   <sys:String x:Key="AlwaysOnTopHotkey">Hotkey to toggle:</sys:String>
   <sys:String x:Key="IngameMenu">DXUP menu in the game</sys:String>
   <sys:String x:Key="IngameMenuKey">Key:</sys:String>

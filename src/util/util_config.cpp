@@ -560,6 +560,7 @@ namespace dxup {
     overrides.alwaysOnTopFocus = config.getBool("dxgi.alwaysOnTopFocus", false);
     overrides.disableWinKey = config.getBool("dxgi.disableWinKey", false);
     overrides.disableAltTab = config.getBool("dxgi.disableAltTab", false);
+    overrides.highPriority = config.getBool("dxgi.highPriority", false);
     overrides.menu = config.getBool("dxgi.menu", true);
     overrides.menuKey = config.getString("dxgi.menuKey", "home");
     const float maxFrameRate = config.getFloat("dxgi.maxFrameRate", 0.0f);

@@ -151,6 +151,8 @@
   <sys:String x:Key="AlwaysOnTopFocus">Fokus behalten: das Spiel holt sich die Tastatur zurück, sobald ein anderes Programm sie bekommt</sys:String>
   <sys:String x:Key="DisableWinKey">Windows-Taste sperren, solange das Spiel im Vordergrund ist</sys:String>
   <sys:String x:Key="DisableAltTab">Alt+Tab sperren, solange das Spiel im Vordergrund ist</sys:String>
+  <sys:String x:Key="HighPriority">Hohe CPU- und GPU-Priorität für das Spiel</sys:String>
+  <sys:String x:Key="HighPriorityHint">Der Prozess des Spiels läuft mit hoher CPU-Priorität und seine GPU-Arbeit in der hohen Prioritätsklasse des Windows-GPU-Schedulers. Andere Programme (Browser, Aufnahme, Streaming) bekommen dann weniger Rechenzeit. „Echtzeit“ wird bewusst nicht verwendet: sie würde Maus, Tastatur und Ton von Windows blockieren können.</sys:String>
   <sys:String x:Key="AlwaysOnTopHotkey">Hotkey zum Umschalten:</sys:String>
   <sys:String x:Key="IngameMenu">DXUP-Menü im Spiel</sys:String>
   <sys:String x:Key="IngameMenuKey">Taste:</sys:String>

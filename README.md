@@ -77,6 +77,7 @@ dxgi.alwaysOnTopHotkey = ctrl+alt+t  # global key that turns it off and on ("off
 dxgi.alwaysOnTopFocus = true   # with alwaysOnTop: the game takes the keyboard focus back from other programs
 dxgi.disableWinKey = true      # the Windows key does nothing while the game is in the foreground
 dxgi.disableAltTab = true      # Alt+Tab does nothing while the game is in the foreground
+dxgi.highPriority = true       # high CPU priority for the game and high GPU priority for its rendering
 dxgi.menu = false              # no in-game menu (on by default)
 dxgi.menuKey = ctrl+f10        # the key that opens it (default: home)
 dxgi.upscale = spatial         # scale a back buffer smaller than the window with DXUP's filter

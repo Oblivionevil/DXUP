@@ -508,6 +508,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"games_config_global", &Dx11TestApp::testGamesConfigGlobal},
         {"config_file_env", &Dx11TestApp::testConfigFileEnv},
         {"gpu_spoof", &Dx11TestApp::testGpuSpoof},
+        {"high_priority", &Dx11TestApp::testHighPriority},
         {"forced_sgssaa", &Dx11TestApp::testForcedSgssaa},
         {"forced_msaa_targets", &Dx11TestApp::testForcedMsaaTargets},
         {"forced_msaa_scope", &Dx11TestApp::testForcedMsaaScope},
@@ -10666,6 +10667,16 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
     // dxup.conf shows the application an AMD GPU with a device id of its
     // own: the factory's adapters (every description and the driver
     // version) and the device's adapter (see runGpuSpoofChild).
+    // dxgi.highPriority = true: the process runs at high CPU priority once
+    // DXUP made its device, and draws and presents as before.
+    bool testHighPriority(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      return runChildWithConfig("dxgi.highPriority = true\n", "--high-priority-child", error);
+    }
+
     bool testGpuSpoof(std::string& error) {
       return runChildWithConfig("dxgi.spoofVendor = AMD\ndxgi.customDeviceId = 0x1234\n", "--gpu-spoof-child", error);
     }
@@ -24883,6 +24894,33 @@ namespace {
   // Runs with dxup.conf spoofing an AMD GPU of device id 0x1234 (see
   // testGpuSpoof); returns 0 when every description shows it on DXUP (and
   // natively whatever the GPU is).
+  // See testHighPriority: 2 no device, 3 not high priority, 4 a draw failed.
+  int runHighPriorityChild() {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+          device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 2;
+    if (GetPriorityClass(GetCurrentProcess()) != HIGH_PRIORITY_CLASS)
+      return 3;
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = desc.Height = 16;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf()))
+     || FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, rtv.GetAddressOf())))
+      return 4;
+    const float color[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+    context->ClearRenderTargetView(rtv.Get(), color);
+    context->Flush();
+    return 0;
+  }
+
   int runGpuSpoofChild() {
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
@@ -30400,6 +30438,8 @@ int main(int argc, char** argv) {
     return runMsaaNanChild();
   if (argc > 1 && std::strcmp(argv[1], "--gpu-spoof-child") == 0)
     return runGpuSpoofChild();
+  if (argc > 1 && std::strcmp(argv[1], "--high-priority-child") == 0)
+    return runHighPriorityChild();
   if (argc > 1 && std::strcmp(argv[1], "--relaxed-uav-child") == 0)
     return runRelaxedUavChild();
   if (argc > 1 && std::strcmp(argv[1], "--record-thread-child") == 0)

@@ -93,6 +93,10 @@ namespace dxup {
   //   dxgi.disableAltTab = true      Alt+Tab and Alt+Esc do nothing while the
   //                                  game is in the foreground (the always on
   //                                  top hotkey turns both off and on, too)
+  //   dxgi.highPriority = true       the game's process at high CPU priority
+  //                                  and its GPU work at high GPU priority
+  //                                  (process scheduling class and DXUP's
+  //                                  D3D12 command queue)
   //   dxgi.directBackBuffer = false  the application draws into a copy of
   //                                  the back buffer that DXUP copies at
   //                                  Present (default: into the real buffer)
@@ -294,6 +298,8 @@ namespace dxup {
     // DXUP swallows these keys while the game has the foreground.
     bool     disableWinKey    = false;
     bool     disableAltTab    = false;
+    // dxgi.highPriority: CPU and GPU priority high (D3D12BackendDevice).
+    bool     highPriority     = false;
     // dxgi.menu / dxgi.menuKey: DXUP's in-game menu and the key that opens
     // it while the game has the foreground (util_menu.h).
     bool     menu             = true;

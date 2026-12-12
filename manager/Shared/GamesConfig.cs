@@ -39,6 +39,7 @@ namespace Dxup.Shared
         public bool AlwaysOnTopFocus;    // with AlwaysOnTop: the game takes the keyboard focus back from other programs
         public bool DisableWinKey;       // the Windows key does nothing while the game is in the foreground
         public bool DisableAltTab;       // Alt+Tab does nothing while the game is in the foreground
+        public bool HighPriority;        // high CPU priority for the process, high GPU priority for its rendering
         public bool MenuOff;             // dxgi.menu = false: no in-game menu
         public string MenuKey;           // dxgi.menuKey ("home" form); null = DXUP's Home
         public string Adapter;           // part of the GPU's name in lower case, "warp"; null = the game's choice
@@ -182,6 +183,7 @@ namespace Dxup.Shared
                 case "dxgi.alwaysontopfocus": AlwaysOnTopFocus = ParseBool(value) ?? false; return true;
                 case "dxgi.disablewinkey": DisableWinKey = ParseBool(value) ?? false; return true;
                 case "dxgi.disablealttab": DisableAltTab = ParseBool(value) ?? false; return true;
+                case "dxgi.highpriority": HighPriority = ParseBool(value) ?? false; return true;
                 case "dxgi.menu": MenuOff = ParseBool(value) == false; return true;
                 case "dxgi.menukey":
                     string menuKey = NormalizeKeys(value);
@@ -232,6 +234,7 @@ namespace Dxup.Shared
             if (AlwaysOnTopFocus) yield return Entry("dxgi.alwaysOnTopFocus", "true");
             if (DisableWinKey) yield return Entry("dxgi.disableWinKey", "true");
             if (DisableAltTab) yield return Entry("dxgi.disableAltTab", "true");
+            if (HighPriority) yield return Entry("dxgi.highPriority", "true");
             if (MenuOff) yield return Entry("dxgi.menu", "false");
             if (MenuKey != null) yield return Entry("dxgi.menuKey", MenuKey);
             if (!string.IsNullOrEmpty(Adapter)) yield return Entry("dxgi.adapter", Adapter);
@@ -326,7 +329,7 @@ namespace Dxup.Shared
             Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "true"),
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("d3d11.upscalerQuality", "native"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
             Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
-            Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"),
+            Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"), Entry("dxgi.highPriority", "false"),
             Entry("dxgi.menu", "true"), Entry("dxgi.menuKey", DefaultMenuKey),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
