@@ -817,20 +817,35 @@ namespace dxup::legacy {
       }
       return;
     }
-    std::vector<uint32_t> converted(size_t(bw) * bh * bd);
     const uint32_t bpp = info.bytesPerBlock;
+    if (m_desc.format == FormatX1R5G5B5 && !m_convert && !keyed) {
+      // Held in B5G5R5A1: only the alpha bit is missing.
+      std::vector<uint8_t> opaque(size_t(bw) * bh * bd * 2);
+      for (uint32_t z = 0; z < bd; z++)
+        for (uint32_t y = 0; y < bh; y++)
+          rowOpaque1555(src + size_t(z) * srcSlice + size_t(y) * srcPitch, bw, opaque.data() + (size_t(z) * bh + y) * bw * 2);
+      m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, opaque.data(), bw * 2, bw * bh * 2);
+      level.uploaded = true;
+      return;
+    }
+    std::vector<uint32_t> converted(size_t(bw) * bh * bd);
     const bool yuv = m_desc.format == FormatYUY2 || m_desc.format == FormatUYVY;
     for (uint32_t z = 0; z < bd; z++) {
       for (uint32_t y = 0; y < bh; y++) {
         // Rows from the level's start: YUY2 and UYVY pairs share their chroma
         // with the texel beside them.
         const uint8_t* row = level.data.data() + size_t(box.front + z) * srcSlice + size_t(box.top + y) * srcPitch;
-        for (uint32_t x = 0; x < bw; x++) {
-          const uint32_t texel = box.left + x;
-          uint32_t argb = yuv ? yuvToArgb(m_desc.format, row, texel) : toArgb(m_desc.format, row + size_t(texel) * bpp, m_palette.data());
-          if (keyed && (argb & 0x00ffffffu) == (m_colorKey & 0x00ffffffu))
-            argb = 0;
-          converted[(size_t(z) * bh + y) * bw + x] = argb;
+        uint32_t* argb = converted.data() + (size_t(z) * bh + y) * bw;
+        if (yuv) {
+          for (uint32_t x = 0; x < bw; x++)
+            argb[x] = yuvToArgb(m_desc.format, row, box.left + x);
+        } else {
+          rowToArgb(m_desc.format, row + size_t(box.left) * bpp, bw, m_palette.data(), argb);
+        }
+        if (keyed) {
+          const uint32_t key = m_colorKey & 0x00ffffffu;
+          for (uint32_t x = 0; x < bw; x++)
+            argb[x] = (argb[x] & 0x00ffffffu) == key ? 0 : argb[x];
         }
       }
     }
@@ -840,8 +855,8 @@ namespace dxup::legacy {
     }
     // A direct format with a color key or alpha bit to fix: back to the format.
     std::vector<uint8_t> packed(converted.size() * bpp);
-    for (size_t i = 0; i < converted.size(); i++)
-      fromArgb(m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format, converted[i], packed.data() + i * bpp);
+    rowFromArgb(m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format, converted.data(),
+                uint32_t(converted.size()), packed.data());
     m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), bw * bpp, bw * bh * bpp);
     level.uploaded = true;
   }
@@ -952,11 +967,7 @@ namespace dxup::legacy {
           if (m_desc.format == FormatA2R10G10B10)
             swapRedBlue1010102(dst, w);
         } else {
-          for (uint32_t x = 0; x < w; x++) {
-            uint32_t argb;
-            std::memcpy(&argb, src + x * 4, 4);
-            fromArgb(m_desc.format, argb, dst + size_t(x) * bpp);
-          }
+          rowFromArgb(m_desc.format, reinterpret_cast<const uint32_t*>(src), w, dst);
         }
       }
       m_device->context()->Unmap(copy, 0);
@@ -1060,21 +1071,10 @@ namespace dxup::legacy {
         return true;
       }
     }
-    lo = UINT32_MAX;
-    hi = 0;
-    if (index32) {
-      const auto* indices = reinterpret_cast<const uint32_t*>(m_data.data()) + start;
-      for (uint32_t i = 0; i < count; i++) {
-        lo = (std::min)(lo, indices[i]);
-        hi = (std::max)(hi, indices[i]);
-      }
-    } else {
-      const auto* indices = reinterpret_cast<const uint16_t*>(m_data.data()) + start;
-      for (uint32_t i = 0; i < count; i++) {
-        lo = (std::min)(lo, uint32_t(indices[i]));
-        hi = (std::max)(hi, uint32_t(indices[i]));
-      }
-    }
+    if (index32)
+      indexMinMax(reinterpret_cast<const uint32_t*>(m_data.data()) + start, count, lo, hi);
+    else
+      indexMinMax(reinterpret_cast<const uint16_t*>(m_data.data()) + start, count, lo, hi);
     if (!keep) {
       recent = { key, m_version, lo, hi };
       return true;
@@ -5183,13 +5183,10 @@ namespace dxup::legacy {
       return;
     uint32_t lo = 0, hi = 0;
     if (a.userIndices) {
-      lo = UINT32_MAX;
-      for (uint32_t i = 0; i < a.indexCount; i++) {
-        const uint32_t index = a.userIndex32 ? static_cast<const uint32_t*>(a.userIndices)[i]
-                                             : static_cast<const uint16_t*>(a.userIndices)[i];
-        lo = (std::min)(lo, index);
-        hi = (std::max)(hi, index);
-      }
+      if (a.userIndex32)
+        indexMinMax(static_cast<const uint32_t*>(a.userIndices), a.indexCount, lo, hi);
+      else
+        indexMinMax(static_cast<const uint16_t*>(a.userIndices), a.indexCount, lo, hi);
     } else if (!m_indices || !m_indices->indexRange(a.startIndex, a.indexCount, m_index32, lo, hi)) {
       return;
     }
@@ -5415,7 +5412,8 @@ namespace dxup::legacy {
       uint32_t lo = 0, hi = 0;
       if (a.userIndices) {
         const auto* indices = static_cast<const uint16_t*>(a.userIndices);
-        if (std::find(indices, indices + a.indexCount, uint16_t(0xffff)) != indices + a.indexCount)
+        indexMinMax(indices, a.indexCount, lo, hi);
+        if (hi == 0xffff)
           source = indices;
       } else if (m_indices && m_indices->indexRange(a.startIndex, a.indexCount, false, lo, hi) && hi == 0xffff) {
         source = reinterpret_cast<const uint16_t*>(m_indices->data() + size_t(a.startIndex) * 2);

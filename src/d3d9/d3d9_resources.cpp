@@ -295,11 +295,9 @@ namespace dxup::d3d9 {
     m_oldBitmap = SelectObject(m_dc, m_bitmap);
     D3DLOCKED_RECT locked = {};
     if (SUCCEEDED(LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
-      const legacy::FormatInfo fi = legacy::formatInfo(legacy::Format(f));
       for (UINT y = 0; y < h; y++)
-        for (UINT x = 0; x < w; x++)
-          static_cast<uint32_t*>(m_bits)[y * w + x] = legacy::toArgb(legacy::Format(f),
-            static_cast<const uint8_t*>(locked.pBits) + size_t(y) * locked.Pitch + size_t(x) * fi.bytesPerBlock, nullptr);
+        legacy::rowToArgb(legacy::Format(f), static_cast<const uint8_t*>(locked.pBits) + size_t(y) * locked.Pitch, w, nullptr,
+                          static_cast<uint32_t*>(m_bits) + size_t(y) * w);
       UnlockRect();
     }
     m_dcOriginal.assign(static_cast<const uint32_t*>(m_bits), static_cast<const uint32_t*>(m_bits) + size_t(w) * h);

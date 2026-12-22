@@ -7,8 +7,11 @@
 
 #include <dxgiformat.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+#include <emmintrin.h>
 
 namespace dxup::legacy {
 
@@ -225,6 +228,8 @@ namespace dxup::legacy {
   // One texel of a legacy format as 0xAARRGGBB.
   inline uint32_t toArgb(Format format, const uint8_t* src, const uint32_t* palette) {
     uint32_t v16 = 0;
+    // Not into v16 itself: its load would wait for the narrower store.
+    auto load16 = [](const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return uint32_t(v); };
     switch (format) {
       case FormatA8R8G8B8: { uint32_t v; std::memcpy(&v, src, 4); return v; }
       case FormatX8R8G8B8: { uint32_t v; std::memcpy(&v, src, 4); return v | 0xff000000u; }
@@ -233,14 +238,14 @@ namespace dxup::legacy {
       case FormatX8B8G8R8: { uint32_t v; std::memcpy(&v, src, 4);
         return 0xff000000u | (v & 0x0000ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu); }
       case FormatR8G8B8:   return 0xff000000u | (uint32_t(src[2]) << 16) | (uint32_t(src[1]) << 8) | src[0];
-      case FormatR5G6B5:   std::memcpy(&v16, src, 2);
+      case FormatR5G6B5:   v16 = load16(src);
         return 0xff000000u | (expand5(v16 >> 11) << 16) | (expand6((v16 >> 5) & 63) << 8) | expand5(v16 & 31);
       case FormatX1R5G5B5:
-      case FormatA1R5G5B5: std::memcpy(&v16, src, 2);
+      case FormatA1R5G5B5: v16 = load16(src);
         return ((format == FormatX1R5G5B5 || (v16 & 0x8000)) ? 0xff000000u : 0u)
           | (expand5((v16 >> 10) & 31) << 16) | (expand5((v16 >> 5) & 31) << 8) | expand5(v16 & 31);
       case FormatA4R4G4B4:
-      case FormatX4R4G4B4: std::memcpy(&v16, src, 2);
+      case FormatX4R4G4B4: v16 = load16(src);
         return ((format == FormatX4R4G4B4 ? 15u : (v16 >> 12)) * 17u << 24)
           | (expand4((v16 >> 8) & 15) << 16) | (expand4((v16 >> 4) & 15) << 8) | expand4(v16 & 15);
       case FormatR3G3B2: {
@@ -325,6 +330,129 @@ namespace dxup::legacy {
       default: return;
     }
     std::memcpy(dst, &v16, 2);
+  }
+
+  // Calls function with the format as a constant (a template argument), so
+  // that loops over texels convert without choosing the format for each one.
+  // False for formats toArgb and fromArgb do not both know.
+  template<Format F> struct FormatConstant { static constexpr Format value = F; };
+  template<typename Function>
+  inline bool withFormat(Format format, Function&& function) {
+    switch (format) {
+#define DXUP_FORMAT(f) case f: function(FormatConstant<f>()); return true;
+      DXUP_FORMAT(FormatA8R8G8B8) DXUP_FORMAT(FormatX8R8G8B8) DXUP_FORMAT(FormatA8B8G8R8) DXUP_FORMAT(FormatX8B8G8R8)
+      DXUP_FORMAT(FormatR8G8B8) DXUP_FORMAT(FormatR5G6B5) DXUP_FORMAT(FormatX1R5G5B5) DXUP_FORMAT(FormatA1R5G5B5)
+      DXUP_FORMAT(FormatA4R4G4B4) DXUP_FORMAT(FormatX4R4G4B4) DXUP_FORMAT(FormatR3G3B2) DXUP_FORMAT(FormatA8)
+      DXUP_FORMAT(FormatL8) DXUP_FORMAT(FormatA8L8) DXUP_FORMAT(FormatA4L4) DXUP_FORMAT(FormatP8) DXUP_FORMAT(FormatL16)
+#undef DXUP_FORMAT
+      default: return false;
+    }
+  }
+
+  // A row of texels as toArgb converts them.
+  inline void rowToArgb(Format format, const uint8_t* src, uint32_t count, const uint32_t* palette, uint32_t* dst) {
+    const size_t bpp = formatInfo(format).bytesPerBlock;
+    if (withFormat(format, [&](auto f) {
+          constexpr Format kFormat = decltype(f)::value;
+          constexpr size_t kBytes = kFormat == FormatR8G8B8 ? 3
+            : kFormat == FormatA8R8G8B8 || kFormat == FormatX8R8G8B8 || kFormat == FormatA8B8G8R8 || kFormat == FormatX8B8G8R8 ? 4
+            : kFormat == FormatR3G3B2 || kFormat == FormatA8 || kFormat == FormatL8 || kFormat == FormatA4L4 || kFormat == FormatP8 ? 1 : 2;
+          for (uint32_t i = 0; i < count; i++)
+            dst[i] = toArgb(kFormat, src + size_t(i) * kBytes, palette);
+        }))
+      return;
+    for (uint32_t i = 0; i < count; i++)
+      dst[i] = toArgb(format, src + size_t(i) * bpp, palette);
+  }
+
+  // A row of texels as fromArgb converts them.
+  inline void rowFromArgb(Format format, const uint32_t* src, uint32_t count, uint8_t* dst) {
+    const size_t bpp = formatInfo(format).bytesPerBlock;
+    if (withFormat(format, [&](auto f) {
+          for (uint32_t i = 0; i < count; i++)
+            fromArgb(decltype(f)::value, src[i], dst + size_t(i) * bpp);
+        }))
+      return;
+    for (uint32_t i = 0; i < count; i++)
+      fromArgb(format, src[i], dst + size_t(i) * bpp);
+  }
+
+  // X1R5G5B5 texels as A1R5G5B5 ones: the unused bit set.
+  inline void rowOpaque1555(const uint8_t* src, uint32_t count, uint8_t* dst) {
+    const __m128i alpha = _mm_set1_epi16(int16_t(-0x8000));
+    uint32_t i = 0;
+    for (; i + 8 <= count; i += 8)
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t(i) * 2),
+        _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t(i) * 2)), alpha));
+    for (; i < count; i++) {
+      uint16_t v;
+      std::memcpy(&v, src + size_t(i) * 2, 2);
+      v |= 0x8000;
+      std::memcpy(dst + size_t(i) * 2, &v, 2);
+    }
+  }
+
+  // The smallest and largest of count indices (lo UINT32_MAX, hi 0 for none).
+  // Never inlined: in 32-bit code the callers, which every draw runs through,
+  // would align their stack for the SSE registers.
+#if defined(_MSC_VER)
+  #define DXUP_INDEX_SCAN __declspec(noinline)
+#else
+  #define DXUP_INDEX_SCAN __attribute__((noinline))
+#endif
+  DXUP_INDEX_SCAN inline void indexMinMax(const uint16_t* indices, uint32_t count, uint32_t& lo, uint32_t& hi) {
+    lo = UINT32_MAX;
+    hi = 0;
+    uint32_t i = 0;
+    if (count >= 8) {
+      // SSE2 compares signed words: the indices moved down by 0x8000.
+      const __m128i bias = _mm_set1_epi16(int16_t(-0x8000));
+      __m128i low = _mm_set1_epi16(0x7fff), high = bias;
+      for (; i + 8 <= count; i += 8) {
+        const __m128i v = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i)), bias);
+        low = _mm_min_epi16(low, v);
+        high = _mm_max_epi16(high, v);
+      }
+      uint16_t lows[8], highs[8];
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(lows), _mm_xor_si128(low, bias));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(highs), _mm_xor_si128(high, bias));
+      for (uint32_t k = 0; k < 8; k++) {
+        lo = lows[k] < lo ? lows[k] : lo;
+        hi = highs[k] > hi ? highs[k] : hi;
+      }
+    }
+    for (; i < count; i++) {
+      const uint32_t v = indices[i];
+      lo = v < lo ? v : lo;
+      hi = v > hi ? v : hi;
+    }
+  }
+
+  DXUP_INDEX_SCAN inline void indexMinMax(const uint32_t* indices, uint32_t count, uint32_t& lo, uint32_t& hi) {
+    lo = UINT32_MAX;
+    hi = 0;
+    uint32_t i = 0;
+    if (count >= 4) {
+      const __m128i bias = _mm_set1_epi32(INT32_MIN);
+      __m128i low = _mm_set1_epi32(INT32_MAX), high = bias;
+      for (; i + 4 <= count; i += 4) {
+        const __m128i v = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i)), bias);
+        const __m128i below = _mm_cmplt_epi32(v, low), above = _mm_cmpgt_epi32(v, high);
+        low = _mm_or_si128(_mm_and_si128(below, v), _mm_andnot_si128(below, low));
+        high = _mm_or_si128(_mm_and_si128(above, v), _mm_andnot_si128(above, high));
+      }
+      uint32_t lows[4], highs[4];
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(lows), _mm_xor_si128(low, bias));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(highs), _mm_xor_si128(high, bias));
+      for (uint32_t k = 0; k < 4; k++) {
+        lo = lows[k] < lo ? lows[k] : lo;
+        hi = highs[k] > hi ? highs[k] : hi;
+      }
+    }
+    for (; i < count; i++) {
+      lo = indices[i] < lo ? indices[i] : lo;
+      hi = indices[i] > hi ? indices[i] : hi;
+    }
   }
 
 }
