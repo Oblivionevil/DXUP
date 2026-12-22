@@ -1979,6 +1979,7 @@ namespace dxup::d3d12 {
     stopCompileThreads();
     // Its destructor waits for its uploads.
     m_initDataContext = nullptr;
+    m_initChunk = nullptr;
     waitForGpu();
     // With the debug layer, report every error it recorded.
     ComPtr<ID3D12InfoQueue> infoQueue;
@@ -3002,6 +3003,14 @@ namespace dxup::d3d12 {
     // presents comes down to kMaxRecycledBytes, the buffers waiting longest
     // first; and every trim interval, the buffers not taken again since
     // the last one go.
+    // Upload memory of the last loads: the context that recorded them only
+    // looks when it submits more.
+    if (m_initUploadsHeld.load(std::memory_order_relaxed)) {
+      std::unique_lock<std::mutex> lock(m_initDataMutex, std::try_to_lock);
+      if (lock && (!m_initDataContext
+       || static_cast<D3D12BackendContext*>(m_initDataContext.get())->releaseInitialUploads()))
+        m_initUploadsHeld.store(false, std::memory_order_relaxed);
+    }
     const uint64_t now = GetTickCount64();
     uint64_t last = m_lastRecycleTrim.load(std::memory_order_relaxed);
     const bool idleTrim = now - last >= trimIntervalMs()
@@ -5919,25 +5928,248 @@ namespace dxup::d3d12 {
     (void)context;
     // Taken over from beginInitialData; released also when the flush throws.
     std::unique_lock<std::mutex> lock(m_initDataMutex, std::adopt_lock);
-    m_initDataPending.store(true, std::memory_order_release);
-    // Loading many resources at once still submits now and then.
-    if (++m_initDataRecorded >= 128 && m_initDataContext) {
-      m_initDataContext->flush();
-      m_initDataRecorded = 0;
-      m_initDataPending.store(false, std::memory_order_release);
-    }
+    noteInitialData(0);
   }
 
   void D3D12BackendDevice::submitInitialData() {
     if (!m_initDataPending.load(std::memory_order_acquire))
       return;
     std::lock_guard<std::mutex> lock(m_initDataMutex);
-    if (m_initDataPending.load(std::memory_order_relaxed) && m_initDataContext) {
-      m_initDataContext->flush();
-      m_initDataRecorded = 0;
-      m_initDataPending.store(false, std::memory_order_release);
+    if (m_initDataPending.load(std::memory_order_relaxed) && m_initDataContext)
+      flushInitialData();
+  }
+
+  void D3D12BackendDevice::flushInitialData() {
+    m_initDataContext->flush();
+#ifdef _WIN32
+    m_initUploadsHeld.store(true, std::memory_order_relaxed);
+#endif
+    m_initDataRecorded = 0;
+    m_initDataRecordedBytes = 0;
+    m_initDataPending.store(false, std::memory_order_release);
+  }
+
+  void D3D12BackendDevice::noteInitialData(uint64_t bytes) {
+#ifdef _WIN32
+    if (bytes) {
+      m_initDataInFlight.push_back({ static_cast<D3D12BackendContext*>(m_initDataContext.get())->nextFenceValue(), bytes });
+      m_initDataInFlightBytes += bytes;
+    }
+#endif
+    m_initDataPending.store(true, std::memory_order_release);
+    m_initDataRecordedBytes += bytes;
+    // Loading many resources at once still submits now and then.
+    if ((++m_initDataRecorded >= 512 || m_initDataRecordedBytes >= kInitialUploadsInFlight / 8) && m_initDataContext)
+      flushInitialData();
+  }
+
+#ifdef _WIN32
+  void D3D12BackendDevice::waitForInitialUploads(uint64_t bytes) {
+    for (;;) {
+      ComPtr<ID3D12Fence> fence;
+      uint64_t value = 0;
+      {
+        std::lock_guard<std::mutex> lock(m_initDataMutex);
+        if (!m_initDataContext || m_initDataInFlight.empty())
+          return;
+        auto* context = static_cast<D3D12BackendContext*>(m_initDataContext.get());
+        fence = context->getFence();
+        const uint64_t completed = fence ? fence->GetCompletedValue() : UINT64_MAX;
+        while (!m_initDataInFlight.empty() && m_initDataInFlight.front().fenceValue <= completed) {
+          m_initDataInFlightBytes -= m_initDataInFlight.front().bytes;
+          m_initDataInFlight.pop_front();
+        }
+        if (m_initDataInFlight.empty() || m_initDataInFlightBytes + bytes <= kInitialUploadsInFlight)
+          return;
+        value = m_initDataInFlight.front().fenceValue;
+        if (value >= context->nextFenceValue())
+          flushInitialData();
+      }
+      HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (!event)
+        return;
+      const bool armed = SUCCEEDED(fence->SetEventOnCompletion(value, event));
+      // A removed device (or one DXUP gave up) may never reach the value.
+      while (armed && WaitForSingleObject(event, 100) == WAIT_TIMEOUT) {
+        if (FAILED(m_submitQueue.lostReason()) || FAILED(m_device->GetDeviceRemovedReason()))
+          break;
+      }
+      const bool reached = armed && fence->GetCompletedValue() >= value;
+      CloseHandle(event);
+      if (!reached)
+        return;
     }
   }
+
+  bool D3D12BackendDevice::allocateInitialUpload(uint64_t size, uint64_t alignment, InitialUpload& upload) {
+    auto create = [this](uint64_t bytes) {
+      BufferDesc desc = {};
+      desc.size      = bytes;
+      desc.usage     = ResourceUsage::Dynamic;
+      desc.cpuAccess = CpuAccess::Write;
+      return createBuffer(desc);
+    };
+    auto take = [&](const Rc<IBackendBuffer>& buffer, uint64_t offset) {
+      auto* d3d12Buffer = static_cast<D3D12BackendBuffer*>(buffer.get());
+      if (!d3d12Buffer || !d3d12Buffer->getPersistentMappedData())
+        return false;
+      upload.buffer = buffer;
+      upload.offset = d3d12Buffer->getOffset() + offset;
+      upload.data = static_cast<uint8_t*>(d3d12Buffer->getPersistentMappedData()) + offset;
+      return true;
+    };
+    if (!size)
+      return false;
+    // Large ones get buffers of their own, in few sizes: recycled by size.
+    if (size > kInitialUploadChunk / 2) {
+      uint64_t power = kInitialUploadChunk;
+      while (power < size)
+        power <<= 1;
+      const uint64_t step = power / 8;
+      return take(create(size <= kInitialUploadChunk ? kInitialUploadChunk : (size + step - 1) / step * step), 0);
+    }
+    Rc<IBackendBuffer> fresh, previous;   // released after the lock
+    for (;;) {
+      {
+        std::lock_guard<std::mutex> lock(m_initChunkMutex);
+        // Nobody else has it: written by no thread, and the GPU is done
+        // with every copy recorded from it (retainTemporaryBuffer).
+        if (m_initChunk && m_initChunk.use_count() == 1) {
+          std::atomic_thread_fence(std::memory_order_acquire);
+          m_initChunkUsed = 0;
+        }
+        uint64_t offset = (m_initChunkUsed + alignment - 1) / alignment * alignment;
+        if (!m_initChunk || offset + size > kInitialUploadChunk) {
+          if (fresh) {
+            previous = std::move(m_initChunk);
+            m_initChunk = std::move(fresh);
+            offset = 0;
+          } else {
+            offset = UINT64_MAX;
+          }
+        }
+        if (offset != UINT64_MAX) {
+          m_initChunkUsed = offset + size;
+          return take(m_initChunk, offset);
+        }
+      }
+      fresh = create(kInitialUploadChunk);
+      if (!fresh)
+        return false;
+    }
+  }
+
+  bool D3D12BackendDevice::uploadInitialImage(IBackendImage* target, const InitialSubresource* data, uint32_t count) {
+    auto* image = static_cast<D3D12BackendImage*>(target);
+    if (!image || !data || !count || image->isStaging() || !image->getResource() || image->getPlaneCount() != 1
+     || image->getSubresourceCount() != count)
+      return false;
+    const D3D12_RESOURCE_DESC desc = image->getTextureDesc();
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
+    std::vector<UINT> rows(count);
+    std::vector<UINT64> rowBytes(count);
+    UINT64 total = 0;
+    m_device->GetCopyableFootprints(&desc, 0, count, 0, footprints.data(), rows.data(), rowBytes.data(), &total);
+    if (!total || total == UINT64_MAX)
+      return false;
+    for (uint32_t i = 0; i < count; i++) {
+      if (!data[i].data || rowBytes[i] > data[i].rowPitch
+       || (footprints[i].Footprint.Depth > 1 && data[i].slicePitch < uint64_t(data[i].rowPitch) * rows[i]))
+        return false;
+    }
+
+    std::vector<D3D12BackendContext::InitialImageCopy> copies;
+    copies.reserve(count);
+    uint64_t copied = 0;
+    auto record = [&] {
+      std::lock_guard<std::mutex> lock(m_initDataMutex);
+      if (!m_initDataContext)
+        m_initDataContext = createCopyContext();
+      if (!m_initDataContext)
+        return false;
+      static_cast<D3D12BackendContext*>(m_initDataContext.get())->recordInitialImage(image, copies.data(), copies.size());
+      noteInitialData(copied);
+      copies.clear();
+      copied = 0;
+      return true;
+    };
+    // Pieces of one or more subresources, each in upload memory of its own.
+    for (uint32_t first = 0; first < count;) {
+      const uint64_t start = footprints[first].Offset;
+      auto endOf = [&](uint32_t i) { return i + 1 < count ? uint64_t(footprints[i + 1].Offset) : uint64_t(total); };
+      uint32_t last = first;
+      while (last + 1 < count && endOf(last + 1) - start <= kInitialUploadChunk / 2)
+        last++;
+      const uint64_t bytes = endOf(last) - start;
+      waitForInitialUploads(bytes);
+      InitialUpload upload;
+      if (!allocateInitialUpload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, upload))
+        return false;
+      for (uint32_t i = first; i <= last; i++) {
+        const auto& footprint = footprints[i].Footprint;
+        uint8_t* dst = upload.data + (footprints[i].Offset - start);
+        const auto* src = static_cast<const uint8_t*>(data[i].data);
+        for (uint32_t z = 0; z < footprint.Depth; z++) {
+          const uint8_t* slice = src + size_t(z) * data[i].slicePitch;
+          uint8_t* dstSlice = dst + size_t(z) * rows[i] * footprint.RowPitch;
+          if (rowBytes[i] == footprint.RowPitch && data[i].rowPitch == footprint.RowPitch) {
+            std::memcpy(dstSlice, slice, size_t(rowBytes[i]) * rows[i]);
+            continue;
+          }
+          for (uint32_t row = 0; row < rows[i]; row++)
+            std::memcpy(dstSlice + size_t(row) * footprint.RowPitch, slice + size_t(row) * data[i].rowPitch, size_t(rowBytes[i]));
+        }
+        copies.push_back({ upload.buffer, i, footprints[i] });
+        copies.back().footprint.Offset = upload.offset + (footprints[i].Offset - start);
+      }
+      copied += bytes;
+      first = last + 1;
+      if ((first == count || copied >= kInitialUploadsPerRecord) && !record())
+        return false;
+    }
+    return true;
+  }
+
+  bool D3D12BackendDevice::uploadInitialBuffer(IBackendBuffer* target, const void* data, uint64_t size) {
+    auto* buffer = static_cast<D3D12BackendBuffer*>(target);
+    if (!buffer || !data || !size || size > buffer->getDesc().size)
+      return false;
+    // Memory the CPU writes in place: nothing for the GPU to do.
+    if (buffer->getDesc().usage == ResourceUsage::Dynamic && buffer->getPersistentMappedData()) {
+      buffer->inPlaceWrites++;
+      std::memcpy(buffer->getPersistentMappedData(), data, size_t(size));
+      return true;
+    }
+    // Small ones are recorded as fast as copied.
+    if (size < 65536 || buffer->getDesc().usage == ResourceUsage::Dynamic || buffer->getDesc().usage == ResourceUsage::Staging)
+      return false;
+    std::vector<D3D12BackendContext::InitialBufferCopy> copies;
+    uint64_t copied = 0;
+    for (uint64_t done = 0; done < size;) {
+      const uint64_t bytes = (std::min)(size - done, kInitialUploadChunk / 2);
+      waitForInitialUploads(bytes);
+      InitialUpload upload;
+      if (!allocateInitialUpload(bytes, 256, upload))
+        return false;
+      std::memcpy(upload.data, static_cast<const uint8_t*>(data) + done, size_t(bytes));
+      copies.push_back({ upload.buffer, upload.offset, done, bytes });
+      done += bytes;
+      copied += bytes;
+      if (done < size && copied < kInitialUploadsPerRecord)
+        continue;
+      std::lock_guard<std::mutex> lock(m_initDataMutex);
+      if (!m_initDataContext)
+        m_initDataContext = createCopyContext();
+      if (!m_initDataContext)
+        return false;
+      static_cast<D3D12BackendContext*>(m_initDataContext.get())->recordInitialBuffer(buffer, copies.data(), copies.size());
+      noteInitialData(copied);
+      copies.clear();
+      copied = 0;
+    }
+    return true;
+  }
+#endif
 
   bool D3D12BackendDevice::checkFeatureSupport(BackendFeature feature) {
     switch (feature) {

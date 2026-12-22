@@ -878,7 +878,8 @@ namespace dxup::d3d12 {
       if (m_commandAllocatorCount > 1)
         logMessage(LogLevel::Info, "D3D12BackendContext: async allocator ring enabled (%u slots)", m_commandAllocatorCount);
 
-      for (uint32_t i = 0; i < m_commandAllocatorCount; i++) {
+      // Copy-only contexts make theirs as needed (m_submittedAllocators).
+      for (uint32_t i = 0; i < (copyOnly ? 1u : m_commandAllocatorCount); i++) {
         HRESULT hr = d3d12Device->CreateCommandAllocator(
           D3D12_COMMAND_LIST_TYPE_DIRECT,
           IID_PPV_ARGS(&m_commandAllocators[i]));
@@ -5376,6 +5377,55 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  void D3D12BackendContext::recordInitialImage(D3D12BackendImage* image, const InitialImageCopy* copies, size_t count) {
+    ContextLock ctxLock(*this);
+    if (m_deviceRemoved)
+      return;
+    transitionResource(image, D3D12_RESOURCE_STATE_COPY_DEST);
+    holdBatchResource(image->getResource());
+    flushBarriers();
+    for (size_t i = 0; i < count; i++) {
+      D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+      dstLoc.pResource = image->getResource();
+      dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      dstLoc.SubresourceIndex = copies[i].subresource;
+      D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+      srcLoc.pResource = static_cast<D3D12BackendBuffer*>(copies[i].upload.get())->getResource();
+      srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      srcLoc.PlacedFootprint = copies[i].footprint;
+      m_cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+      m_copyOpsSinceFlush++;
+      if (m_pendingUploads.empty() || m_pendingUploads.back() != copies[i].upload)
+        m_pendingUploads.push_back(copies[i].upload);
+    }
+  }
+
+  void D3D12BackendContext::recordInitialBuffer(D3D12BackendBuffer* buffer, const InitialBufferCopy* copies, size_t count) {
+    ContextLock ctxLock(*this);
+    if (m_deviceRemoved)
+      return;
+    prepareBufferGpuWrite(buffer);
+    transitionResource(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+    holdBatchResource(buffer->getResource());
+    flushBarriers();
+    for (size_t i = 0; i < count; i++) {
+      m_cmdList->CopyBufferRegion(buffer->getResource(), buffer->getOffset() + copies[i].offset,
+        static_cast<D3D12BackendBuffer*>(copies[i].upload.get())->getResource(), copies[i].uploadOffset, copies[i].size);
+      m_copyOpsSinceFlush++;
+      if (m_pendingUploads.empty() || m_pendingUploads.back() != copies[i].upload)
+        m_pendingUploads.push_back(copies[i].upload);
+    }
+    restoreBoundBufferState(buffer);
+  }
+
+  bool D3D12BackendContext::releaseInitialUploads() {
+    ContextLock ctxLock(*this);
+    releaseCompletedUploads();
+    return m_inFlightUploads.empty();
+  }
+#endif
+
   void* D3D12BackendContext::discardBuffer(IBackendBuffer* buffer) {
 #ifdef _WIN32
     auto* d3d12Buffer = static_cast<D3D12BackendBuffer*>(buffer);
@@ -5820,6 +5870,20 @@ namespace dxup::d3d12 {
 
     if (alignment == 0)
       alignment = 1;
+
+    // Initial data: out of the device's upload memory, which needs neither
+    // a submission nor a wait when much of it is on its way.
+    if (m_copyOnly) {
+      D3D12BackendDevice::InitialUpload upload;
+      if (!m_device->allocateInitialUpload(size, alignment, upload))
+        return false;
+      *resource = static_cast<D3D12BackendBuffer*>(upload.buffer.get())->getResource();
+      *offset = upload.offset;
+      *ptr = upload.data;
+      if (m_pendingUploads.empty() || m_pendingUploads.back() != upload.buffer)
+        m_pendingUploads.push_back(std::move(upload.buffer));
+      return true;
+    }
 
     auto currentCapacity = [&]() -> uint64_t {
       return m_uploadScratchCapacities[m_currentAllocatorIndex];
@@ -10052,7 +10116,20 @@ namespace dxup::d3d12 {
     uint64_t waitFenceValue = m_fenceValue;
     bool waitedForGpu = false;
 
-    if (asyncReset) {
+    if (asyncReset && m_copyOnly) {
+      m_submittedAllocators.push_back({ m_fenceValue, m_currentAllocator });
+      waitFenceValue = 0;
+      ComPtr<ID3D12CommandAllocator> next;
+      if (m_submittedAllocators.front().fenceValue > m_fence->GetCompletedValue()
+       && m_submittedAllocators.size() < kMaxCopyAllocators)
+        m_device->getDevice()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&next));
+      if (!next) {
+        next = std::move(m_submittedAllocators.front().allocator);
+        waitFenceValue = m_submittedAllocators.front().fenceValue;
+        m_submittedAllocators.pop_front();
+      }
+      m_currentAllocator = std::move(next);
+    } else if (asyncReset) {
       m_commandAllocatorFenceValues[m_currentAllocatorIndex] = m_fenceValue;
       uint32_t nextAllocatorIndex = (m_currentAllocatorIndex + 1) % m_commandAllocatorCount;
       waitFenceValue = m_commandAllocatorFenceValues[nextAllocatorIndex];

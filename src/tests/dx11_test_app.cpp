@@ -400,6 +400,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"pipeline_and_scissor_reuse", &Dx11TestApp::testPipelineAndScissorReuse},
         {"texture_update_throughput", &Dx11TestApp::testTextureUpdateThroughput},
         {"resource_creation_throughput", &Dx11TestApp::testResourceCreationThroughput},
+        {"concurrent_initial_data", &Dx11TestApp::testConcurrentInitialData},
         {"streaming_frame_times", &Dx11TestApp::testStreamingFrameTimes},
         {"streaming_deferred_frames", &Dx11TestApp::testStreamingDeferredFrames},
         {"append_buffer_and_structure_count", &Dx11TestApp::testAppendBufferAndStructureCount},
@@ -4295,6 +4296,158 @@ float4 main(float4 position : SV_Position) : SV_Target {
         std::printf("  create %-16s %8.1f us, release %6.1f us\n", c.name, createUs, releaseUs);
       }
       return true;
+    }
+
+    // Loader threads create textures and buffers with initial data, small
+    // ones and ones larger than an upload chunk, while this thread copies
+    // the earlier ones and submits: every byte arrives, before its first use.
+    bool testConcurrentInitialData(std::string& error) {
+      struct Load {
+        ComPtr<ID3D11Resource> resource;
+        uint32_t seed = 0;
+        int      kind = 0;
+        HRESULT  hr = S_OK;
+      };
+      struct Kind { UINT width, height, depth, mips, layers; DXGI_FORMAT format; UINT texel, block; };
+      static const Kind kKinds[] = {
+        { 64, 64, 0, 7, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1 },
+        { 300, 170, 0, 1, 1, DXGI_FORMAT_R8_UNORM, 1, 1 },          // rows padded in upload memory
+        { 512, 512, 0, 10, 3, DXGI_FORMAT_BC1_UNORM, 8, 4 },
+        { 2048, 1024, 0, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 1 },   // 16 MB
+        { 48, 40, 20, 3, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1 },
+        { 0, 0, 0, 0, 1, DXGI_FORMAT_UNKNOWN, 0, 0 },               // buffers: 64 B, 100 KB, 9 MB + 4
+      };
+      auto bufferSize = [](uint32_t seed) { return seed % 3 == 0 ? 64u : seed % 3 == 1 ? 100u * 1024u : 9u * 1024u * 1024u + 4u; };
+      // A byte of a subresource: of its place and the resource's seed (no
+      // half float NaN: copies keep those bits all the same).
+      auto value = [](uint32_t seed, uint32_t subresource, size_t at) {
+        return uint8_t((at * 2654435761u >> 24) ^ (seed * 31) ^ (subresource * 7));
+      };
+      auto rowBytes = [](const Kind& k, UINT mip) { return (std::max(k.width >> mip, 1u) + k.block - 1) / k.block * k.texel; };
+      auto rowCount = [](const Kind& k, UINT mip) { return (std::max(k.height >> mip, 1u) + k.block - 1) / k.block; };
+      auto create = [&](Load& load) {
+        const Kind& k = kKinds[load.kind];
+        if (!k.width) {
+          const UINT size = bufferSize(load.seed);
+          std::vector<uint8_t> data(size);
+          for (size_t i = 0; i < size; i++) data[i] = value(load.seed, 0, i);
+          D3D11_BUFFER_DESC desc = { size, load.seed & 1 ? D3D11_USAGE_IMMUTABLE : D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+          D3D11_SUBRESOURCE_DATA initial = { data.data(), 0, 0 };
+          ComPtr<ID3D11Buffer> buffer;
+          load.hr = m_device->CreateBuffer(&desc, &initial, buffer.GetAddressOf());
+          if (buffer) buffer.As(&load.resource);
+          return;
+        }
+        std::vector<std::vector<uint8_t>> data;
+        std::vector<D3D11_SUBRESOURCE_DATA> initial;
+        for (UINT layer = 0; layer < k.layers; layer++)
+          for (UINT mip = 0; mip < k.mips; mip++) {
+            const UINT bytes = rowBytes(k, mip), rows = rowCount(k, mip), slices = k.depth ? std::max(k.depth >> mip, 1u) : 1u;
+            const UINT pitch = bytes + (load.seed % 2) * 12;   // tight, or with a gap
+            std::vector<uint8_t> texels(size_t(pitch) * rows * slices, 0xee);
+            const uint32_t subresource = uint32_t(data.size());
+            size_t at = 0;
+            for (size_t row = 0; row < size_t(rows) * slices; row++)
+              for (UINT x = 0; x < bytes; x++) texels[row * pitch + x] = value(load.seed, subresource, at++);
+            data.push_back(std::move(texels));
+            initial.push_back({ data.back().data(), pitch, pitch * rows });
+          }
+        if (k.depth) {
+          D3D11_TEXTURE3D_DESC desc = { k.width, k.height, k.depth, k.mips, k.format, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+          ComPtr<ID3D11Texture3D> texture;
+          load.hr = m_device->CreateTexture3D(&desc, initial.data(), texture.GetAddressOf());
+          if (texture) texture.As(&load.resource);
+        } else {
+          D3D11_TEXTURE2D_DESC desc = { k.width, k.height, k.mips, k.layers, k.format, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+          ComPtr<ID3D11Texture2D> texture;
+          load.hr = m_device->CreateTexture2D(&desc, initial.data(), texture.GetAddressOf());
+          if (texture) texture.As(&load.resource);
+        }
+      };
+      auto check = [&](Load& load) {
+        const Kind& k = kKinds[load.kind];
+        ComPtr<ID3D11Resource> staging;
+        HRESULT hr;
+        if (!k.width) {
+          D3D11_BUFFER_DESC desc = { bufferSize(load.seed), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+          ComPtr<ID3D11Buffer> buffer;
+          hr = m_device->CreateBuffer(&desc, nullptr, buffer.GetAddressOf());
+          if (buffer) buffer.As(&staging);
+        } else if (k.depth) {
+          D3D11_TEXTURE3D_DESC desc = { k.width, k.height, k.depth, k.mips, k.format, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+          ComPtr<ID3D11Texture3D> texture;
+          hr = m_device->CreateTexture3D(&desc, nullptr, texture.GetAddressOf());
+          if (texture) texture.As(&staging);
+        } else {
+          D3D11_TEXTURE2D_DESC desc = { k.width, k.height, k.mips, k.layers, k.format, { 1, 0 }, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+          ComPtr<ID3D11Texture2D> texture;
+          hr = m_device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+          if (texture) texture.As(&staging);
+        }
+        if (FAILED(hr)) {
+          error = "staging copy failed: " + formatHResult(hr);
+          return false;
+        }
+        m_context->CopyResource(staging.Get(), load.resource.Get());
+        for (UINT subresource = 0; subresource < (k.width ? k.mips * k.layers : 1u); subresource++) {
+          const UINT mip = k.width ? subresource % k.mips : 0;
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          hr = m_context->Map(staging.Get(), subresource, D3D11_MAP_READ, 0, &mapped);
+          if (FAILED(hr)) {
+            error = "Map failed: " + formatHResult(hr);
+            return false;
+          }
+          const UINT bytes = k.width ? rowBytes(k, mip) : bufferSize(load.seed), rows = k.width ? rowCount(k, mip) : 1;
+          const UINT slices = k.depth ? std::max(k.depth >> mip, 1u) : 1u;
+          size_t at = 0, wrong = SIZE_MAX;
+          for (UINT z = 0; z < slices && wrong == SIZE_MAX; z++)
+            for (UINT y = 0; y < rows && wrong == SIZE_MAX; y++) {
+              const auto* row = static_cast<const uint8_t*>(mapped.pData) + size_t(z) * mapped.DepthPitch + size_t(y) * mapped.RowPitch;
+              for (UINT x = 0; x < bytes; x++, at++)
+                if (row[x] != value(load.seed, subresource, at)) {
+                  wrong = at;
+                  break;
+                }
+            }
+          m_context->Unmap(staging.Get(), subresource);
+          if (wrong != SIZE_MAX) {
+            error = formatString("kind %d, seed %u, subresource %u: byte %zu is wrong", load.kind, load.seed, subresource, wrong);
+            return false;
+          }
+        }
+        return true;
+      };
+      constexpr int kThreads = 4, kLoads = 36;
+      std::vector<Load> loads(size_t(kThreads) * kLoads);
+      std::array<std::atomic<int>, kThreads> done = {};
+      std::vector<std::thread> threads;
+      for (int t = 0; t < kThreads; t++)
+        threads.emplace_back([&, t] {
+          for (int i = 0; i < kLoads; i++) {
+            Load& load = loads[size_t(t) * kLoads + i];
+            load.seed = uint32_t(t * kLoads + i + 1);
+            load.kind = (i + t) % int(std::size(kKinds));
+            create(load);
+            done[t].store(i + 1, std::memory_order_release);
+          }
+        });
+      bool ok = true;
+      for (int i = 0; i < kLoads && ok; i++)
+        for (int t = 0; t < kThreads && ok; t++) {
+          while (done[t].load(std::memory_order_acquire) <= i)
+            m_context->Flush();
+          Load& load = loads[size_t(t) * kLoads + i];
+          if (FAILED(load.hr)) {
+            error = formatString("creating kind %d failed: %s", load.kind, formatHResult(load.hr).c_str());
+            ok = false;
+          } else {
+            ok = check(load);
+          }
+          load.resource.Reset();
+        }
+      for (auto& thread : threads)
+        thread.join();
+      return ok;
     }
 
     // Texture streaming: UpdateSubresource of mip chains above the size of

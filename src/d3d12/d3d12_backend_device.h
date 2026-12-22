@@ -1233,6 +1233,8 @@ namespace dxup::d3d12 {
     Rc<IBackendContext> createCopyContext() override;
     Rc<IBackendContext> beginInitialData() override;
     void endInitialData(IBackendContext* context) override;
+    bool uploadInitialImage(IBackendImage* image, const InitialSubresource* data, uint32_t count) override;
+    bool uploadInitialBuffer(IBackendBuffer* buffer, const void* data, uint64_t size) override;
     // Submits the recorded initial data; immediate contexts call it before
     // they submit.
     void submitInitialData();
@@ -1438,11 +1440,49 @@ namespace dxup::d3d12 {
     void freeSlices(const std::vector<D3D12UploadSuballocator::Slice>& slices);
   private:
 
-    // One copy context collects the initial data of new resources.
+    // One copy context collects the initial data of new resources. Its
+    // mutex is taken by every submission of the immediate context: held to
+    // record copies and submit them, not to wait for the GPU, and not for
+    // the application's data of any size (uploadInitialImage, -Buffer).
     std::mutex                m_initDataMutex;
     Rc<IBackendContext>       m_initDataContext;
     std::atomic<bool>         m_initDataPending{false};
     uint32_t                  m_initDataRecorded = 0;
+    uint64_t                  m_initDataRecordedBytes = 0;
+#ifdef _WIN32
+  public:
+    // A piece of upload memory for initial data. The buffer goes to
+    // D3D12BackendContext::retainTemporaryBuffer once copies from it are
+    // recorded.
+    struct InitialUpload {
+      Rc<IBackendBuffer> buffer;
+      uint64_t           offset = 0;   // in the buffer's resource
+      uint8_t*           data = nullptr;
+    };
+    bool allocateInitialUpload(uint64_t size, uint64_t alignment, InitialUpload& upload);
+  private:
+    // Loads that outrun the GPU wait for it with at most this much on its
+    // way: the copies share the queue with the frames, which wait for them.
+    static constexpr uint64_t kInitialUploadChunk = kSmallAddressSpace ? 2ull << 20 : 8ull << 20;
+    static constexpr uint64_t kInitialUploadsInFlight = kSmallAddressSpace ? 16ull << 20 : 64ull << 20;
+    static constexpr uint64_t kInitialUploadsPerRecord = kInitialUploadsInFlight / 2;
+    // Under m_initDataMutex.
+    void flushInitialData();
+    void noteInitialData(uint64_t bytes);
+    // Without it: waits until bytes more may be on their way.
+    void waitForInitialUploads(uint64_t bytes);
+    struct InitialBytes {
+      uint64_t fenceValue;
+      uint64_t bytes;
+    };
+    std::deque<InitialBytes>  m_initDataInFlight;        // under m_initDataMutex
+    uint64_t                  m_initDataInFlightBytes = 0;
+    std::atomic<bool>         m_initUploadsHeld{false};  // some wait for their release
+    // The buffer small pieces share, one after the other.
+    std::mutex                m_initChunkMutex;
+    Rc<IBackendBuffer>        m_initChunk;
+    uint64_t                  m_initChunkUsed = 0;
+#endif
     bool acceptsAdapter(const DXGI_ADAPTER_DESC1& desc) const;
     uint32_t m_vendorId = 0;
   public:

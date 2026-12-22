@@ -41,6 +41,29 @@ namespace dxup {
       Rc<IBackendContext> m_ctx;
     };
 
+    // Every subresource's initial data at once, copied without holding what
+    // other threads wait for; false: one by one in an InitialDataScope.
+    bool uploadInitialImage(IBackendDevice* backend, IBackendImage* image, const D3D11_SUBRESOURCE_DATA* initialData,
+                            uint32_t count) {
+      std::vector<IBackendDevice::InitialSubresource> data(count);
+      for (uint32_t i = 0; i < count; i++)
+        data[i] = { initialData[i].pSysMem, initialData[i].SysMemPitch, initialData[i].SysMemSlicePitch };
+      return backend->uploadInitialImage(image, data.data(), count);
+    }
+
+    // Synchronous GPU check after an upload (diagnostics).
+    void checkUpload(IBackendDevice* backend, const char* what) {
+#ifdef DXUP_D3D12_BACKEND
+      if (backend->getBackendType() == BackendType::D3D12) {
+        auto* d3d12Device = static_cast<d3d12::D3D12BackendDevice*>(backend);
+        if (d3d12Device->isGpuSyncValidationEnabled())
+          d3d12Device->flushAndCheckGpu(what);
+      }
+#else
+      (void)backend; (void)what;
+#endif
+    }
+
     // Staging textures take their initial data straight into their memory.
     void writeStagingInitialData(IBackendImage* image, const D3D11_SUBRESOURCE_DATA* initialData) {
       const ImageDesc& desc = image->getDesc();
@@ -121,6 +144,10 @@ namespace dxup {
     if (buffer && initialData && initialData->pSysMem) {
       logMessage(LogLevel::Info, "D3D11BackendDevice::createBuffer - uploading initial data for buffer Size=%u, BindFlags=0x%x",
         desc->ByteWidth, desc->BindFlags);
+      if (m_backend->uploadInitialBuffer(buffer.get(), initialData->pSysMem, desc->ByteWidth)) {
+        checkUpload(m_backend.get(), "buffer-upload");
+        return buffer;
+      }
       InitialDataScope ctx(m_backend.get());
       if (ctx) {
         ctx->updateBuffer(buffer.get(), 0, desc->ByteWidth, initialData->pSysMem);
@@ -221,6 +248,10 @@ namespace dxup {
     }
 
     if (image && initialData) {
+      if (uploadInitialImage(m_backend.get(), image.get(), initialData, backendDesc.mipLevels * desc->ArraySize)) {
+        checkUpload(m_backend.get(), "tex2d-upload");
+        return image;
+      }
       InitialDataScope ctx(m_backend.get());
       if (ctx) {
         for (uint32_t arraySlice = 0; arraySlice < desc->ArraySize; arraySlice++) {
@@ -300,6 +331,10 @@ namespace dxup {
     }
 
     if (image && initialData) {
+      if (uploadInitialImage(m_backend.get(), image.get(), initialData, backendDesc.mipLevels)) {
+        checkUpload(m_backend.get(), "tex3d-upload");
+        return image;
+      }
       InitialDataScope ctx(m_backend.get());
       if (ctx) {
         for (uint32_t mip = 0; mip < backendDesc.mipLevels; mip++) {

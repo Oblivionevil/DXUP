@@ -274,6 +274,29 @@ namespace dxup::d3d12 {
     void* discardBuffer(IBackendBuffer* buffer) override;
     bool uploadImageSubresource(IBackendImage* dst, const ImageSubresource& dstSubres,
                                 const void* data, uint32_t rowPitch, uint32_t depthPitch) override;
+#ifdef _WIN32
+    // Copies of a new resource's initial data out of upload buffers, which
+    // are kept until the GPU made them (D3D12BackendDevice::uploadInitialImage).
+    struct InitialImageCopy {
+      Rc<IBackendBuffer>                 upload;
+      uint32_t                           subresource;
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;   // in the buffer's resource
+    };
+    struct InitialBufferCopy {
+      Rc<IBackendBuffer> upload;
+      uint64_t           uploadOffset;   // in the buffer's resource
+      uint64_t           offset;
+      uint64_t           size;
+    };
+    void recordInitialImage(D3D12BackendImage* image, const InitialImageCopy* copies, size_t count);
+    void recordInitialBuffer(D3D12BackendBuffer* buffer, const InitialBufferCopy* copies, size_t count);
+    // Releases the upload buffers the GPU is done with; true when it is
+    // done with all of those submitted.
+    bool releaseInitialUploads();
+    // The fence value the commands recorded now complete with.
+    uint64_t nextFenceValue() const { return m_fenceValue + 1; }
+    ComPtr<ID3D12Fence> getFence() const { return m_fence; }
+#endif
     // Switches a buffer to a new slice in order with the recorded commands;
     // the previous slice returns once the GPU finished them.
     void setBufferSlice(D3D12BackendBuffer* buffer, const D3D12UploadSuballocator::Slice& slice,
@@ -555,6 +578,15 @@ namespace dxup::d3d12 {
     uint32_t m_commandAllocatorCount = 1;
     uint32_t m_currentAllocatorIndex = 0;
     ComPtr<ID3D12CommandAllocator> m_currentAllocator;
+    // Copy-only contexts instead: the submitted allocators with their fence
+    // values, more of them rather than waits for the GPU (which works off
+    // whole frames first; the caller holds the initial data's lock).
+    struct SubmittedAllocator {
+      uint64_t                       fenceValue;
+      ComPtr<ID3D12CommandAllocator> allocator;
+    };
+    std::deque<SubmittedAllocator> m_submittedAllocators;
+    static constexpr size_t kMaxCopyAllocators = 64;
 
     // Every call on the command list goes through it: straight to D3D12,
     // or with d3d12.recordThread to a thread of its own, drained before

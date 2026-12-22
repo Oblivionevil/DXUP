@@ -1383,6 +1383,23 @@ namespace dxup {
     // before their data arrived.
     virtual Rc<IBackendContext> beginInitialData() { return createCopyContext(); }
     virtual void endInitialData(IBackendContext* context) { if (context) context->flush(); }
+    // The same for a whole new resource, copied into upload memory before
+    // anything other threads wait for is held: every subresource in D3D11's
+    // order, a whole buffer. False where the caller uploads between
+    // beginInitialData and endInitialData instead.
+    struct InitialSubresource {
+      const void* data;
+      uint32_t    rowPitch;
+      uint32_t    slicePitch;
+    };
+    virtual bool uploadInitialImage(IBackendImage* image, const InitialSubresource* data, uint32_t count) {
+      (void)image; (void)data; (void)count;
+      return false;
+    }
+    virtual bool uploadInitialBuffer(IBackendBuffer* buffer, const void* data, uint64_t size) {
+      (void)buffer; (void)data; (void)size;
+      return false;
+    }
 
     // Feature Support
     virtual bool checkFeatureSupport(BackendFeature feature) = 0;
