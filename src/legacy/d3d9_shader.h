@@ -61,6 +61,7 @@ namespace dxup::legacy {
     // A def constant read relatively (from the constant buffer, as it is) is
     // NaN or infinite; read directly they are made finite.
     bool     nonFiniteRelativeDefs = false;
+    bool     kills = false;            // pixel: texkill
   };
 
   struct TranslateOptions9 {
@@ -89,6 +90,12 @@ namespace dxup::legacy {
     // Vertex shaders: a NaN depth becomes 0 (drawn at depth 0, as Intel's
     // driver does; Direct3D 11 and NVIDIA's Direct3D 9 drop the primitive).
     bool nanDepthZero = false;
+    // Pixel shaders: the render states' alpha test, and before 3.0 their
+    // fog, may be on (the constants say). Without them the code is left
+    // out: a shader with a discard in it, taken or not, keeps the GPU from
+    // writing depth before the pixel shader ran.
+    bool alphaTest = true;
+    bool fog = true;
   };
 
   constexpr uint32_t kVaryingSlots9 = 30;

@@ -3545,6 +3545,78 @@ VO main(float4 p : POSITION, float4 c : COLOR0) { VO o; o.p = p; o.c = c; o.f = 
     return true;
   }
 
+  // The alpha test and fog of the render states, switched between draws of
+  // the same shaders (each pixel shader has variants without them): a row
+  // per shader model and one that kills pixels itself, a column per state.
+  // A second quad behind shows whether rejected pixels wrote depth.
+  bool sceneStateVariants(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    d->SetRenderState(D3DRS_FOGCOLOR, 0xff2040e0u);
+    d->SetRenderState(D3DRS_FOGVERTEXMODE, D3DFOG_NONE);
+    d->SetRenderState(D3DRS_FOGTABLEMODE, D3DFOG_NONE);
+    d->SetRenderState(D3DRS_ALPHAREF, 128);
+    const auto vs2 = compile(R"(
+struct VO { float4 p : POSITION; float4 c : COLOR0; float f : FOG; };
+VO main(float4 p : POSITION, float4 c : COLOR0) { VO o; o.p = p; o.c = c; o.f = 0.4; return o; }
+)", "vs_2_0");
+    const auto vs3 = compile(R"(
+struct VO { float4 p : POSITION; float4 c : COLOR0; };
+VO main(float4 p : POSITION, float4 c : COLOR0) { VO o; o.p = p; o.c = c; return o; }
+)", "vs_3_0");
+    const char* plain = "float4 main(float4 c : COLOR0) : COLOR { return c; }";
+    const std::vector<DWORD> ps[4] = {
+      assemble("ps_1_1\nmov r0, v0\n"), compile(plain, "ps_2_0"), compile(plain, "ps_3_0"),
+      compile("float4 main(float4 c : COLOR0) : COLOR { clip(c.r - 0.3); return c; }", "ps_2_0"),
+    };
+    IDirect3DVertexShader9* vertex[2] = {};
+    if (vs2.empty() || vs3.empty() || FAILED(d->CreateVertexShader(vs2.data(), &vertex[0]))
+     || FAILED(d->CreateVertexShader(vs3.data(), &vertex[1])))
+      return false;
+    struct V { float x, y, z; DWORD c; };
+    d->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+    // Alpha function (0: test off) and fog of each column: on and off in turn.
+    const struct { DWORD function; BOOL fog; } states[] = {
+      { 0, FALSE }, { D3DCMP_GREATER, FALSE }, { 0, FALSE }, { 0, TRUE }, { D3DCMP_LESS, TRUE }, { D3DCMP_ALWAYS, FALSE },
+      { D3DCMP_NEVER, FALSE }, { D3DCMP_GREATEREQUAL, TRUE }, { 0, FALSE }, { D3DCMP_NOTEQUAL, FALSE },
+    };
+    constexpr int kColumns = int(sizeof(states) / sizeof(states[0]));
+    for (int row = 0; row < 4; row++) {
+      IDirect3DPixelShader9* pixel = nullptr;
+      if (ps[row].empty() || FAILED(d->CreatePixelShader(ps[row].data(), &pixel)))
+        continue;   // without d3dx9_43.dll no ps_1_1: on both sides
+      d->SetVertexShader(vertex[row == 2]);
+      d->SetPixelShader(pixel);
+      for (int column = 0; column < kColumns; column++) {
+        d->SetRenderState(D3DRS_ALPHATESTENABLE, states[column].function != 0);
+        if (states[column].function)
+          d->SetRenderState(D3DRS_ALPHAFUNC, states[column].function);
+        d->SetRenderState(D3DRS_FOGENABLE, states[column].fog);
+        const float x0 = -1.0f + 2.0f * float(column) / kColumns, x1 = x0 + 1.8f / kColumns;
+        const float y0 = 1.0f - 0.5f * float(row), y1 = y0 - 0.45f;
+        const V front[4] = { { x0, y0, 0.3f, 0x00ff8020u }, { x1, y0, 0.3f, 0x4020ff80u },
+                             { x0, y1, 0.3f, 0xc0ff8020u }, { x1, y1, 0.3f, 0xff20ff80u } };
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, front, sizeof(V));
+        d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        const V back[4] = { { x0, y0, 0.6f, 0xffffffffu }, { x1, y0, 0.6f, 0xffffffffu },
+                            { x0, y1, 0.6f, 0xffa0a0a0u }, { x1, y1, 0.6f, 0xffa0a0a0u } };
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, back, sizeof(V));
+      }
+      d->SetPixelShader(nullptr);
+      pixel->Release();
+    }
+    d->SetVertexShader(nullptr);
+    vertex[0]->Release();
+    vertex[1]->Release();
+    d->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_ALWAYS);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    return true;
+  }
+
   // An INTZ texture bound as the depth buffer, depth writes off, and read
   // by the draw it tests (soft particles): NVIDIA's and AMD's Direct3D 9
   // sample what it holds.
@@ -3939,6 +4011,7 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "ring_wrap", sceneRingWrap },
     { "strip_index_65535", sceneStripIndex65535 },
     { "shader_fog_ffp_pixels", sceneShaderFogFixedPixels },
+    { "state_variants", sceneStateVariants, 2 },
     { "depth_read_bound", sceneDepthReadWhileBound },
     { "depth_bias_formats", sceneDepthBiasFormats },
     { "ffp_add_ops", sceneFfpAddOps, 3 },

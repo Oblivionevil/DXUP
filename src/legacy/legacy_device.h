@@ -331,7 +331,8 @@ namespace dxup::legacy {
 
   // A Direct3D 8/9 shader, translated to shader model 5 per variant: vertex
   // shaders by varying count and integer inputs, pixel shaders by the
-  // texture types of shader model 1 and the samplers comparing depth.
+  // texture types of shader model 1, the samplers comparing depth, and
+  // whether the render states' alpha test and fog are on.
   class Shader : public std::enable_shared_from_this<Shader> {
   public:
     struct Variant {
@@ -352,6 +353,11 @@ namespace dxup::legacy {
     const std::vector<uint32_t>& tokens() const { return m_tokens; }
     bool vertex() const { return m_info.stage == ShaderStage9::Vertex; }
     uint64_t hash() const { return m_hash; }
+    // Pixel shaders with variants without the alpha test: not those that
+    // kill pixels or write depth themselves (nothing to gain for the depth
+    // test). And without fog: shader model 3 has none.
+    bool alphaTestVariants() const { return !vertex() && !m_info.kills && !m_info.writesDepth; }
+    bool fogVariants() const { return !vertex() && m_info.major < 3; }
     // Null when the variant does not compile. Waits for a compile of the
     // same variant on a worker. Variants of draws are recorded and compiled
     // ahead in later runs.
@@ -409,6 +415,9 @@ namespace dxup::legacy {
     // A shader drawn in earlier runs that was compiled ahead (the game's
     // first creation of it takes it), or null.
     std::shared_ptr<Shader> takeWarmShader(uint64_t hash, const uint32_t* tokens, size_t count);
+    // Compiles a new pixel shader's variants for the alpha test and fog on
+    // the workers.
+    void prepareStateVariants(const std::shared_ptr<Shader>& shader, const TranslateOptions9& options);
     static constexpr uint32_t kFixedPixelVaryings = 11;   // fog, two colors, eight coordinates
     ID3D11DeviceContext* context() const { return m_context.get(); }
     // A frame's draws go into the log (dxup_trace9_go.txt).
@@ -976,6 +985,10 @@ namespace dxup::legacy {
     bool                      m_defaultStreamBound = false;
     bool                      m_fixedPixelsWithShaders = false;
     bool                      m_texturesPending = true;
+    // The alpha test and fog a pixel shader may meet, as bits of the shader
+    // selection's states (selectShaders); off by default, as the states are.
+    static constexpr uint32_t kStateAlphaTest = 1u << 27, kStateFog = 1u << 28;
+    uint32_t m_pixelStates = 0;
   };
 
 }

@@ -46,6 +46,13 @@ namespace dxup::legacy {
   // ============================================================
 
   namespace {
+    // Whether the alpha test can reject pixels (functions NEVER, 1, to
+    // GREATEREQUAL, 7; ALWAYS, 8, and invalid values do not).
+    bool alphaTestOn(const uint32_t* renderStates) {
+      const uint32_t function = renderStates[RsAlphaFunc];
+      return renderStates[RsAlphaTestEnable] && function >= 1 && function <= 7;
+    }
+
     uint32_t lowestBit(uint32_t bits) {
 #if defined(_MSC_VER)
       unsigned long index = 0;
@@ -1518,7 +1525,9 @@ namespace dxup::legacy {
         uint64_t shader;
         uint32_t minVaryings;
         uint16_t projected, reserved1, shadowSamplers, reserved2;
-        uint8_t  clipPlanes, typed, flags, reserved;   // flags: 1 finite inputs
+        // flags: 1 finite inputs, 2 alpha test, 4 fog, 8 the last two are
+        // known (not in the entries of earlier versions, nor of vertex shaders).
+        uint8_t  clipPlanes, typed, flags, reserved;
         uint8_t  types[16];
       };
       static_assert(sizeof(Record) == 40, "record layout");
@@ -1529,7 +1538,7 @@ namespace dxup::legacy {
       }
 
       // A variant a draw used (options as Shader::variant keys them).
-      void note(uint64_t shader, const std::vector<uint32_t>& tokens, const TranslateOptions9& options) {
+      void note(uint64_t shader, bool pixel, const std::vector<uint32_t>& tokens, const TranslateOptions9& options) {
         Record record = {};
         record.shader = shader;
         record.minVaryings = options.minVaryings;
@@ -1537,6 +1546,8 @@ namespace dxup::legacy {
         record.projected = options.projected;
         record.clipPlanes = options.clipPlanes;
         record.flags = options.finiteInputs ? 1 : 0;
+        if (pixel)
+          record.flags |= uint8_t((options.alphaTest ? 2 : 0) | (options.fog ? 4 : 0) | 8);
         if (options.boundSamplerTypes) {
           record.typed = 1;
           std::memcpy(record.types, options.boundSamplerTypes, sizeof(record.types));
@@ -1583,6 +1594,8 @@ namespace dxup::legacy {
         options.projected = record.projected;
         options.clipPlanes = record.clipPlanes;
         options.finiteInputs = (record.flags & 1) != 0;
+        options.alphaTest = (record.flags & 2) != 0;
+        options.fog = (record.flags & 4) != 0;
         options.boundSamplerTypes = record.typed ? record.types : nullptr;
       }
 
@@ -1792,8 +1805,10 @@ namespace dxup::legacy {
       hash = fnv64Multiply(hash ^ tokens[i]);
     TranslateOptions9 options;
     driverBehavior(options);
-    // Pixel shaders draw with finite constants nearly always.
+    // Pixel shaders draw with finite constants nearly always, and most
+    // without the alpha test and fog of the render states.
     options.finiteInputs = true;
+    options.alphaTest = options.fog = false;
     // Drawn in an earlier run: compiled since the device was made.
     std::shared_ptr<Shader> shader = device->takeWarmShader(hash, tokens, count);
     if (!shader)
@@ -1821,11 +1836,17 @@ namespace dxup::legacy {
       ahead(fixed, false);
     }
     // And every variant draws used in earlier runs.
+    bool statesKnown = false;
     for (const VariantRecords::Record& record : VariantRecords::instance().find(hash)) {
       TranslateOptions9 recorded = options;
       VariantRecords::apply(record, recorded);
+      statesKnown |= (record.flags & 8) != 0;
       ahead(recorded, false);
     }
+    // Drawn for the first time, a pixel shader may meet the alpha test and
+    // fog: those variants on the workers, after what is waited for.
+    if (!shader->vertex() && !statesKnown && !g_selfTesting.load(std::memory_order_relaxed))
+      device->prepareStateVariants(shader, options);
     return shader;
   }
 
@@ -1860,6 +1881,8 @@ namespace dxup::legacy {
   };
 
   void Device::startShaderWarmup() {
+    m_shaderWarmup = std::make_shared<ShaderWarmup>();
+    m_shaderWarmup->d3d11 = m_device.get();
     auto shaders = VariantRecords::instance().shaders();
     if (shaders.empty())
       return;
@@ -1867,8 +1890,6 @@ namespace dxup::legacy {
     const size_t limit = sizeof(void*) == 4 ? 2048 : 16384;
     if (shaders.size() > limit)
       shaders.resize(limit);
-    m_shaderWarmup = std::make_shared<ShaderWarmup>();
-    m_shaderWarmup->d3d11 = m_device.get();
     for (const auto& entry : shaders)
       m_shaderWarmup->queued.insert(entry.first);
     logMessage(LogLevel::Info, "D3D9 shaders: compiling %zu shaders of earlier runs ahead", shaders.size());
@@ -1902,6 +1923,7 @@ namespace dxup::legacy {
           TranslateOptions9 options;
           driverBehavior(options);
           options.finiteInputs = true;
+          options.alphaTest = options.fog = false;
           shader->variant(options, false);
           for (const VariantRecords::Record& record : VariantRecords::instance().find(hash)) {
             if (warmup->cancelled)
@@ -1919,6 +1941,45 @@ namespace dxup::legacy {
         warmup->changed.notify_all();
       });
     }
+  }
+
+  void Device::prepareStateVariants(const std::shared_ptr<Shader>& shader, const TranslateOptions9& options) {
+    if (!m_shaderWarmup)
+      return;
+    // The address space of a 32-bit game affords only so many.
+    static std::atomic<uint32_t> s_prepared{0};
+    if (sizeof(void*) == 4 && s_prepared.fetch_add(1, std::memory_order_relaxed) >= 1024)
+      return;
+    const bool alphaTest = shader->alphaTestVariants(), fog = shader->fogVariants();
+    if (!alphaTest && !fog)
+      return;
+    std::weak_ptr<ShaderWarmup> weakWarmup = m_shaderWarmup;
+    std::weak_ptr<Shader> weakShader = shader;
+    CompilePool::instance().post([weakWarmup, weakShader, options, alphaTest, fog] {
+      auto warmup = weakWarmup.lock();
+      if (!warmup)
+        return;
+      {
+        std::lock_guard<std::mutex> lock(warmup->mutex);
+        if (warmup->cancelled)
+          return;
+        warmup->active++;
+      }
+      if (auto target = weakShader.lock()) {
+        TranslateOptions9 states = options;
+        for (uint32_t i = 1; i < 4 && !warmup->cancelled; i++) {
+          states.alphaTest = (i & 1) != 0;
+          states.fog = (i & 2) != 0;
+          if ((!states.alphaTest || alphaTest) && (!states.fog || fog))
+            target->variant(states, false);
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(warmup->mutex);
+        warmup->active--;
+      }
+      warmup->changed.notify_all();
+    });
   }
 
   std::shared_ptr<Shader> Device::takeWarmShader(uint64_t hash, const uint32_t* tokens, size_t count) {
@@ -1987,6 +2048,9 @@ namespace dxup::legacy {
     options.shadowSamplers = in.shadowSamplers;
     options.clipPlanes = in.clipPlanes;
     options.projected = in.projected;
+    // Where the states make no variants of their own, the constants decide.
+    options.alphaTest = in.alphaTest || !alphaTestVariants();
+    options.fog = in.fog || !fogVariants();
     driverBehavior(options);
     // d3d9.floatEmulation auto: a pixel shader whose constants are finite
     // gets plain dot products (the emulation costs heavy shaders about a
@@ -2021,7 +2085,7 @@ namespace dxup::legacy {
     key = fnv64Multiply(key ^ (uint32_t(options.clipPlanes) << 16));
     key = fnv64Multiply(key ^ (uint64_t(options.projected) << 40));
     key = fnv64Multiply(key ^ ((options.floatEmulation ? 0x1000000u : 0u) | (options.dotEmulation ? 0x2000000u : 0u)
-      | (options.nanDepthZero ? 0x4000000u : 0u)));
+      | (options.nanDepthZero ? 0x4000000u : 0u) | (options.alphaTest ? 0u : 0x8000000u) | (options.fog ? 0u : 0x10000000u)));
     if (options.boundSamplerTypes)
       for (int i = 0; i < 16; i++)
         key = fnv64Multiply(key ^ (options.boundSamplerTypes[i] + 0x100u * uint32_t(i)));
@@ -2040,7 +2104,7 @@ namespace dxup::legacy {
     }
     if (firstDraw)
       if (!g_selfTesting.load(std::memory_order_relaxed))
-        VariantRecords::instance().note(m_hash, m_tokens, options);
+        VariantRecords::instance().note(m_hash, !vertex(), m_tokens, options);
     // Draws that compile or wait log it (info log): the stutter of shaders.
     const bool timed = firstDraw && logLevelEnabled(LogLevel::Info);
     const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
@@ -2407,6 +2471,7 @@ namespace dxup::legacy {
 
   void Device::resetState() {
     m_renderStates = {};
+    m_pixelStates = 0;
     m_stageStates = {};
     m_samplerStatesValues = {};
     m_textures = {};
@@ -2556,9 +2621,17 @@ namespace dxup::legacy {
     if (groups & GroupPixel) m_pixelConstantsDirty = true;
     if (groups & GroupShaderFixed) m_shaderFixedDirty = true;
     if (groups & GroupTargets) m_targetsDirty = true;
-    // Shader vertex stages write the clip distances of enabled planes.
+    // Shader vertex stages write the clip distances of enabled planes;
+    // pixel shaders have variants without the alpha test and fog.
     if (state == RsClipPlaneEnable && m_vertexShader)
       m_dirty |= DirtyShaders;
+    if (state == RsAlphaTestEnable || state == RsAlphaFunc || state == RsFogEnable) {
+      const uint32_t states = (alphaTestOn(m_renderStates.data()) ? kStateAlphaTest : 0u)
+                            | (m_renderStates[RsFogEnable] ? kStateFog : 0u);
+      if (states != m_pixelStates && m_pixelShader)
+        m_dirty |= DirtyShaders;
+      m_pixelStates = states;
+    }
   }
 
   void Device::setTextureStageState(uint32_t stage, uint32_t type, uint32_t value) {
@@ -4526,7 +4599,7 @@ namespace dxup::legacy {
     // D3DCMP_NEVER (1) to ALWAYS (8) minus one: less, equal, greater bits;
     // not equal and always pass unordered (NaN) values too.
     const uint32_t func = rs[RsAlphaFunc];
-    if (rs[RsAlphaTestEnable] && func >= 1 && func <= 7)
+    if (alphaTestOn(rs.data()))
       c.flags[2] = 0x10u | ((func - 1) & 7) | (func == 6 ? 8u : 0u);
     for (uint32_t stage = 0; stage < kFixedStages; stage++) {
       const auto& tss = m_stageStates[stage];
@@ -4667,7 +4740,7 @@ namespace dxup::legacy {
             && !(m_vertexShader && (m_nonFiniteGroups[0] & groups(shaderFloats(false, m_vertexShader->info()))));
     }
     const uint32_t states = (m_shadowMask & 0xffffu) | uint32_t(m_renderStates[RsClipPlaneEnable] & 0x3f) << 16
-                          | projectedStages << 22 | uint32_t(finite) << 26;
+                          | projectedStages << 22 | uint32_t(finite) << 26 | m_pixelStates;
     const uint32_t generation = g_shaderObjectGeneration.load(std::memory_order_acquire);
     if (generation != m_selectionGeneration) {
       for (ShaderSelection& selection : m_selections)
@@ -4676,7 +4749,8 @@ namespace dxup::legacy {
     }
     const uint32_t selectionHash = uint32_t(uintptr_t(m_vertexShader) >> 4) * 0x9e3779b9u
                                  ^ uint32_t(uintptr_t(m_pixelShader) >> 4) * 0x85ebca6bu
-                                 ^ uint32_t(uintptr_t(m_decl) >> 4) * 0xc2b2ae35u;
+                                 ^ uint32_t(uintptr_t(m_decl) >> 4) * 0xc2b2ae35u
+                                 ^ m_pixelStates;
     ShaderSelection& selection = m_selections[(selectionHash * 0x9e3779b9u) >> 24];
     if (selection.valid && selection.vs == m_vertexShader && selection.ps == m_pixelShader && selection.decl == m_decl
      && (states & selection.stateMask) == selection.states
@@ -4720,6 +4794,8 @@ namespace dxup::legacy {
       }
       options.shadowSamplers = shadow;
       options.finiteInputs = finite;
+      options.alphaTest = (m_pixelStates & kStateAlphaTest) != 0;
+      options.fog = (m_pixelStates & kStateFog) != 0;
       // Pixel shaders 1.1 to 1.3 project t# as the stage's D3DTTFF_PROJECTED
       // says, by w whatever D3DTTFF_COUNTn says (Windows' NVIDIA Direct3D 9;
       // w is 1 for fewer coordinates).
@@ -4779,6 +4855,10 @@ namespace dxup::legacy {
       if (m_pixelShader) {
         stateMask |= ps1 ? 0xffffu : uint32_t(m_pixelShader->m_usedSamplers);
         stateMask |= 1u << 26;
+        if (m_pixelShader->alphaTestVariants())
+          stateMask |= kStateAlphaTest;
+        if (m_pixelShader->fogVariants())
+          stateMask |= kStateFog;
         if (ps1 && m_pixelShader->info().minor < 4)
           stateMask |= 0xfu << 22;
       }

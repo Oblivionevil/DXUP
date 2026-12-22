@@ -664,6 +664,7 @@ namespace dxup::legacy {
             // ps_1_1 to ps_1_3 test the texture coordinates of t#.
             const std::string value = ps1() && minor < 4 && ins.dst[0].type == RegAddr ? tc(reg)
               : registerName(ins.dst[0], false);
+            info.kills = true;
             line("clip((" + value + ")" + (major >= 2 ? maskString(ins.dst[0].mask) : std::string(".xyz")) + ");");
             return true;
           }
@@ -1185,7 +1186,7 @@ namespace dxup::legacy {
         outputStruct += "  float depth : SV_Depth;\n";
       // Pixel shader 1.x colors are fixed point: clamped to [0, 1].
       storeOutputs += "  float4 color = " + (info.major == 1 ? "saturate(" + w.temp(0) + ")" : w.color(0)) + ";\n";
-      if (info.major < 3) {
+      if (info.major < 3 && options.fog) {
         // Fixed-function fog: the vertex's or by depth.
         storeOutputs += "  [branch] if (dxup_flags.x != 0u) {\n"
                         "    float depth = input.s0.y, x = depth * dxup_fogParams.z;\n"
@@ -1196,7 +1197,8 @@ namespace dxup::legacy {
                         "  }\n";
       }
       // The comparisons that pass: less, equal, greater, unordered bits.
-      storeOutputs += "  [branch] if (dxup_flags.z != 0u) {\n"
+      if (options.alphaTest)
+        storeOutputs += "  [branch] if (dxup_flags.z != 0u) {\n"
                       "    float a = color.a, ref = dxup_alphaTest.x;\n"
                       "    if ((dxup_flags.z & (a < ref ? 1u : a == ref ? 2u : a > ref ? 4u : 8u)) == 0u) discard;\n"
                       "  }\n";

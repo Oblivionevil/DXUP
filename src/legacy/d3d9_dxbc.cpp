@@ -1478,7 +1478,7 @@ namespace dxup::legacy {
           emit(DxMov, { tempDst(color), temp(rBase) }, kSaturate);
         else
           emit(DxMov, { tempDst(color), temp(OC[0]) });
-        if (major < 3) {
+        if (major < 3 && options.fog) {
           // Fixed-function fog: the vertex's or by depth.
           readInput(slotRegister(kSlotFog), 3);
           const Op fog = inputReg(slotRegister(kSlotFog));
@@ -1503,7 +1503,7 @@ namespace dxup::legacy {
           emit(DxMad, { tempDst(color, 7), comp(temp(f), 0), temp(t), cbuf(1, 1) });
           emit(DxEndIf, {});
         }
-        {
+        if (options.alphaTest) {
           // Alpha test: the comparisons that pass (less, equal, greater, unordered bits).
           const uint32_t t = scratch();
           emit(DxIf, { scalar(cbuf(1, 3), 2) }, kTestNonzero);
