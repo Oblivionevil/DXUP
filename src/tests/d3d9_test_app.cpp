@@ -3872,6 +3872,131 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     return true;
   }
 
+  // Shader constants, streams and clip planes of state blocks: all registers
+  // come back from blocks for all, vertex and pixel states, also after a
+  // Capture, and recorded blocks set the registers they hold (runs, single
+  // ones, the last) and no others. Windows' Direct3D 9 gives registers 128
+  // and up the values of 0 and up when it applies a block for all, vertex or
+  // pixel states; either is right here.
+  bool sceneStateBlockConstants(IDirect3DDevice9* d) {
+    std::vector<bool> bits;
+    constexpr UINT kVs = 256, kPs = 224;
+    struct Constants {
+      float vs[kVs][4], ps[kPs][4];
+      int vsInts[16][4], psInts[16][4];
+      BOOL vsBools[16], psBools[16];
+    };
+    auto fill = [](Constants& c, int seed) {
+      for (UINT i = 0; i < kVs * 4; i++) c.vs[i / 4][i % 4] = float(seed * 2000 + int(i));
+      for (UINT i = 0; i < kPs * 4; i++) c.ps[i / 4][i % 4] = float(seed * 2000 - int(i));
+      for (UINT i = 0; i < 64; i++) {
+        c.vsInts[i / 4][i % 4] = seed * 100 + int(i);
+        c.psInts[i / 4][i % 4] = seed * 100 - int(i);
+      }
+      for (UINT i = 0; i < 16; i++) {
+        c.vsBools[i] = (int(i) + seed) % 3 == 0;
+        c.psBools[i] = (int(i) + seed) % 5 < 2;
+      }
+    };
+    auto set = [&](const Constants& c) {
+      d->SetVertexShaderConstantF(0, c.vs[0], kVs);
+      d->SetPixelShaderConstantF(0, c.ps[0], kPs);
+      d->SetVertexShaderConstantI(0, c.vsInts[0], 16);
+      d->SetPixelShaderConstantI(0, c.psInts[0], 16);
+      d->SetVertexShaderConstantB(0, c.vsBools, 16);
+      d->SetPixelShaderConstantB(0, c.psBools, 16);
+    };
+    auto sameFloats = [](const float (*got)[4], const float (*expected)[4], UINT count) {
+      for (UINT i = 0; i < count; i++) {
+        if (std::memcmp(got[i], expected[i], 16) && (i < 128 || std::memcmp(got[i], expected[i - 128], 16)))
+          return false;
+      }
+      return true;
+    };
+    auto same = [&](const Constants& vertex, const Constants& pixel) {
+      Constants got = {};
+      d->GetVertexShaderConstantF(0, got.vs[0], kVs);
+      d->GetPixelShaderConstantF(0, got.ps[0], kPs);
+      d->GetVertexShaderConstantI(0, got.vsInts[0], 16);
+      d->GetPixelShaderConstantI(0, got.psInts[0], 16);
+      d->GetVertexShaderConstantB(0, got.vsBools, 16);
+      d->GetPixelShaderConstantB(0, got.psBools, 16);
+      bits.push_back(sameFloats(got.vs, vertex.vs, kVs));
+      bits.push_back(!std::memcmp(got.vsInts, vertex.vsInts, sizeof(got.vsInts)));
+      bits.push_back(!std::memcmp(got.vsBools, vertex.vsBools, sizeof(got.vsBools)));
+      bits.push_back(sameFloats(got.ps, pixel.ps, kPs));
+      bits.push_back(!std::memcmp(got.psInts, pixel.psInts, sizeof(got.psInts)));
+      bits.push_back(!std::memcmp(got.psBools, pixel.psBools, sizeof(got.psBools)));
+    };
+    static Constants a, b, c;
+    fill(a, 1);
+    fill(b, 2);
+    fill(c, 3);
+    for (D3DSTATEBLOCKTYPE type : { D3DSBT_ALL, D3DSBT_VERTEXSTATE, D3DSBT_PIXELSTATE }) {
+      IDirect3DStateBlock9* block = nullptr;
+      set(a);
+      if (FAILED(d->CreateStateBlock(type, &block)))
+        return false;
+      set(b);
+      block->Apply();
+      same(type == D3DSBT_PIXELSTATE ? b : a, type == D3DSBT_VERTEXSTATE ? b : a);
+      set(c);
+      block->Capture();
+      set(b);
+      block->Apply();
+      same(type == D3DSBT_PIXELSTATE ? b : c, type == D3DSBT_VERTEXSTATE ? b : c);
+      block->Release();
+    }
+
+    // Recorded: registers 0, 30-33, 64, 95-96 and the last.
+    const struct { UINT first, count; } runs[] = { { 0, 1 }, { 30, 4 }, { 64, 1 }, { 95, 2 } };
+    Constants mixed = b;
+    d->BeginStateBlock();
+    for (const auto& run : runs) {
+      d->SetVertexShaderConstantF(run.first, a.vs[run.first], run.count);
+      d->SetPixelShaderConstantF(run.first, a.ps[run.first], run.count);
+      std::memcpy(mixed.vs[run.first], a.vs[run.first], size_t(run.count) * 16);
+      std::memcpy(mixed.ps[run.first], a.ps[run.first], size_t(run.count) * 16);
+    }
+    d->SetVertexShaderConstantF(kVs - 1, a.vs[kVs - 1], 1);
+    d->SetPixelShaderConstantF(kPs - 1, a.ps[kPs - 1], 1);
+    std::memcpy(mixed.vs[kVs - 1], a.vs[kVs - 1], 16);
+    std::memcpy(mixed.ps[kPs - 1], a.ps[kPs - 1], 16);
+    d->SetVertexShaderConstantI(3, a.vsInts[3], 2);
+    d->SetPixelShaderConstantI(15, a.psInts[15], 1);
+    std::memcpy(mixed.vsInts[3], a.vsInts[3], 32);
+    std::memcpy(mixed.psInts[15], a.psInts[15], 16);
+    d->SetVertexShaderConstantB(1, a.vsBools + 1, 1);
+    d->SetPixelShaderConstantB(14, a.psBools + 14, 2);
+    mixed.vsBools[1] = a.vsBools[1];
+    mixed.psBools[14] = a.psBools[14];
+    mixed.psBools[15] = a.psBools[15];
+    const float plane[4] = { 1, 2, 3, 4 }, other[4] = { 5, 6, 7, 8 };
+    d->SetClipPlane(1, plane);
+    d->SetStreamSourceFreq(2, D3DSTREAMSOURCE_INSTANCEDATA | 3u);
+    IDirect3DStateBlock9* recorded = nullptr;
+    if (FAILED(d->EndStateBlock(&recorded)))
+      return false;
+    set(b);
+    d->SetClipPlane(0, other);
+    d->SetClipPlane(1, other);
+    recorded->Apply();
+    same(mixed, mixed);
+    float got[4] = {};
+    d->GetClipPlane(0, got);
+    bits.push_back(!std::memcmp(got, other, 16));
+    d->GetClipPlane(1, got);
+    bits.push_back(!std::memcmp(got, plane, 16));
+    UINT frequency = 0;
+    d->GetStreamSourceFreq(2, &frequency);
+    bits.push_back(frequency == (D3DSTREAMSOURCE_INSTANCEDATA | 3u));
+    d->SetStreamSourceFreq(2, 1);
+    recorded->Release();
+    set(Constants{});
+    drawBits(d, bits);
+    return true;
+  }
+
   // Constant ranges past the registers fail, also when start + count wraps
   // around (while recording a state block, too).
   bool sceneConstantRanges(IDirect3DDevice9* d) {
@@ -4026,6 +4151,8 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "discard_many", sceneDiscardMany },
     { "discard_many_mt", sceneDiscardMany, 2, D3DCREATE_MULTITHREADED },
     { "state_block_contents_mt", sceneStateBlockContents, 2, D3DCREATE_MULTITHREADED },
+    { "state_block_constants", sceneStateBlockConstants },
+    { "state_block_constants_mt", sceneStateBlockConstants, 2, D3DCREATE_MULTITHREADED },
   };
 
   // ---- Running ----

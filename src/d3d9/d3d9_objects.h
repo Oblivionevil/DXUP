@@ -18,7 +18,6 @@
 
 #include <array>
 #include <atomic>
-#include <bitset>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -488,20 +487,67 @@ namespace dxup::d3d9 {
     legacy::Ref<ID3D11Query> m_query;
   };
 
+  // Which states of a kind a state block holds. Its set bits are walked word
+  // by word: a recorded block usually holds a handful of the 1300 there are.
+  template<size_t N>
+  class StateBits {
+  public:
+    void set(size_t bit) { m_words[bit / 32] |= 1u << (bit % 32); }
+    void set() {
+      for (size_t word = 0; word < kWords; word++)
+        m_words[word] = N - word * 32 >= 32 ? ~0u : (1u << (N % 32)) - 1u;
+    }
+    bool test(size_t bit) const { return (m_words[bit / 32] >> (bit % 32)) & 1u; }
+
+    // fn(bit) for each set bit, in order.
+    template<typename Fn>
+    void forEach(Fn&& fn) const {
+      for (uint32_t word = 0; word < kWords; word++) {
+        for (uint32_t bits = m_words[word]; bits; bits &= bits - 1) {
+          unsigned long bit;
+          _BitScanForward(&bit, bits);
+          fn(word * 32 + uint32_t(bit));
+        }
+      }
+    }
+
+    // fn(first, count) for each run of set bits, in order.
+    template<typename Fn>
+    void forEachRun(Fn&& fn) const {
+      uint32_t first = 0, count = 0;
+      forEach([&](uint32_t bit) {
+        if (count && bit == first + count) {
+          count++;
+          return;
+        }
+        if (count)
+          fn(first, count);
+        first = bit;
+        count = 1;
+      });
+      if (count)
+        fn(first, count);
+    }
+
+  private:
+    static constexpr size_t kWords = (N + 31) / 32;
+    uint32_t m_words[kWords] = {};
+  };
+
   // Everything a state block can hold, and which parts it does.
   struct StateSet {
     std::array<DWORD, 256>  renderStates = {};
-    std::bitset<256>        renderStatesSet;
+    StateBits<256>        renderStatesSet;
     std::array<std::array<DWORD, 33>, 8> stageStates = {};
-    std::array<std::bitset<33>, 8> stageStatesSet;
+    std::array<StateBits<33>, 8> stageStatesSet;
     std::array<std::array<DWORD, 14>, legacy::kSamplerCount> samplerStates = {};
-    std::array<std::bitset<14>, legacy::kSamplerCount> samplerStatesSet;
+    std::array<StateBits<14>, legacy::kSamplerCount> samplerStatesSet;
     std::array<IDirect3DBaseTexture9*, legacy::kSamplerCount> textures = {};
-    std::bitset<legacy::kSamplerCount> texturesSet;
+    StateBits<legacy::kSamplerCount> texturesSet;
     struct Stream { IDirect3DVertexBuffer9* buffer = nullptr; UINT offset = 0, stride = 0, frequency = 1; };
     std::array<Stream, 16> streams = {};
-    std::bitset<16> streamsSet;
-    std::bitset<16> frequenciesSet;
+    StateBits<16> streamsSet;
+    StateBits<16> frequenciesSet;
     IDirect3DIndexBuffer9* indices = nullptr;
     bool indicesSet = false;
     IDirect3DVertexDeclaration9* declaration = nullptr;
@@ -512,11 +558,11 @@ namespace dxup::d3d9 {
     IDirect3DPixelShader9* pixelShader = nullptr;
     bool pixelShaderSet = false;
     std::array<std::array<float, 4>, 256> vsFloats = {}, psFloats = {};
-    std::bitset<256> vsFloatsSet, psFloatsSet;
+    StateBits<256> vsFloatsSet, psFloatsSet;
     std::array<std::array<int, 4>, 16> vsInts = {}, psInts = {};
-    std::bitset<16> vsIntsSet, psIntsSet;
+    StateBits<16> vsIntsSet, psIntsSet;
     std::array<BOOL, 16> vsBools = {}, psBools = {};
-    std::bitset<16> vsBoolsSet, psBoolsSet;
+    StateBits<16> vsBoolsSet, psBoolsSet;
     std::map<uint32_t, D3DMATRIX> transforms;
     D3DMATERIAL9 material = {};
     bool materialSet = false;
@@ -527,7 +573,7 @@ namespace dxup::d3d9 {
     RECT scissor = {};
     bool scissorSet = false;
     std::array<std::array<float, 4>, 6> clipPlanes = {};
-    std::bitset<6> clipPlanesSet;
+    StateBits<6> clipPlanesSet;
   };
 
   class StateBlock final : public DeviceChild<IDirect3DStateBlock9> {

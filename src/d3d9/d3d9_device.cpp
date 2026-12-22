@@ -1804,29 +1804,18 @@ namespace dxup::d3d9 {
 
   void Device::captureState(StateSet& s) {
     Direct direct(this, "state block Capture");
-    for (uint32_t state = 0; state < 256; state++)
-      if (s.renderStatesSet.test(state))
-        s.renderStates[state] = m_core->renderState(state);
+    s.renderStatesSet.forEach([&](uint32_t state) { s.renderStates[state] = m_core->renderState(state); });
     for (uint32_t stage = 0; stage < 8; stage++)
-      for (uint32_t type = 0; type < 33; type++)
-        if (s.stageStatesSet[stage].test(type))
-          s.stageStates[stage][type] = m_core->textureStageState(stage, type);
+      s.stageStatesSet[stage].forEach([&](uint32_t type) { s.stageStates[stage][type] = m_core->textureStageState(stage, type); });
     for (uint32_t sampler = 0; sampler < legacy::kSamplerCount; sampler++)
-      for (uint32_t type = 0; type < 14; type++)
-        if (s.samplerStatesSet[sampler].test(type))
-          s.samplerStates[sampler][type] = m_core->samplerState(sampler, type);
-    for (uint32_t i = 0; i < legacy::kSamplerCount; i++)
-      if (s.texturesSet.test(i))
-        s.textures[i] = m_textures[i];
-    for (uint32_t i = 0; i < 16; i++) {
-      if (s.streamsSet.test(i)) {
-        s.streams[i].buffer = m_streams[i].buffer.get();
-        s.streams[i].offset = m_streams[i].offset;
-        s.streams[i].stride = m_streams[i].stride;
-      }
-      if (s.frequenciesSet.test(i))
-        s.streams[i].frequency = m_streams[i].frequency;
-    }
+      s.samplerStatesSet[sampler].forEach([&](uint32_t type) { s.samplerStates[sampler][type] = m_core->samplerState(sampler, type); });
+    s.texturesSet.forEach([&](uint32_t i) { s.textures[i] = m_textures[i]; });
+    s.streamsSet.forEach([&](uint32_t i) {
+      s.streams[i].buffer = m_streams[i].buffer.get();
+      s.streams[i].offset = m_streams[i].offset;
+      s.streams[i].stride = m_streams[i].stride;
+    });
+    s.frequenciesSet.forEach([&](uint32_t i) { s.streams[i].frequency = m_streams[i].frequency; });
     if (s.indicesSet)
       s.indices = m_indices.get();
     if (s.declarationSet) {
@@ -1837,16 +1826,21 @@ namespace dxup::d3d9 {
       s.vertexShader = m_vertexShader.get();
     if (s.pixelShaderSet)
       s.pixelShader = m_pixelShader.get();
-    for (uint32_t i = 0; i < 256; i++) {
-      if (s.vsFloatsSet.test(i)) m_core->getShaderConstantF(false, i, s.vsFloats[i].data(), 1);
-      if (s.psFloatsSet.test(i)) m_core->getShaderConstantF(true, i, s.psFloats[i].data(), 1);
-    }
-    for (uint32_t i = 0; i < 16; i++) {
-      if (s.vsIntsSet.test(i)) m_core->getShaderConstantI(false, i, s.vsInts[i].data(), 1);
-      if (s.psIntsSet.test(i)) m_core->getShaderConstantI(true, i, s.psInts[i].data(), 1);
-      uint32_t value = 0;
-      if (s.vsBoolsSet.test(i)) { m_core->getShaderConstantB(false, i, &value, 1); s.vsBools[i] = value; }
-      if (s.psBoolsSet.test(i)) { m_core->getShaderConstantB(true, i, &value, 1); s.psBools[i] = value; }
+    for (const bool pixel : { false, true }) {
+      auto& floats = pixel ? s.psFloats : s.vsFloats;
+      (pixel ? s.psFloatsSet : s.vsFloatsSet).forEachRun([&](uint32_t first, uint32_t count) {
+        m_core->getShaderConstantF(pixel, first, floats[first].data(), count);
+      });
+      auto& ints = pixel ? s.psInts : s.vsInts;
+      (pixel ? s.psIntsSet : s.vsIntsSet).forEachRun([&](uint32_t first, uint32_t count) {
+        m_core->getShaderConstantI(pixel, first, ints[first].data(), count);
+      });
+      auto& bools = pixel ? s.psBools : s.vsBools;
+      (pixel ? s.psBoolsSet : s.vsBoolsSet).forEach([&](uint32_t i) {
+        uint32_t value = 0;
+        m_core->getShaderConstantB(pixel, i, &value, 1);
+        bools[i] = value;
+      });
     }
     for (auto& entry : s.transforms)
       GetTransform(D3DTRANSFORMSTATETYPE(entry.first), &entry.second);
@@ -1862,37 +1856,29 @@ namespace dxup::d3d9 {
       GetViewport(&s.viewport);
     if (s.scissorSet)
       GetScissorRect(&s.scissor);
-    for (uint32_t i = 0; i < 6; i++)
-      if (s.clipPlanesSet.test(i))
-        std::memcpy(s.clipPlanes[i].data(), m_clipPlanes[i].data(), 16);
+    s.clipPlanesSet.forEach([&](uint32_t i) { std::memcpy(s.clipPlanes[i].data(), m_clipPlanes[i].data(), 16); });
   }
 
   void Device::applyState(const StateSet& s) {
     DeviceLock lock(this);
     StateBlock* recording = m_recording;
     m_recording = nullptr;
-    for (uint32_t state = 0; state < 256; state++)
-      if (s.renderStatesSet.test(state))
-        run([state, value = s.renderStates[state]](legacy::Device& core) { core.setRenderState(state, value); });
+    s.renderStatesSet.forEach([&](uint32_t state) {
+      run([state, value = s.renderStates[state]](legacy::Device& core) { core.setRenderState(state, value); });
+    });
     for (uint32_t stage = 0; stage < 8; stage++)
-      for (uint32_t type = 0; type < 33; type++)
-        if (s.stageStatesSet[stage].test(type))
-          run([stage, type, value = s.stageStates[stage][type]](legacy::Device& core) { core.setTextureStageState(stage, type, value); });
+      s.stageStatesSet[stage].forEach([&](uint32_t type) {
+        run([stage, type, value = s.stageStates[stage][type]](legacy::Device& core) { core.setTextureStageState(stage, type, value); });
+      });
     for (uint32_t sampler = 0; sampler < legacy::kSamplerCount; sampler++)
-      for (uint32_t type = 0; type < 14; type++)
-        if (s.samplerStatesSet[sampler].test(type))
-          run([sampler, type, value = s.samplerStates[sampler][type]](legacy::Device& core) {
-            core.setSamplerState(sampler, type, value);
-          });
-    for (uint32_t i = 0; i < legacy::kSamplerCount; i++)
-      if (s.texturesSet.test(i))
-        SetTexture(i < 16 ? i : D3DVERTEXTEXTURESAMPLER0 + (i - 16), s.textures[i]);
-    for (uint32_t i = 0; i < 16; i++) {
-      if (s.streamsSet.test(i))
-        SetStreamSource(i, s.streams[i].buffer, s.streams[i].offset, s.streams[i].stride);
-      if (s.frequenciesSet.test(i))
-        SetStreamSourceFreq(i, s.streams[i].frequency);
-    }
+      s.samplerStatesSet[sampler].forEach([&](uint32_t type) {
+        run([sampler, type, value = s.samplerStates[sampler][type]](legacy::Device& core) {
+          core.setSamplerState(sampler, type, value);
+        });
+      });
+    s.texturesSet.forEach([&](uint32_t i) { SetTexture(i < 16 ? i : D3DVERTEXTEXTURESAMPLER0 + (i - 16), s.textures[i]); });
+    s.streamsSet.forEach([&](uint32_t i) { SetStreamSource(i, s.streams[i].buffer, s.streams[i].offset, s.streams[i].stride); });
+    s.frequenciesSet.forEach([&](uint32_t i) { SetStreamSourceFreq(i, s.streams[i].frequency); });
     if (s.indicesSet)
       SetIndices(s.indices);
     if (s.declarationSet) {
@@ -1907,23 +1893,27 @@ namespace dxup::d3d9 {
       SetVertexShader(s.vertexShader);
     if (s.pixelShaderSet)
       SetPixelShader(s.pixelShader);
-    for (uint32_t i = 0; i < 256; i++) {
-      for (const bool pixel : { false, true }) {
-        if ((pixel ? s.psFloatsSet : s.vsFloatsSet).test(i))
-          run([pixel, i, v = (pixel ? s.psFloats : s.vsFloats)[i]](legacy::Device& core) { core.setShaderConstantF(pixel, i, v.data(), 1); });
-      }
-    }
-    for (uint32_t i = 0; i < 16; i++) {
-      for (const bool pixel : { false, true }) {
-        if ((pixel ? s.psIntsSet : s.vsIntsSet).test(i))
-          run([pixel, i, v = (pixel ? s.psInts : s.vsInts)[i]](legacy::Device& core) {
-            core.setShaderConstantI(pixel, i, reinterpret_cast<const int32_t*>(v.data()), 1);
-          });
-        if ((pixel ? s.psBoolsSet : s.vsBoolsSet).test(i))
-          run([pixel, i, v = uint32_t((pixel ? s.psBools : s.vsBools)[i])](legacy::Device& core) {
-            core.setShaderConstantB(pixel, i, &v, 1);
-          });
-      }
+    // Constants in runs, straight to the core: a block for all states holds
+    // 256 pixel registers, more than SetPixelShaderConstantF takes.
+    for (const bool pixel : { false, true }) {
+      const auto& floats = pixel ? s.psFloats : s.vsFloats;
+      (pixel ? s.psFloatsSet : s.vsFloatsSet).forEachRun([&](uint32_t first, uint32_t count) {
+        runData(floats[first].data(), size_t(count) * 16, [pixel, first, count](legacy::Device& core, const uint8_t* values) {
+          core.setShaderConstantF(pixel, first, reinterpret_cast<const float*>(values), count);
+        });
+      });
+      const auto& ints = pixel ? s.psInts : s.vsInts;
+      (pixel ? s.psIntsSet : s.vsIntsSet).forEachRun([&](uint32_t first, uint32_t count) {
+        runData(ints[first].data(), size_t(count) * 16, [pixel, first, count](legacy::Device& core, const uint8_t* values) {
+          core.setShaderConstantI(pixel, first, reinterpret_cast<const int32_t*>(values), count);
+        });
+      });
+      const auto& bools = pixel ? s.psBools : s.vsBools;
+      (pixel ? s.psBoolsSet : s.vsBoolsSet).forEachRun([&](uint32_t first, uint32_t count) {
+        runData(&bools[first], size_t(count) * 4, [pixel, first, count](legacy::Device& core, const uint8_t* values) {
+          core.setShaderConstantB(pixel, first, reinterpret_cast<const uint32_t*>(values), count);
+        });
+      });
     }
     for (const auto& entry : s.transforms)
       SetTransform(D3DTRANSFORMSTATETYPE(entry.first), &entry.second);
@@ -1937,9 +1927,7 @@ namespace dxup::d3d9 {
       SetViewport(&s.viewport);
     if (s.scissorSet)
       SetScissorRect(&s.scissor);
-    for (uint32_t i = 0; i < 6; i++)
-      if (s.clipPlanesSet.test(i))
-        SetClipPlane(i, s.clipPlanes[i].data());
+    s.clipPlanesSet.forEach([&](uint32_t i) { SetClipPlane(i, s.clipPlanes[i].data()); });
     m_recording = recording;
   }
 
@@ -2217,7 +2205,7 @@ namespace dxup::d3d9 {
 
   namespace {
     template<typename T, size_t N>
-    void recordConstants(std::array<std::array<T, 4>, N>& values, std::bitset<N>& set, UINT start, const T* data, UINT count) {
+    void recordConstants(std::array<std::array<T, 4>, N>& values, StateBits<N>& set, UINT start, const T* data, UINT count) {
       for (UINT i = 0; i < count && start + i < N; i++) {
         std::memcpy(values[start + i].data(), data + size_t(i) * 4, sizeof(T) * 4);
         set.set(start + i);
