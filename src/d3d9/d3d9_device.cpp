@@ -1284,8 +1284,12 @@ namespace dxup::d3d9 {
     // AMD: a copy reads a render target in the copy source state, for which
     // the driver decompresses it; a quad sampling it reads it compressed
     // (Mirror's Edge resolves its 4K scene five times a frame: 418 -> 493
-    // fps on an RX 9070 XT, native 515).
-    const bool drawn = legacy::Device::vendorId() == 0x1002 && s->desc().renderTarget && d->desc().renderTarget
+    // fps on an RX 9070 XT, native 515). Only texels of 64 bits and more:
+    // for smaller ones the copy is faster whatever the picture, and what it
+    // wrote is read faster than a target drawn into (a 4K A8R8G8B8 copy and
+    // its first read 118 -> 62 us, as native).
+    const bool drawn = legacy::Device::vendorId() == 0x1002 && legacy::formatInfo(s->desc().format).bytesPerBlock >= 8
+      && s->desc().renderTarget && d->desc().renderTarget
       && srcSub == 0 && s->desc().levels == 1 && !s->desc().cube && !s->desc().volume && s->srv();
     if (!drawn && sameSize && s->dxgiFormat() == d->dxgiFormat() && s->desc().samples == d->desc().samples && s->d3dResource()
      && d->d3dResource() && !s->desc().systemMemory && !d->desc().systemMemory) {
