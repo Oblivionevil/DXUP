@@ -58,6 +58,7 @@ starts a comment:
 
 ```ini
 d3d11.samplerAnisotropy = 16   # force anisotropic filtering (0 turns it off)
+d3d12.fastAnisotropy = false   # AMD: full anisotropic filtering, not set up as its Direct3D 11 driver does (true: also Direct3D 7-9)
 d3d11.samplerLodBias = -0.5    # added to every sampler's mipmap LOD bias
 d3d11.msaaSamples = 8          # samples for multisampled targets (raises only)
 d3d11.msaaForce = true         # multisample games that draw without MSAA

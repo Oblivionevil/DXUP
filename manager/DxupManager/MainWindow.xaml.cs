@@ -125,6 +125,8 @@ namespace Dxup.Manager
                 new Option(Loc.T("OptAuto"), null), new Option(Loc.T("OptUavRelaxed"), true), new Option(Loc.T("OptUavStrict"), false));
             SetOptions(LazyBox, plain,
                 new Option(Loc.T("OptLazyAuto"), null), new Option(Loc.T("OptLazyOn"), true), new Option(Loc.T("OptLazyOff"), false));
+            SetOptions(FastAnisotropyBox, plain,
+                new Option(Loc.T("OptAuto"), null), new Option(Loc.T("OptFastAnisotropyOn"), true), new Option(Loc.T("OptFastAnisotropyOff"), false));
         }
 
         // The choices of each list. A value of games.cfg that is none of them
@@ -460,6 +462,7 @@ namespace Dxup.Manager
             HoistingBox.IsChecked = settings.BarrierHoisting;
             Select(UavBox, settings.RelaxedUavBarriers);
             Select(LazyBox, settings.LazyTargets);
+            Select(FastAnisotropyBox, settings.FastAnisotropy);
             Select(VSyncBox, settings.SyncInterval);
             Select(FramesBox, settings.MaxFrameLatency);
             LowLatencyBox.IsChecked = settings.LowLatency;
@@ -845,6 +848,7 @@ namespace Dxup.Manager
             settings.BarrierHoisting = HoistingBox.IsChecked == true;
             settings.RelaxedUavBarriers = BoolValue(UavBox);
             settings.LazyTargets = BoolValue(LazyBox);
+            settings.FastAnisotropy = BoolValue(FastAnisotropyBox);
             settings.SyncInterval = IntValue(VSyncBox);
             settings.MaxFrameLatency = IntValue(FramesBox);
             settings.LowLatency = LowLatencyBox.IsChecked == true;

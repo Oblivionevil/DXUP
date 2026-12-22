@@ -731,6 +731,18 @@ UINT WINAPI DXUPGetVendorId(IUnknown* pDevice) {
   return backend ? static_cast<d3d12::D3D12BackendDevice*>(backend)->getVendorId() : 0;
 }
 
+// The device draws for DXUP's Direct3D 7-9 layers, called before they make
+// anything: where AMD's Direct3D 9 and 11 drivers differ, it does as the
+// Direct3D 9 driver (D3D12BackendDevice::setLegacyClient).
+void WINAPI DXUPNoteLegacyLayer(IUnknown* pDevice) {
+  ComPtr<ID3D11Device5> dxupDevice;
+  if (!pDevice
+   || FAILED(pDevice->QueryInterface(kDxupD3D11DeviceIid, reinterpret_cast<void**>(dxupDevice.GetAddressOf()))))
+    return;
+  if (auto* backend = static_cast<D3D11Device*>(dxupDevice.Get())->GetBackend())
+    static_cast<d3d12::D3D12BackendDevice*>(backend)->setLegacyClient();
+}
+
 // A texture view of DXUP's device whose components come as the D3D12
 // Shader4ComponentMapping says, as Vulkan image views swizzle: DXUP's
 // Direct3D 9 layer reads ATI2 (BC5) as green, red, 1, 1 with it.

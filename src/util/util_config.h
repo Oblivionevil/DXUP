@@ -257,6 +257,11 @@ namespace dxup {
     // Render targets get their memory when first written, as Direct3D 11
     // drivers do (d3d12.lazyTargets): -1 NVIDIA only, 0 off, 1 on.
     int32_t  lazyTargets      = -1;
+    // Anisotropic filtering on AMD as its Direct3D 11 driver does it, with
+    // fewer samples where they hardly show (d3d12.fastAnisotropy, see
+    // d3d12_amd_sampler.h): -1 Direct3D 10 and 11 on RDNA 4, 0 off, 1 also
+    // Direct3D 7-9 (whose driver filters fully) and older GPUs.
+    int32_t  fastAnisotropy   = -1;
     // 0 times infinity or NaN in Direct3D 9 shaders (d3d9.floatEmulation;
     // Mirror's Edge has NaN in its data): -1 auto, 0 in the dot products
     // (as NVIDIA's and Intel's drivers; in pixel shaders only for draws whose

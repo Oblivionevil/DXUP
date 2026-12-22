@@ -190,6 +190,9 @@ namespace {
     }
   }
 
+  // Size of the picture of testFastAnisotropy.
+  constexpr UINT kFastAnisotropySize = 512;
+
   constexpr const char* kFullscreenTriangleVs = R"(
 struct VSOutput {
   float4 position : SV_Position;
@@ -516,6 +519,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"forced_sgssaa_alpha", &Dx11TestApp::testForcedSgssaaAlpha},
         {"forced_sgssaa_uav", &Dx11TestApp::testForcedSgssaaUav},
         {"relaxed_uav_barriers", &Dx11TestApp::testRelaxedUavBarriers},
+        {"fast_anisotropy", &Dx11TestApp::testFastAnisotropy},
         {"record_thread", &Dx11TestApp::testRecordThread},
         {"submit_thread", &Dx11TestApp::testSubmitThread},
         {"low_latency_gpu_pacing", &Dx11TestApp::testLowLatencyGpuPacing},
@@ -11923,6 +11927,103 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
     // still see every write.
     bool testRelaxedUavBarriers(std::string& error) {
       return runChildWithConfig("d3d11.relaxedUavBarriers = true\n", "--relaxed-uav-child", error);
+    }
+
+    // d3d12.fastAnisotropy: on RDNA 4 a floor filtered 16x comes out as
+    // AMD's Direct3D 11 driver filters it, close to full filtering but not
+    // the same, by default and when asked for; "false" gives full filtering.
+    // Elsewhere the default changes nothing. (See runFastAnisotropyChild.)
+    bool testFastAnisotropy(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string dir = path;
+      dir.resize(dir.find_last_of('\\') + 1);
+      auto image = [&](const char* tag, const char* config, std::vector<uint8_t>& pixels) {
+        const std::string file = dir + "fast_anisotropy_" + tag + ".raw";
+        if (!runChildWithConfig(config, (std::string("--fast-anisotropy-child ") + tag).c_str(), error))
+          return false;
+        FILE* in = nullptr;
+        if (fopen_s(&in, file.c_str(), "rb") || !in) {
+          error = "no picture from the child";
+          return false;
+        }
+        pixels.resize(kFastAnisotropySize * kFastAnisotropySize * 4);
+        const bool read = std::fread(pixels.data(), 1, pixels.size(), in) == pixels.size();
+        std::fclose(in);
+        DeleteFileA(file.c_str());
+        if (!read)
+          error = "short picture from the child";
+        return read;
+      };
+      std::vector<uint8_t> full, automatic, fast;
+      if (!image("full", "d3d12.fastAnisotropy = false\n", full) || !image("auto", "", automatic)
+       || !image("fast", "d3d12.fastAnisotropy = true\n", fast))
+        return false;
+      auto difference = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int& most) {
+        double sum = 0.0;
+        most = 0;
+        for (size_t i = 0; i < a.size(); i++) {
+          const int d = std::abs(int(a[i]) - int(b[i]));
+          most = (std::max)(most, d);
+          sum += d;
+        }
+        return sum / double(a.size());
+      };
+      int mostAuto = 0, mostFast = 0;
+      const double meanAuto = difference(full, automatic, mostAuto), meanFast = difference(full, fast, mostFast);
+      const bool rdna4 = amdRdna4Samplers();
+      std::printf("  fast anisotropy: %s, against full filtering %.3f (at most %d) by default, %.3f (%d) with \"true\"\n",
+        rdna4 ? "RDNA 4" : "not RDNA 4", meanAuto, mostAuto, meanFast, mostFast);
+      if (rdna4 != (mostAuto != 0)) {
+        error = rdna4 ? "the default filters fully on RDNA 4" : "the default changes the filtering of another GPU";
+        return false;
+      }
+      if (rdna4 && automatic != fast) {
+        error = "\"true\" is not the default's filtering";
+        return false;
+      }
+      // Wrong bits (a LOD bias, another wrap mode) show far more than this.
+      if (meanFast > 1.5 || mostFast > 48) {
+        error = formatString("too far from full filtering: mean %.3f, at most %d", meanFast, mostFast);
+        return false;
+      }
+      return true;
+    }
+
+    // Whether the GPU's Direct3D 12 driver is AMD's with RDNA 4's hardware
+    // samplers in its descriptors: mip levels 2 to 5 as RDNA 4 holds them.
+    static bool amdRdna4Samplers() {
+      ComPtr<IDXGIFactory1> factory;
+      ComPtr<IDXGIAdapter1> adapter;
+      DXGI_ADAPTER_DESC1 desc = {};
+      if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))) || FAILED(factory->EnumAdapters1(0, adapter.GetAddressOf()))
+       || FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != 0x1002)
+        return false;
+      HMODULE module = LoadLibraryA("d3d12.dll");
+      auto create = module ? reinterpret_cast<HRESULT (WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**)>(
+        GetProcAddress(module, "D3D12CreateDevice")) : nullptr;
+      ComPtr<ID3D12Device> device;
+      if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))
+       || device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) != 16)
+        return false;
+      D3D12_DESCRIPTOR_HEAP_DESC heapDesc = { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1 };
+      ComPtr<ID3D12DescriptorHeap> heap;
+      if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))))
+        return false;
+      D3D12_SAMPLER_DESC sampler = {};
+      sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+      sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+      sampler.MaxAnisotropy = 16;
+      sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+      sampler.MinLOD = 2.0f;
+      sampler.MaxLOD = 5.0f;
+      const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+      device->CreateSampler(&sampler, handle);
+      return reinterpret_cast<const uint32_t*>(handle.ptr)[1] == (0x200u | (0x500u << 13));
     }
 
     // d3d12.recordThread: a second thread makes the calls on the command
@@ -30331,6 +30432,123 @@ float4 main(float4 position : SV_Position) : SV_Target { return color; }
     return result;
   }
 
+  // See testFastAnisotropy: a mipmapped texture on a plane receding like a
+  // floor, filtered 16x, into fast_anisotropy_<tag>.raw. Returns 0 or the
+  // failed check.
+  int runFastAnisotropyChild(const char* tag) {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+          device.GetAddressOf(), nullptr, context.GetAddressOf())))
+      return 2;
+    static const char* kPs = R"(
+Texture2D<float4> source : register(t0);
+SamplerState samplerState : register(s0);
+float4 main(float4 p : SV_Position) : SV_Target {
+  float2 s = p.xy / 512.0f;
+  float depth = 1.0f / (s.y + 0.04f);
+  return source.Sample(samplerState, float2((s.x - 0.5f) * depth * 0.5f, depth * 0.25f));
+}
+)";
+    ShaderCompiler compiler;
+    ComPtr<ID3DBlob> vsBlob, psBlob;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    std::string error;
+    if (!compiler.compile(kFullscreenTriangleVs, "main", "vs_5_0", vsBlob, error) || !compiler.compile(kPs, "main", "ps_5_0", psBlob, error)
+     || FAILED(device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, vs.GetAddressOf()))
+     || FAILED(device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps.GetAddressOf())))
+      return 3;
+
+    // Tiles, lines and fine noise; box filtered mips.
+    constexpr UINT kSize = 512, kMips = 10;
+    std::vector<std::vector<uint8_t>> levels(kMips);
+    levels[0].resize(size_t(kSize) * kSize * 4);
+    uint32_t seed = 12345;
+    for (UINT y = 0; y < kSize; y++) {
+      for (UINT x = 0; x < kSize; x++) {
+        seed = seed * 1664525u + 1013904223u;
+        const int noise = int(seed >> 26) - 32;
+        const int base = (x % 32) < 2 || (y % 32) < 2 ? 40 : ((x / 32) ^ (y / 32)) & 1 ? 190 : 110;
+        uint8_t* texel = &levels[0][(size_t(y) * kSize + x) * 4];
+        texel[0] = uint8_t(base + noise);
+        texel[1] = uint8_t(base + noise / 2);
+        texel[2] = uint8_t(base / 2 + 16);
+        texel[3] = 255;
+      }
+    }
+    D3D11_SUBRESOURCE_DATA init[kMips] = {};
+    for (UINT mip = 0; mip < kMips; mip++) {
+      const UINT size = kSize >> mip;
+      if (mip) {
+        const auto& above = levels[mip - 1];
+        levels[mip].resize(size_t(size) * size * 4);
+        for (UINT y = 0; y < size; y++)
+          for (UINT x = 0; x < size; x++)
+            for (UINT c = 0; c < 4; c++) {
+              const size_t at = (size_t(y) * 2 * size * 2 + x * 2) * 4 + c, row = size_t(size) * 2 * 4;
+              levels[mip][(size_t(y) * size + x) * 4 + c] = uint8_t((above[at] + above[at + 4] + above[at + row] + above[at + row + 4]) / 4);
+            }
+      }
+      init[mip].pSysMem = levels[mip].data();
+      init[mip].SysMemPitch = size * 4;
+    }
+    D3D11_TEXTURE2D_DESC desc = { kSize, kSize, kMips, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_IMMUTABLE,
+      D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    ComPtr<ID3D11Texture2D> texture, target, staging;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    if (FAILED(device->CreateTexture2D(&desc, init, texture.GetAddressOf()))
+     || FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, srv.GetAddressOf())))
+      return 4;
+    desc = { kFastAnisotropySize, kFastAnisotropySize, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+      D3D11_BIND_RENDER_TARGET, 0, 0 };
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf()))
+     || FAILED(device->CreateRenderTargetView(target.Get(), nullptr, rtv.GetAddressOf())))
+      return 5;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_SAMPLER_DESC samplerDesc = {};
+    samplerDesc.Filter = D3D11_FILTER_ANISOTROPIC;
+    samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    samplerDesc.MaxAnisotropy = 16;
+    samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> sampler;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()))
+     || FAILED(device->CreateSamplerState(&samplerDesc, sampler.GetAddressOf())))
+      return 6;
+
+    const D3D11_VIEWPORT viewport = { 0, 0, float(kFastAnisotropySize), float(kFastAnisotropySize), 0, 1 };
+    context->RSSetViewports(1, &viewport);
+    context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    context->PSSetShader(ps.Get(), nullptr, 0);
+    context->PSSetShaderResources(0, 1, srv.GetAddressOf());
+    context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    context->Draw(3, 0);
+    context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+      return 7;
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    std::string file = path;
+    file.resize(file.find_last_of('\\') + 1);
+    file += std::string("fast_anisotropy_") + tag + ".raw";
+    FILE* out = nullptr;
+    if (fopen_s(&out, file.c_str(), "wb") || !out)
+      return 8;
+    for (UINT y = 0; y < kFastAnisotropySize; y++)
+      std::fwrite(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, 4, kFastAnisotropySize, out);
+    std::fclose(out);
+    context->Unmap(staging.Get(), 0);
+    return 0;
+  }
+
   // See testRelaxedUavBarriers. Returns 0 or the failed check.
   int runRelaxedUavChild() {
     ComPtr<ID3D11Device> device;
@@ -30593,6 +30811,8 @@ int main(int argc, char** argv) {
     return runGpuSpoofChild();
   if (argc > 1 && std::strcmp(argv[1], "--high-priority-child") == 0)
     return runHighPriorityChild();
+  if (argc > 2 && std::strcmp(argv[1], "--fast-anisotropy-child") == 0)
+    return runFastAnisotropyChild(argv[2]);
   if (argc > 1 && std::strcmp(argv[1], "--relaxed-uav-child") == 0)
     return runRelaxedUavChild();
   if (argc > 1 && std::strcmp(argv[1], "--record-thread-child") == 0)

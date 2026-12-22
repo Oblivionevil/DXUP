@@ -108,6 +108,7 @@ namespace Dxup.Tests
             game.Settings.BarrierHoisting = false;
             game.Settings.RelaxedUavBarriers = false;
             game.Settings.LazyTargets = true;
+            game.Settings.FastAnisotropy = false;
             game.Extra.Add(new KeyValuePair<string, string>("d3d11.future", "x"));
             string text = GamesConfig.Format(new[] { game, new GameEntry { Name = "Bar", Dir = @"C:\Bar", Exe = "bar.exe" } });
             var parsed = GamesConfig.Parse(text);
@@ -131,7 +132,7 @@ namespace Dxup.Tests
             Check(more.SpatialSharpness == 0.5f && more.CustomVendorId == "10de" && more.CustomDeviceId == "2684"
                && more.CustomDeviceDesc == "NVIDIA GeForce RTX 4090" && !more.DirectBackBuffer && more.FloatEmulation == "strict"
                && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread && !more.D3d9Direct && !more.D3d8Direct && !more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks
-               && !more.BarrierHoisting && more.RelaxedUavBarriers == false && more.LazyTargets == true,
+               && !more.BarrierHoisting && more.RelaxedUavBarriers == false && more.LazyTargets == true && more.FastAnisotropy == false,
                 "games.cfg keeps the advanced and Direct3D 7-9 settings");
             Check(more.HighPriority && text.Contains("dxgi.highPriority = true"), "games.cfg keeps the high priority switch");
             Check(more.DisableWinKey && more.DisableAltTab && text.Contains("dxgi.disableWinKey = true") && text.Contains("dxgi.disableAltTab = true"),
@@ -157,7 +158,7 @@ namespace Dxup.Tests
                && text.Contains("d3d9.backend = d3d11") && text.Contains("d3d8.backend = d3d11") && text.Contains("ddraw.backend = d3d11")
                && text.Contains("d3d12.submitThread = true") && text.Contains("d3d12.recordThread = true")
                && text.Contains("d3d12.pixelOutputMasks = false") && text.Contains("d3d12.barrierHoisting = false")
-               && text.Contains("d3d11.relaxedUavBarriers = false") && text.Contains("d3d12.lazyTargets = true"),
+               && text.Contains("d3d11.relaxedUavBarriers = false") && text.Contains("d3d12.lazyTargets = true") && text.Contains("d3d12.fastAnisotropy = false"),
                 "settings use DXUP's keys");
             Check(GameSettings.ParseHex("xyz") == null && GameSettings.ParseHex("0") == null && GameSettings.ParseHex("0x10000") == null
                && GameSettings.ParseHex("0x8086") == "8086" && GameSettings.ParseHex("0x000010DE") == "10de"
@@ -165,7 +166,8 @@ namespace Dxup.Tests
                 "GPU ids as DXUP reads them (low 16 bits)");
             var lazy = new GameSettings();
             lazy.Set("d3d12.lazyTargets", "yes");
-            Check(!lazy.LazyTargets.HasValue, "d3d12.lazyTargets = yes is DXUP's automatic choice");
+            lazy.Set("d3d12.fastAnisotropy", "fast");
+            Check(!lazy.LazyTargets.HasValue && !lazy.FastAnisotropy.HasValue, "d3d12.lazyTargets = yes is DXUP's automatic choice");
             var commented = GamesConfig.Parse("[game]\ndir = C:\\Games\\#1\nname = Foo #1\nenabled = true # on\n"
                 + "d3d11.samplerAnisotropy = 16 # max\ndxgi.customVendorId = 10de # nvidia\n"
                 + "dxgi.customDeviceDesc = Radeon RX 7900 #2\nd3d11.future = x # kept\n");
@@ -190,9 +192,9 @@ namespace Dxup.Tests
             Check(game.Settings.MsaaSamples == 4 && game.Settings.MsaaForce && game.Settings.SyncInterval == 0 && game.Extra.Count == 1,
                 "dxup.conf imports");
             var legacy = new GameEntry { Dir = @"C:\Y", Exe = "y.exe" };
-            GamesConfig.Import(legacy, "d3d9.nanDepth = discard\nd3d9.floatEmulation = off\nd3d12.lazyTargets = auto\nd3d11.relaxedUavBarriers = on\n");
+            GamesConfig.Import(legacy, "d3d9.nanDepth = discard\nd3d9.floatEmulation = off\nd3d12.lazyTargets = auto\nd3d12.fastAnisotropy = on\nd3d11.relaxedUavBarriers = on\n");
             Check(legacy.Settings.NanDepth == "discard" && legacy.Settings.FloatEmulation == "off" && !legacy.Settings.LazyTargets.HasValue
-               && legacy.Settings.RelaxedUavBarriers == true && legacy.Extra.Count == 0, "dxup.conf imports the advanced settings");
+               && legacy.Settings.RelaxedUavBarriers == true && legacy.Settings.FastAnisotropy == true && legacy.Extra.Count == 0, "dxup.conf imports the advanced settings");
         }
 
         static void SteamFiles()

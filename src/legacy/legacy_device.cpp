@@ -2357,6 +2357,9 @@ namespace dxup::legacy {
       using GetVendorId = UINT (WINAPI*)(IUnknown*);
       if (auto getVendorId = reinterpret_cast<GetVendorId>(GetProcAddress(m_d3d11Module, "DXUPGetVendorId")))
         g_vendorId.store(getVendorId(m_device.get()), std::memory_order_relaxed);
+      using NoteLegacyLayer = void (WINAPI*)(IUnknown*);
+      if (auto noteLegacyLayer = reinterpret_cast<NoteLegacyLayer>(GetProcAddress(m_d3d11Module, "DXUPNoteLegacyLayer")))
+        noteLegacyLayer(m_device.get());
     }
     // The shaders of earlier runs, compiled while the game loads.
     startShaderWarmup();

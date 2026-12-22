@@ -1,4 +1,5 @@
 d3d12_backend_src = files([
+  'd3d12_amd_sampler.cpp',
   'd3d12_backend_device.cpp',
   'd3d12_backend_upscale.cpp',
   'd3d12_backend_motion.cpp',

@@ -1914,6 +1914,15 @@ namespace dxup::d3d12 {
         m_resourceHeapTier2 = options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2;
       }
     }
+    if (const int32_t fast = UserOverrides::get().fastAnisotropy; fast && m_vendorId == 0x1002) {
+      m_amdSamplerLayout = detectAmdSamplerLayout(m_device.Get());
+      // By default only where it was tried.
+      if (fast < 0 && m_amdSamplerLayout != AmdSamplerLayout::Rdna4)
+        m_amdSamplerLayout = AmdSamplerLayout::Unknown;
+      logMessage(LogLevel::Info, "D3D12: anisotropic filtering %s",
+        m_amdSamplerLayout == AmdSamplerLayout::Unknown ? "as AMD's Direct3D 12 driver sets it up"
+                                                        : "as AMD's Direct3D 11 driver sets it up");
+    }
     logMessage(LogLevel::Info, "HEALTH after createDevice: 0x%08X", m_device->GetDeviceRemovedReason());
 
     logMessage(LogLevel::Debug, "D3D12BackendDevice: Creating command queue...");
@@ -3681,6 +3690,10 @@ namespace dxup::d3d12 {
     d3d12Desc.MaxLOD         = desc.maxLod;
 
     m_device->CreateSampler(&d3d12Desc, handle);
+    // Windows' Direct3D 9 on AMD filters fully: Direct3D 7-9 only when asked.
+    if (m_amdSamplerLayout != AmdSamplerLayout::Unknown
+     && (UserOverrides::get().fastAnisotropy > 0 || !m_legacyClient.load(std::memory_order_relaxed)))
+      setAmdFastAnisotropy(handle, m_amdSamplerLayout);
 
     return BackendRetireQueue::wrap<IBackendSampler>(m_retireQueue, std::make_shared<D3D12BackendSampler>(desc, &m_descriptorHeapManager, handle));
 #else

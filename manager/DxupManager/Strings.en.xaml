@@ -33,6 +33,10 @@
   <sys:String x:Key="SectionAa">Anti-aliasing</sys:String>
   <sys:String x:Key="SectionDisplay">Display</sys:String>
   <sys:String x:Key="Anisotropy">Anisotropic filtering</sys:String>
+  <sys:String x:Key="FastAnisotropy">Filtering on AMD</sys:String>
+  <sys:String x:Key="OptFastAnisotropyOn">Fast, also for Direct3D 7-9</sys:String>
+  <sys:String x:Key="OptFastAnisotropyOff">Full</sys:String>
+  <sys:String x:Key="FastAnisotropyHint">Fast: anisotropic filtering set up as AMD's Direct3D 11 driver does it, up to twice as fast on a Radeon. Automatic: for Direct3D 10 and 11 on RDNA 4; Direct3D 7-9 filters fully as AMD's Direct3D 9 driver does.</sys:String>
   <sys:String x:Key="LodBias">Texture LOD bias</sys:String>
   <sys:String x:Key="MsaaSamples">MSAA samples</sys:String>
   <sys:String x:Key="MsaaForce">Force MSAA even where the game uses none (experimental)</sys:String>

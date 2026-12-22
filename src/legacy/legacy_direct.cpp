@@ -4029,6 +4029,7 @@ namespace dxup::legacy {
         created->Release();
         throw;
       }
+      created->backend()->setLegacyClient();
       *vendorId = created->backend()->getVendorId();
       created->GetImmediateContext(context);
       *device = created;

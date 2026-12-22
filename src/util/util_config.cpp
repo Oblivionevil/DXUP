@@ -633,9 +633,13 @@ namespace dxup {
     }
     readGpuSpoof(config, overrides);
     {
-      const std::string lazy = config.getString("d3d12.lazyTargets", "auto");
-      overrides.lazyTargets = lazy == "true" || lazy == "on" || lazy == "1" ? 1
-        : lazy == "false" || lazy == "off" || lazy == "0" ? 0 : -1;
+      auto choice = [&](const char* key) {
+        const std::string value = config.getString(key, "auto");
+        return value == "true" || value == "on" || value == "1" ? 1
+          : value == "false" || value == "off" || value == "0" ? 0 : -1;
+      };
+      overrides.lazyTargets = choice("d3d12.lazyTargets");
+      overrides.fastAnisotropy = choice("d3d12.fastAnisotropy");
     }
     return overrides;
   }
@@ -645,7 +649,7 @@ namespace dxup {
       UserOverrides result = fromConfig(Config::get());
       logMessage(LogLevel::Info, "dxup.conf: settings from %s", configSource().c_str());
       logMessage(LogLevel::Info,
-        "dxup.conf: samplerAnisotropy %d, samplerLodBias %.2f, msaaSamples %d, msaaForce %d, msaaScope %s, sgssaa %s, syncInterval %d, maxFrameLatency %d, lowLatency %d, maxFrameRate %.1f (%s), asyncShaders %d, shaderPrecompile %d, upscaler %u (sharpness %.2f, shader %016llx, auto %d), spatial upscale %d (sharpness %.2f, render scale %.2f), sharpen %.2f, frameGeneration %d, sdrGamma %.2f, relaxedUavBarriers %d, recordThread %d, submitThread %d, d3d9 workerThread %d",
+        "dxup.conf: samplerAnisotropy %d, samplerLodBias %.2f, msaaSamples %d, msaaForce %d, msaaScope %s, sgssaa %s, syncInterval %d, maxFrameLatency %d, lowLatency %d, maxFrameRate %.1f (%s), asyncShaders %d, shaderPrecompile %d, upscaler %u (sharpness %.2f, shader %016llx, auto %d), spatial upscale %d (sharpness %.2f, render scale %.2f), sharpen %.2f, frameGeneration %d, sdrGamma %.2f, relaxedUavBarriers %d, recordThread %d, submitThread %d, fastAnisotropy %d, d3d9 workerThread %d",
         result.samplerAnisotropy, result.samplerLodBias, result.msaaSamples, result.msaaForce ? 1 : 0,
         result.msaaScope == MsaaScope::All ? "all" : "geometry",
         result.sgssaa == SgssaaMode::Full ? "full" : result.sgssaa == SgssaaMode::Alpha ? "alpha" : "off",
@@ -653,7 +657,7 @@ namespace dxup {
         result.frameLimiter == FrameLimiterMode::Latency ? "latency" : "smooth", result.asyncShaders ? 1 : 0, result.shaderPrecompile ? 1 : 0,
         result.upscaler, result.upscalerSharpness, static_cast<unsigned long long>(result.upscalerShader),
         result.upscalerAuto ? 1 : 0, result.spatialUpscale ? 1 : 0, result.spatialSharpness, result.renderScale, result.sharpen, result.frameGeneration ? 1 : 0, result.sdrGamma,
-        result.relaxedUavBarriers ? 1 : 0, result.recordThread ? 1 : 0, result.submitThread ? 1 : 0,
+        result.relaxedUavBarriers ? 1 : 0, result.recordThread ? 1 : 0, result.submitThread ? 1 : 0, result.fastAnisotropy,
         result.d3d9WorkerThread ? 1 : 0);
 #ifdef _WIN32
       if (result.spoofVendorId || result.spoofDeviceId || !result.spoofDescription.empty()) {

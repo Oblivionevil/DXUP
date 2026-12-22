@@ -5,6 +5,7 @@ EXPORTS
   D3D11On12CreateDevice
   DXUPNoteBackBufferSize
   DXUPGetVendorId
+  DXUPNoteLegacyLayer
   DXUPCreateShaderResourceView
   DXUPCreateSamplerState
   DXUPWriteBuffer

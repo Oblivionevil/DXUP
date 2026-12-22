@@ -4,6 +4,7 @@
 #include "../util/util_types.h"
 #include "../util/util_thread.h"
 #include "d3d12_dxbc.h"
+#include "d3d12_amd_sampler.h"
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
@@ -1488,6 +1489,9 @@ namespace dxup::d3d12 {
   public:
     // PCI vendor of the adapter (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel).
     uint32_t getVendorId() const { return m_vendorId; }
+    // The device draws for DXUP's Direct3D 7-9 layers: samplers made from now
+    // on filter as Direct3D 9 drivers do (d3d12.fastAnisotropy).
+    void setLegacyClient() { m_legacyClient.store(true, std::memory_order_relaxed); }
   public:
     // Gives a lazily committed render target its memory: a heap of its own
     // mapped onto all its tiles, on the queue at once. Unmapped tiles read
@@ -1505,6 +1509,10 @@ namespace dxup::d3d12 {
     // D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT (Direct3D 9's anisotropic
     // filter with point mips); without it such samplers filter mips linearly.
     bool m_anisotropicPointMip = false;
+    // Anisotropic filtering as AMD's Direct3D 11 driver sets it up
+    // (d3d12.fastAnisotropy, see d3d12_amd_sampler.h).
+    AmdSamplerLayout m_amdSamplerLayout = AmdSamplerLayout::Unknown;
+    std::atomic<bool> m_legacyClient{ false };
     std::mutex m_lazyCommitMutex;
     // A reserved render target for the description, or nothing when it
     // does not qualify; tiles is the count it needs.

@@ -63,6 +63,7 @@ namespace Dxup.Shared
         public bool BarrierHoisting = true;  // barriers that wait for nothing move earlier
         public bool? RelaxedUavBarriers; // no barriers between draws of a pipeline into its UAVs; null = DXUP's choice
         public bool? LazyTargets;        // render targets get memory when first written; null = on NVIDIA
+        public bool? FastAnisotropy;     // AMD: anisotropic filtering as its Direct3D 11 driver does it; null = Direct3D 10/11, true also 7-9
 
         public GameSettings Clone() => (GameSettings)MemberwiseClone();
 
@@ -169,15 +170,8 @@ namespace Dxup.Shared
                 case "d3d12.pixeloutputmasks": PixelOutputMasks = ParseBool(value) ?? true; return true;
                 case "d3d12.barrierhoisting": BarrierHoisting = ParseBool(value) ?? true; return true;
                 case "d3d11.relaxeduavbarriers": RelaxedUavBarriers = ParseBool(value); return true;
-                case "d3d12.lazytargets":
-                    // As DXUP reads it: anything else is its automatic choice.
-                    switch (value.Trim().ToLowerInvariant())
-                    {
-                        case "true": case "on": case "1": LazyTargets = true; break;
-                        case "false": case "off": case "0": LazyTargets = false; break;
-                        default: LazyTargets = null; break;
-                    }
-                    return true;
+                case "d3d12.lazytargets": LazyTargets = ParseChoice(value); return true;
+                case "d3d12.fastanisotropy": FastAnisotropy = ParseChoice(value); return true;
                 case "dxgi.alwaysontop": AlwaysOnTop = ParseBool(value) ?? false; return true;
                 case "dxgi.alwaysontophotkey": AlwaysOnTopHotkey = NormalizeHotkey(value); return true;
                 case "dxgi.alwaysontopfocus": AlwaysOnTopFocus = ParseBool(value) ?? false; return true;
@@ -260,6 +254,19 @@ namespace Dxup.Shared
             if (!BarrierHoisting) yield return Entry("d3d12.barrierHoisting", "false");
             if (RelaxedUavBarriers.HasValue) yield return Entry("d3d11.relaxedUavBarriers", RelaxedUavBarriers.Value ? "true" : "false");
             if (LazyTargets.HasValue) yield return Entry("d3d12.lazyTargets", LazyTargets.Value ? "true" : "false");
+            if (FastAnisotropy.HasValue) yield return Entry("d3d12.fastAnisotropy", FastAnisotropy.Value ? "true" : "false");
+        }
+
+        // On, off or DXUP's automatic choice, as DXUP reads them: anything
+        // else is automatic.
+        static bool? ParseChoice(string value)
+        {
+            switch (value.Trim().ToLowerInvariant())
+            {
+                case "true": case "on": case "1": return true;
+                case "false": case "off": case "0": return false;
+                default: return null;
+            }
         }
 
         static KeyValuePair<string, string> Entry(string key, string value) => new KeyValuePair<string, string>(key, value);
@@ -336,7 +343,7 @@ namespace Dxup.Shared
             Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d12"), Entry("d3d8.backend", "d3d12"),
             Entry("ddraw.backend", "d3d12"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),
             Entry("d3d12.pixelOutputMasks", "true"), Entry("d3d12.barrierHoisting", "true"),
-            Entry("d3d11.relaxedUavBarriers", "auto"), Entry("d3d12.lazyTargets", "auto"),
+            Entry("d3d11.relaxedUavBarriers", "auto"), Entry("d3d12.lazyTargets", "auto"), Entry("d3d12.fastAnisotropy", "auto"),
         };
 
         // The value of every setting of Defaults, as written.

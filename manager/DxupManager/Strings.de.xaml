@@ -33,6 +33,10 @@
   <sys:String x:Key="SectionAa">Kantenglättung</sys:String>
   <sys:String x:Key="SectionDisplay">Bildausgabe</sys:String>
   <sys:String x:Key="Anisotropy">Anisotrope Filterung</sys:String>
+  <sys:String x:Key="FastAnisotropy">Filterung auf AMD</sys:String>
+  <sys:String x:Key="OptFastAnisotropyOn">Schnell, auch bei Direct3D 7-9</sys:String>
+  <sys:String x:Key="OptFastAnisotropyOff">Voll</sys:String>
+  <sys:String x:Key="FastAnisotropyHint">Schnell: anisotrope Filterung mit denselben Einstellungen wie AMDs Direct3D-11-Treiber, auf der Radeon bis zu doppelt so schnell. Automatisch: bei Direct3D 10 und 11 auf RDNA 4; Direct3D 7-9 filtert voll wie AMDs Direct3D-9-Treiber.</sys:String>
   <sys:String x:Key="LodBias">Textur-LOD-Bias</sys:String>
   <sys:String x:Key="MsaaSamples">MSAA-Samples</sys:String>
   <sys:String x:Key="MsaaForce">MSAA erzwingen, auch wenn das Spiel keins nutzt (experimentell)</sys:String>
