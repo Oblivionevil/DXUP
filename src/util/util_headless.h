@@ -15,11 +15,15 @@
 // - DXGI swap chains stay windowed (full screen is only pretended) and do
 //   not report occlusion (dxgi_interfaces.h); a cursor clip on the
 //   process's window is let go at each Present.
+// - The game's modules find its window in the foreground when they ask, and
+//   do not move the user's cursor (answerForeground).
 // Everything stays in this process: thread hooks without a module, no
 // hooks in other programs. Not for anti-cheat protected games.
 
 #include <windows.h>
+#include <tlhelp32.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -232,6 +236,83 @@ namespace dxup::headless {
       return;
     installForThread(GetCurrentThreadId());
     startWatcher();
+  }
+
+  // What a game's modules ask Windows about the foreground, answered as if
+  // its window had it: some draw a frame a second or none without. What such
+  // a game then does to the user's cursor and foreground is left out.
+  inline std::atomic<HWND>& answeredWindow() {
+    static std::atomic<HWND> window{nullptr};
+    return window;
+  }
+  inline HWND WINAPI answeredForeground() { return answeredWindow().load(std::memory_order_relaxed); }
+  inline BOOL WINAPI ignoredCursorPos(int, int) { return TRUE; }
+  inline BOOL WINAPI ignoredClip(const RECT*) { return TRUE; }
+  inline BOOL WINAPI ignoredForeground(HWND) { return TRUE; }
+
+  // The import tables of the modules beside the program (not Windows' and
+  // not DXUP's), at the first present and a few later ones: games load
+  // modules later, and the search takes 12 ms.
+  // Once dxup_headless_inactive.txt is next to DXUP's DLLs, no window has
+  // it: a game that slows down then can be looked at frame by frame.
+  inline void answerForeground(HWND window, uint64_t present) {
+    if (!window || (present & 63) != 1)
+      return;
+    static bool inactive = false;
+    if (inactive || dxupSiblingExists("dxup_headless_inactive.txt")) {
+      inactive = true;
+      answeredWindow().store(nullptr, std::memory_order_relaxed);
+      return;
+    }
+    if (present != 1 && present != 65 && present != 513 && present != 2049)
+      return;
+    HWND root = GetAncestor(window, GA_ROOT);
+    answeredWindow().store(root ? root : window, std::memory_order_relaxed);
+    wchar_t folder[MAX_PATH] = {}, own[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, folder, MAX_PATH);
+    if (wchar_t* slash = wcsrchr(folder, L'\\'))
+      slash[1] = 0;
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      reinterpret_cast<LPCWSTR>(&answeredForeground), &self);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    const struct { const char* name; void* with; } answers[] = {
+      { "GetForegroundWindow", reinterpret_cast<void*>(&answeredForeground) },
+      { "GetActiveWindow", reinterpret_cast<void*>(&answeredForeground) },
+      { "GetFocus", reinterpret_cast<void*>(&answeredForeground) },
+      { "SetForegroundWindow", reinterpret_cast<void*>(&ignoredForeground) },
+      { "SetCursorPos", reinterpret_cast<void*>(&ignoredCursorPos) },
+      { "ClipCursor", reinterpret_cast<void*>(&ignoredClip) },
+    };
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+      return;
+    MODULEENTRY32W entry = { sizeof(entry) };
+    for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry)) {
+      GetModuleFileNameW(entry.hModule, own, MAX_PATH);
+      if (entry.hModule == self || _wcsnicmp(own, folder, wcslen(folder)) != 0)
+        continue;
+      const auto* base = reinterpret_cast<const uint8_t*>(entry.hModule);
+      const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+      const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+      const auto& directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+      if (!directory.VirtualAddress || !directory.Size)
+        continue;
+      for (const auto* import = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + directory.VirtualAddress); import->Name; import++) {
+        for (auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(const_cast<uint8_t*>(base) + import->FirstThunk); thunk->u1.Function; thunk++) {
+          for (const auto& answer : answers) {
+            if (reinterpret_cast<void*>(thunk->u1.Function) != reinterpret_cast<void*>(GetProcAddress(user32, answer.name)))
+              continue;
+            DWORD protection = 0;
+            if (VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &protection)) {
+              thunk->u1.Function = reinterpret_cast<uintptr_t>(answer.with);
+              VirtualProtect(&thunk->u1.Function, sizeof(void*), protection, &protection);
+            }
+          }
+        }
+      }
+    }
+    CloseHandle(snapshot);
   }
 
   // A cursor clip on this process's window (games confine the cursor to

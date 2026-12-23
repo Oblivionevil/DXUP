@@ -12,6 +12,17 @@
 namespace dxup::d3d9 {
 
   namespace {
+    // A 32-bit process of 2 GB (not large address aware).
+    bool shortAddressSpace() {
+      static const bool is = [] {
+        MEMORYSTATUSEX status = { sizeof(status) };
+        return sizeof(void*) == 4 && GlobalMemoryStatusEx(&status) && status.ullTotalVirtual < (3ull << 30);
+      }();
+      return is;
+    }
+  }
+
+  namespace {
     // Locks the device for applications that create it multithreaded.
     class DeviceLock {
     public:
@@ -966,9 +977,12 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *buffer = nullptr;
       DeviceLock lock(this);
-      // Managed vertex buffers in a 32-bit process: the copy goes once on the GPU.
+      // Managed vertex buffers in a process of 2 GB: the copy goes once on
+      // the GPU. With more it stays, as in Direct3D 9: some games go on
+      // reading what a lock gave them after the unlock (Crysis: the terrain
+      // vertices' surface types, wrong ones crash it).
       auto core = std::make_unique<legacy::Buffer>(m_core.get(), length, false, (usage & D3DUSAGE_DYNAMIC) != 0,
-                                                   sizeof(void*) == 4 && pool == D3DPOOL_MANAGED);
+                                                   shortAddressSpace() && pool == D3DPOOL_MANAGED);
       if (!core->valid())
         return D3DERR_OUTOFVIDEOMEMORY;
       D3DVERTEXBUFFER_DESC desc = { D3DFMT_VERTEXDATA, D3DRTYPE_VERTEXBUFFER, usage, pool, length, fvf };

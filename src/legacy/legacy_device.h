@@ -9,6 +9,7 @@
 #include <atomic>
 #include "d3d9_shader.h"
 #include "legacy_direct.h"
+#include "legacy_memory.h"
 #include "../util/util_types.h"
 
 #include <windows.h>
@@ -127,6 +128,10 @@ namespace dxup::legacy {
     ID3D11ShaderResourceView* srv() const { return m_srv.get(); }
     ID3D11ShaderResourceView* srv(bool srgb);
     ID3D11ShaderResourceView* srgbSrv() const { return m_srvSrgb.get(); }   // made by srv(true)
+    // The most detailed level shaders see (SetLOD): games that load the
+    // small levels first name what is still empty.
+    void setLod(uint32_t lod);
+    uint32_t lod() const { return m_lod; }
     // A view of a copy of the texture as it is now: shaders reading a
     // texture they also draw into (null when no copy can be made).
     ID3D11ShaderResourceView* copySrv(bool srgb);
@@ -144,13 +149,13 @@ namespace dxup::legacy {
     // GPU contents changed (rendered to): locks read them back first.
     void markGpuWritten();
     // The application's copy of a subresource (empty when never locked).
-    const std::vector<uint8_t>& levelData(uint32_t subresource) const { return m_levels[subresource].data; }
+    const CopyBytes& levelData(uint32_t subresource) const { return m_levels[subresource].data; }
     // Application writes or mipmaps wait for the next draw.
     bool pending() const { return m_anyDirty || m_mipsDirty; }
 
   private:
     struct Level {
-      std::vector<uint8_t> data;   // application format
+      CopyBytes data;              // application format
       Box  changed = {};           // written since the last upload (with dirty): what upload sends
       Box  lockedBox = {};         // the open writing lock's box
       bool lockDirtyRegion = false;   // the open lock adds to Direct3D 9's dirty region
@@ -190,12 +195,15 @@ namespace dxup::legacy {
     bool                   m_mipsDirty = false;
     bool                   m_shadow = false;
     uint8_t                m_kind = 1;      // type() with a view: 1 2D, 2 cube, 3 volume
+    uint8_t                m_lod = 0;
     TextureDesc            m_desc;
     bool                   m_valid = false;
     DXGI_FORMAT            m_dxgiFormat = DXGI_FORMAT_UNKNOWN;   // views
     bool                   m_convert = false;
     Ref<ID3D11Texture2D>   m_texture;
     Ref<ID3D11Texture3D>   m_volume;
+    std::unique_ptr<Ref<ID3D11ShaderResourceView>[]> m_lodViews;   // from level 1, 2, ... on; then the sRGB ones
+    ID3D11ShaderResourceView* makeSrv(bool srgb, uint32_t lod, Ref<ID3D11ShaderResourceView>& view);
     Ref<ID3D11Texture2D>   m_resolved;      // multisampled targets read back
     std::unique_ptr<Texture> m_copy;        // copySrv
     bool                   m_copyFailed = false;
@@ -222,8 +230,8 @@ namespace dxup::legacy {
     // reads through the device's rings instead of updating GPU memory.
     // dropCopy: the application's copy goes once all of it is uploaded and
     // comes back from the GPU when data() is asked for again (then it
-    // stays): managed vertex buffers in 32-bit processes, as textures
-    // (TextureDesc::dropCopies).
+    // stays): managed vertex buffers in 32-bit processes of 2 GB, as
+    // textures (TextureDesc::dropCopies).
     Buffer(Device* device, uint32_t size, bool index, bool dynamic = false, bool dropCopy = false);
     bool dynamic() const { return m_dynamic; }
     // Its copy goes once uploaded (see dropCopy).
@@ -266,10 +274,10 @@ namespace dxup::legacy {
     // application writes new memory while draws recorded before read the
     // old. A spare is memory of the buffer's size the worker gave back
     // (empty when there is none; any thread).
-    std::vector<uint8_t> takeSpare();
+    CopyBytes takeSpare();
     // On the worker: data becomes the buffer's memory, all of it written;
     // the old memory a spare.
-    void replaceData(std::vector<uint8_t>&& data);
+    void replaceData(CopyBytes&& data);
   private:
     // What draws read, together at the start: a bound buffer's first touch
     // in a draw is a cache miss, the rest should not be.
@@ -281,7 +289,7 @@ namespace dxup::legacy {
     bool               m_dropped = false;    // m_data released after the upload
     bool               m_declaredDynamic = false;
     uint32_t           m_drawsSinceWrite = 0;
-    std::vector<uint8_t> m_data;
+    CopyBytes          m_data;
     RingCopy           m_ringCopy;
     Device*            m_device;
     bool               m_dropCopy = false;
@@ -299,7 +307,7 @@ namespace dxup::legacy {
     std::vector<std::pair<uint32_t, uint32_t>> m_clean;  // sorted, disjoint [begin, end)
     std::vector<std::pair<uint32_t, uint32_t>> m_scratch;
     std::mutex m_spareMutex;
-    std::vector<std::vector<uint8_t>> m_spares;
+    std::vector<CopyBytes> m_spares;
   };
 
   // A vertex declaration (Direct3D 9) or flexible vertex format.
@@ -407,6 +415,8 @@ namespace dxup::legacy {
                                      ID3D11ShaderResourceView** view);
     // A texture has writes for the GPU: draws flush their textures.
     void noteTexturePending() { m_texturesPending = true; }
+    // Its most detailed level changed.
+    void noteTextureLod(const Texture* texture);
     // A bound texture's colour key turned on or off (stage constants).
     void markPixelConstantsDirty() { m_pixelConstantsDirty = true; }
     // Vertex shaders have drawn with the fixed-function pixel stage, which
@@ -821,7 +831,9 @@ namespace dxup::legacy {
     Buffer*      m_indices = nullptr;
     bool         m_index32 = false;
     VertexDecl*  m_decl = nullptr;
-    Shader*      m_vertexShader = nullptr;
+    Shader*      m_vertexShader = nullptr;      // that draws use: null with pre-transformed vertices
+    Shader*      m_setVertexShader = nullptr;   // that is set
+    void chooseVertexShader();
     Shader*      m_pixelShader = nullptr;
     struct ConstantStore {
       float    f[256][4];
@@ -911,12 +923,18 @@ namespace dxup::legacy {
     // constants (checked every 64 presents, once per file).
     bool m_trace9 = false, m_trace9Done = false;
     uint32_t m_trace9Draw = 0;
+    uint64_t m_copyMemoryTrimmed = 0;  // GetTickCount64
     uint64_t m_trace9LastCheck = 0;   // GetTickCount64
     int32_t m_trace9X = -1, m_trace9Y = -1;   // probe pixel of target 0 after each draw
     Ref<ID3D11Texture2D> m_trace9Staging;
     DXGI_FORMAT m_trace9Format = DXGI_FORMAT_UNKNOWN;
     void traceDraw9(const DrawArgs& a);
     void traceProbe9();
+    void traceContents9(uint32_t sampler, Texture* texture);
+    void dumpTarget9(Texture* target, const char* name);
+    std::vector<uint64_t> m_trace9Dumps;
+    Texture* m_trace9ProbeTarget = nullptr;
+    uint64_t m_trace9ProbeValue = 0;
     bool m_trace9DepthDone = false;
     void traceDepthMean9();
     // The bound depth buffer copied to m_trace9DepthStaging and mapped (the

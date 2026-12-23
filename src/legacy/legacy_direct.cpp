@@ -3583,6 +3583,8 @@ namespace dxup::legacy {
         }
         // Headless: a cursor clip on the window (off the desktop) is let go.
         headless::releaseCursorClip(m_window);
+        if (headless::enabled())
+          headless::answerForeground(m_window, m_presents);
         if (fpsShown())
           m_fpsOverlay.count();
         // With dxup_trace_go.txt next to the DLL (looked for every two

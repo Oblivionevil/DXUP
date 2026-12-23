@@ -1472,6 +1472,87 @@ VO main(float2 p : POSITION, float4 offset : TEXCOORD1, float4 c : COLOR0) {
     return true;
   }
 
+  // Pre-transformed vertices with a vertex shader set: Direct3D 9 skips it
+  // (Crysis draws its fog and glow so). A shader that turns everything
+  // upside down and colors it, over quads with such vertices from a
+  // declaration and from a vertex format, with pixel shaders of model 2 and
+  // 3 and without one, between quads the shader does draw.
+  bool scenePretransformedShader(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const char* vs2Source = R"(
+struct VO { float4 p : POSITION; float4 c : COLOR0; float2 t : TEXCOORD0; float3 u : TEXCOORD1; };
+VO main(float4 p : POSITION, float2 t : TEXCOORD0, float3 u : TEXCOORD1) {
+  VO o; o.p = float4(p.x / 32 - 1, p.y / 24 - 1, 0.5, 1); o.c = float4(1, 0.5, 0, 1); o.t = 1 - t; o.u = u.zyx; return o; })";
+    const char* ps2Source = "float4 main(float2 t : TEXCOORD0, float3 u : TEXCOORD1) : COLOR { return float4(t.x, t.y * u.y, u.z, 1); }";
+    IDirect3DVertexShader9* vs[2] = {};
+    IDirect3DPixelShader9* ps[2] = {};
+    for (int model = 0; model < 2; model++) {
+      const auto vsCode = compile(vs2Source, model ? "vs_3_0" : "vs_2_0");
+      const auto psCode = compile(ps2Source, model ? "ps_3_0" : "ps_2_0");
+      if (vsCode.empty() || psCode.empty() || FAILED(d->CreateVertexShader(vsCode.data(), &vs[model]))
+       || FAILED(d->CreatePixelShader(psCode.data(), &ps[model])))
+        return false;
+    }
+    const D3DVERTEXELEMENT9 elements[] = {
+      { 0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITIONT, 0 },
+      { 0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+      { 0, 24, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1 }, D3DDECL_END(),
+    };
+    D3DVERTEXELEMENT9 untransformed[4];
+    std::copy(std::begin(elements), std::end(elements), untransformed);
+    untransformed[0].Usage = D3DDECLUSAGE_POSITION;
+    IDirect3DVertexDeclaration9* decl = nullptr;
+    IDirect3DVertexDeclaration9* shaderDecl = nullptr;
+    if (FAILED(d->CreateVertexDeclaration(elements, &decl)) || FAILED(d->CreateVertexDeclaration(untransformed, &shaderDecl)))
+      return false;
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ZENABLE, FALSE);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    struct Vertex { float x, y, z, w, t[2], u[3]; };
+    // Cells of 16 x 16 pixels, slanted so that a turned one shows.
+    auto quad = [&](int cell) {
+      const float x = float(cell % 4 * 16) - 0.5f, y = float(cell / 4 * 16) - 0.5f;
+      const Vertex v[4] = {
+        { x + 1, y + 1, 0.5f, 1.0f, { 0, 0 }, { 0.2f, 0.9f, 0.1f } }, { x + 15, y + 1, 0.5f, 1.0f, { 1, 0 }, { 0.2f, 0.9f, 0.4f } },
+        { x + 1, y + 7, 0.5f, 1.0f, { 0, 1 }, { 0.2f, 0.9f, 0.7f } }, { x + 15, y + 15, 0.5f, 1.0f, { 1, 1 }, { 0.2f, 0.9f, 1.0f } },
+      };
+      d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vertex));
+    };
+    int cell = 0;
+    for (int model = 0; model < 2; model++) {
+      d->SetVertexShader(vs[model]);
+      d->SetPixelShader(ps[model]);
+      d->SetVertexDeclaration(decl);
+      quad(cell++);
+      // The shader draws again once the declaration changes, and is left out
+      // when it is set after it.
+      d->SetVertexDeclaration(shaderDecl);
+      quad(cell++);
+      d->SetVertexShader(nullptr);
+      d->SetVertexDeclaration(decl);
+      d->SetVertexShader(vs[model]);
+      quad(cell++);
+      d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX2 | D3DFVF_TEXCOORDSIZE2(0) | D3DFVF_TEXCOORDSIZE3(1));
+      quad(cell++);
+    }
+    // Without a pixel shader: the vertex color stage's default, white.
+    d->SetPixelShader(nullptr);
+    d->SetVertexShader(vs[0]);
+    d->SetVertexDeclaration(decl);
+    quad(cell++);
+    IDirect3DVertexShader9* set = nullptr;
+    d->GetVertexShader(&set);
+    const bool same = set == vs[0];
+    if (set) set->Release();
+    d->SetVertexShader(nullptr);
+    decl->Release(); shaderDecl->Release();
+    for (int model = 0; model < 2; model++) {
+      vs[model]->Release();
+      ps[model]->Release();
+    }
+    return same;
+  }
+
   bool sceneSm3Loops(IDirect3DDevice9* d) {
     d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
     const char* vsSource = R"(
@@ -1569,6 +1650,83 @@ float4 main(float2 t : TEXCOORD0, float4 n : NORMAL, float face : VFACE) : COLOR
     d->SetTexture(0, nullptr);
     d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     texture->Release();
+    return true;
+  }
+
+  // SetLOD: the most detailed level of a managed texture that is drawn with
+  // (Crysis fills the small levels first and names the empty ones), together
+  // with D3DSAMP_MAXMIPLEVEL and without a mip filter, changed while the
+  // texture is bound. Textures of the default pool ignore it. Each level has
+  // one color, each case a square; the last ones show what the calls return.
+  bool sceneTextureLod(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const DWORD colors[6] = { 0xffff4040u, 0xff40ff40u, 0xff4040ffu, 0xffffff40u, 0xffff40ffu, 0xff40ffffu };
+    IDirect3DTexture9* textures[3] = {};   // managed, system memory, default pool
+    const D3DPOOL pools[3] = { D3DPOOL_MANAGED, D3DPOOL_SYSTEMMEM, D3DPOOL_DEFAULT };
+    for (int i = 0; i < 3; i++) {
+      if (FAILED(d->CreateTexture(32, 32, 0, 0, D3DFMT_A8R8G8B8, pools[i], &textures[i], nullptr)))
+        return false;
+      for (UINT level = 0; level < 6 && i < 2; level++) {
+        D3DLOCKED_RECT rect;
+        textures[i]->LockRect(level, &rect, nullptr, 0);
+        for (UINT y = 0; y < 32u >> level; y++)
+          for (UINT x = 0; x < 32u >> level; x++)
+            reinterpret_cast<DWORD*>(static_cast<BYTE*>(rect.pBits) + y * rect.Pitch)[x] = colors[level];
+        textures[i]->UnlockRect(level);
+      }
+    }
+    d->UpdateTexture(textures[1], textures[2]);
+    int cell = 0;
+    // Texels a pixel in each direction: 1 << minify.
+    auto square = [&](int minify) {
+      const float x = float(cell % 8 * 8) - 0.5f, y = float(cell / 8 * 8) - 0.5f, uv = float(8 << minify) / 32.0f;
+      cell++;
+      const struct { float x, y, z, rhw, u, v; } quad[4] = {
+        { x, y, 0.5f, 1.0f, 0.0f, 0.0f }, { x + 8.0f, y, 0.5f, 1.0f, uv, 0.0f },
+        { x, y + 8.0f, 0.5f, 1.0f, 0.0f, uv }, { x + 8.0f, y + 8.0f, 0.5f, 1.0f, uv, uv },
+      };
+      d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+    };
+    auto show = [&](DWORD value) {
+      const D3DRECT rect = { cell % 8 * 8, cell / 8 * 8, cell % 8 * 8 + 8, cell / 8 * 8 + 8 };
+      cell++;
+      d->Clear(1, &rect, D3DCLEAR_TARGET, 0xff000000u | value * 0x101010u, 1.0f, 0);
+    };
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    d->SetTexture(0, textures[0]);
+    for (const DWORD mip : { DWORD(D3DTEXF_LINEAR), DWORD(D3DTEXF_NONE) }) {
+      d->SetSamplerState(0, D3DSAMP_MIPFILTER, mip);
+      for (const DWORD lod : { 0u, 1u, 3u, 9u }) {
+        textures[0]->SetLOD(lod);
+        for (const DWORD maxLevel : { 0u, 2u }) {
+          d->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, maxLevel);
+          square(0);
+          square(2);
+        }
+      }
+    }
+    d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
+    d->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
+    show(textures[0]->SetLOD(1));   // 5: the last level
+    show(textures[0]->GetLOD());
+    square(0);
+    show(textures[2]->SetLOD(3));
+    show(textures[2]->GetLOD());
+    d->SetTexture(0, textures[2]);
+    square(0);
+    // Back to all levels.
+    textures[0]->SetLOD(0);
+    d->SetTexture(0, textures[0]);
+    square(0);
+    square(1);
+    d->SetTexture(0, nullptr);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    for (IDirect3DTexture9* texture : textures)
+      texture->Release();
     return true;
   }
 
@@ -4117,9 +4275,11 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "ffp_shadow", sceneFfpShadow },
     { "state_block", sceneStateBlock },
     { "sm3_loops", sceneSm3Loops },
+    { "pretransformed_shader", scenePretransformedShader },
     { "ps_1_4", scenePs14 },
     { "mip_filter", sceneMipFilter, 6 },
     { "sampler_filters", sceneSamplerFilters, 6 },
+    { "texture_lod", sceneTextureLod },
     { "autogen_target", sceneAutogenTarget },
     { "autogen_redraw", sceneAutogenRedraw },
     { "partial_locks", scenePartialLocks },
@@ -5186,6 +5346,69 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
   // A device on the D3D12 backend itself (d3d9.backend = d3d12only has no way
   // back): 1 none, 3 a query that does not finish without a Present, 4 a
   // failed Present.
+  bool sameBytes(const uint8_t* memory, const uint8_t* expected, size_t size) {
+    __try {
+      return std::memcmp(memory, expected, size) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+    }
+  }
+
+  // Reads what a lock of a managed vertex buffer gave after its unlock and
+  // after draws from it: against the rules, but Direct3D 9 keeps the memory
+  // where it is, and Crysis does so (its terrain's surface types; other
+  // bytes there crash it). 0: what was written, 1: something else.
+  int unlockedReadChild(const Runtime& dxup) {
+    IDirect3D9* d3d = dxup.create(D3D_SDK_VERSION);
+    HWND window = createWindow();
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = kWidth;
+    pp.BackBufferHeight = kHeight;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.hDeviceWindow = window;
+    IDirect3DDevice9* device = nullptr;
+    if (!d3d || FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device)))
+      return 2;
+    constexpr UINT kVertices = 12288, kSize = kVertices * sizeof(TLVertex);   // 240 KB
+    std::vector<TLVertex> vertices(kVertices);
+    for (UINT i = 0; i < kVertices; i++)
+      vertices[i] = { float(i % 64), float(i / 64 % 48), 0.5f, 1.0f, 0xff000000u | i * 2654435u };
+    IDirect3DVertexBuffer9* buffers[4] = {};
+    void* memory[4] = {};
+    int wrong = 0;
+    for (int i = 0; i < 4 && !wrong; i++) {
+      if (FAILED(device->CreateVertexBuffer(kSize, D3DUSAGE_WRITEONLY, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &buffers[i], nullptr))
+       || FAILED(buffers[i]->Lock(0, 0, &memory[i], 0)))
+        return 2;
+      std::memcpy(memory[i], vertices.data(), kSize);
+      buffers[i]->Unlock();
+    }
+    std::vector<std::vector<uint8_t>> others;
+    for (int frame = 0; frame < 6; frame++) {
+      device->BeginScene();
+      device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+      for (auto* buffer : buffers) {
+        device->SetStreamSource(0, buffer, 0, sizeof(TLVertex));
+        device->DrawPrimitive(D3DPT_TRIANGLELIST, 0, kVertices / 3);
+      }
+      device->EndScene();
+      device->Present(nullptr, nullptr, nullptr, nullptr);
+      // Memory that was let go gets other contents.
+      for (int i = 0; i < 4; i++)
+        others.emplace_back(kSize, uint8_t(0xcd));
+      for (void* bytes : memory)
+        wrong += !sameBytes(static_cast<const uint8_t*>(bytes), reinterpret_cast<const uint8_t*>(vertices.data()), kSize);
+    }
+    for (auto* buffer : buffers)
+      buffer->Release();
+    device->Release();
+    d3d->Release();
+    DestroyWindow(window);
+    return wrong ? 1 : 0;
+  }
+
   int directChild(const Runtime& dxup) {
     IDirect3D9* d3d = dxup.create(D3D_SDK_VERSION);
     HWND window = createWindow();
@@ -5973,9 +6196,11 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     return 0;
   }
 
-  int runSelf(const char* arguments, DWORD timeout = 60000) {
+  int runSelf(const char* arguments, DWORD timeout = 60000, const wchar_t* other = nullptr) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (other)
+      wcscpy_s(exe, other);
     std::wstring command = L"\"" + std::wstring(exe) + L"\" ";
     for (const char* c = arguments; *c; c++)
       command += wchar_t(*c);
@@ -6033,7 +6258,7 @@ int main(int argc, char** argv) {
   int benchFrames = 0, benchDraws = 0;
   const char* benchShadersPath = nullptr;
   size_t benchShadersLimit = 0;
-  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false;
+  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
   UINT presentBack[2] = {}, presentDump = 0;
@@ -6045,6 +6270,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--memory") == 0) memory = true;
     else if (std::strcmp(argv[i], "--forced-msaa-child") == 0) childForcedMsaa = true;
     else if (std::strcmp(argv[i], "--direct-child") == 0) childDirect = true;
+    else if (std::strcmp(argv[i], "--unlocked-read-child") == 0) childUnlockedRead = true;
     else if (std::strcmp(argv[i], "--raised-msaa-child") == 0) childRaisedMsaa = true;
     else if (std::strcmp(argv[i], "--sgssaa-child") == 0) childSgssaa = true;
     else if (std::strcmp(argv[i], "--glitch-child") == 0) childGlitch = true;
@@ -6128,6 +6354,8 @@ int main(int argc, char** argv) {
     return droppedChild(dxup);
   if (childDirect)
     return directChild(dxup);
+  if (childUnlockedRead)
+    return unlockedReadChild(dxup);
   if (childRaisedMsaa) {
     const int pixels = raisedMsaaPixels(dxup);
     return pixels < 0 ? 255 : (std::min)(pixels, 254);
@@ -6316,6 +6544,36 @@ int main(int argc, char** argv) {
     }
     return code;
   };
+  // As a large address aware program: a copy of this one with the flag set
+  // (DXUP saves memory in a process of 2 GB).
+  auto runLarge = [&](const char* arguments, DWORD timeout = 60000) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring copy = dir + L"d3d9_test_app_large.exe";
+    int code = -1;
+    if (CopyFileW(self, copy.c_str(), FALSE)) {
+      if (FILE* f = _wfopen(copy.c_str(), L"r+b")) {
+        LONG header = 0;
+        WORD flags = 0;
+        std::fseek(f, 60, SEEK_SET);
+        std::fread(&header, sizeof(header), 1, f);
+        std::fseek(f, header + 22, SEEK_SET);   // IMAGE_FILE_HEADER::Characteristics
+        std::fread(&flags, sizeof(flags), 1, f);
+        flags |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
+        std::fseek(f, header + 22, SEEK_SET);
+        std::fwrite(&flags, sizeof(flags), 1, f);
+        std::fclose(f);
+        code = runSelf(arguments, timeout, copy.c_str());
+      }
+      DeleteFileW(copy.c_str());
+    }
+    return code;
+  };
+  if (!filter || std::strstr("unlocked_read", filter)) {
+    const int code = runLarge("--unlocked-read-child");
+    std::printf("%s %-20s code %d\n", code == 0 ? "ok  " : "FAIL", "unlocked_read", code);
+    code == 0 ? passed++ : failed++;
+  }
   // Direct3D 9 on the D3D12 backend itself (d3d9.backend, children with
   // dxup.conf). A device that falls back to DXUP's d3d11.dll fails here.
   if ((!filter || std::strstr("direct_backend", filter)) && !backendChoice[0]) {

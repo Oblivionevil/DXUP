@@ -1,4 +1,5 @@
 #include "legacy_device.h"
+#include "../util/util_headless.h"
 #include "legacy_formats.h"
 
 #include "../util/util_types.h"
@@ -428,25 +429,49 @@ namespace dxup::legacy {
   }
 
   ID3D11ShaderResourceView* Texture::srv(bool srgb) {
-    Ref<ID3D11ShaderResourceView>& view = srgb && m_srgbFormat != DXGI_FORMAT_UNKNOWN ? m_srvSrgb : m_srv;
+    srgb = srgb && m_srgbFormat != DXGI_FORMAT_UNKNOWN;
+    if (m_lod) {
+      // (Each kept: the device tells views apart by their address.)
+      if (!m_lodViews)
+        m_lodViews = std::make_unique<Ref<ID3D11ShaderResourceView>[]>(size_t(m_desc.levels) * 2);
+      return makeSrv(srgb, m_lod, m_lodViews[m_lod + (srgb ? m_desc.levels : 0u)]);
+    }
+    return makeSrv(srgb, 0, srgb ? m_srvSrgb : m_srv);
+  }
+
+  ID3D11ShaderResourceView* Texture::makeSrv(bool srgb, uint32_t lod, Ref<ID3D11ShaderResourceView>& view) {
     if (view || !d3dResource() || m_desc.samples > 1)
       return view.get();
     if (formatInfo(m_desc.format).depth && !m_desc.sampledDepth)
       return nullptr;
     D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = &view == &m_srvSrgb ? m_srgbFormat : m_dxgiFormat;
+    sd.Format = srgb ? m_srgbFormat : m_dxgiFormat;
     if (m_desc.volume) {
       sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
-      sd.Texture3D.MipLevels = m_desc.levels;
+      sd.Texture3D = { lod, m_desc.levels - lod };
     } else if (m_desc.cube) {
       sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-      sd.TextureCube.MipLevels = m_desc.levels;
+      sd.TextureCube = { lod, m_desc.levels - lod };
     } else {
       sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      sd.Texture2D.MipLevels = m_desc.levels;
+      sd.Texture2D = { lod, m_desc.levels - lod };
     }
     m_device->createShaderResourceView(d3dResource(), &sd, shaderComponentMapping(m_desc.format), view.put());
     return view.get();
+  }
+
+  void Texture::setLod(uint32_t lod) {
+    lod = (std::min)(lod, m_desc.levels - 1);
+    if (lod == m_lod)
+      return;
+    m_lod = uint8_t(lod);
+    m_device->noteTextureLod(this);
+  }
+
+  void Device::noteTextureLod(const Texture* texture) {
+    for (uint32_t sampler = 0; sampler < kSamplerCount; sampler++)
+      if (m_textures[sampler] == texture)
+        m_textureDirtyMask |= 1u << sampler;
   }
 
   ID3D11ShaderResourceView* Texture::copySrv(bool srgb) {
@@ -819,7 +844,7 @@ namespace dxup::legacy {
     if (!m_convert && !keyed && m_desc.format != FormatX1R5G5B5) {
       write(subresource, box, src, srcPitch, srcSlice);
       if (canDropCopy(subresource)) {
-        std::vector<uint8_t>().swap(level.data);
+        CopyBytes().swap(level.data);
         level.dropped = true;
       }
       return;
@@ -1036,16 +1061,16 @@ namespace dxup::legacy {
 
   Buffer::~Buffer() = default;
 
-  std::vector<uint8_t> Buffer::takeSpare() {
+  CopyBytes Buffer::takeSpare() {
     std::lock_guard<std::mutex> lock(m_spareMutex);
     if (m_spares.empty())
       return {};
-    std::vector<uint8_t> spare = std::move(m_spares.back());
+    CopyBytes spare = std::move(m_spares.back());
     m_spares.pop_back();
     return spare;
   }
 
-  void Buffer::replaceData(std::vector<uint8_t>&& data) {
+  void Buffer::replaceData(CopyBytes&& data) {
     m_data.swap(data);
     invalidate(0, 0);
     std::lock_guard<std::mutex> lock(m_spareMutex);
@@ -1190,7 +1215,7 @@ namespace dxup::legacy {
     noteClean();
     // All of it on the GPU, and not rewritten between draws: the copy goes.
     if (m_dropCopy && !m_keptCopy && !m_dynamic && uploaded()) {
-      std::vector<uint8_t>().swap(m_data);
+      CopyBytes().swap(m_data);
       m_dropped = true;
     }
   }
@@ -1242,7 +1267,7 @@ namespace dxup::legacy {
     if (!read) {
       // Not read: the contents stay on the GPU only, asked for again next
       // time (a copy of zeros would be uploaded over them).
-      std::vector<uint8_t>().swap(m_data);
+      CopyBytes().swap(m_data);
       logMessage(LogLevel::Error, "d3d9: vertex buffer %p (%u bytes): its contents could not be read back from the GPU",
         static_cast<void*>(this), m_size);
       return false;
@@ -2488,7 +2513,7 @@ namespace dxup::legacy {
     m_indices = nullptr;
     m_index32 = false;
     m_decl = nullptr;
-    m_vertexShader = m_pixelShader = nullptr;
+    m_setVertexShader = m_vertexShader = m_pixelShader = nullptr;
     m_vsVariant = m_psVariant = nullptr;
     std::memset(m_constants, 0, sizeof(m_constants));
     m_constants[0].limits[0] = m_constants[1].limits[0] = 255;
@@ -2887,6 +2912,15 @@ namespace dxup::legacy {
   // ---- Shaders and streams ----
 
   void Device::setVertexShader(Shader* shader) {
+    m_setVertexShader = shader;
+    chooseVertexShader();
+  }
+
+  // Pre-transformed vertices (POSITIONT) skip the vertex shader that is set,
+  // as in Direct3D 9: Crysis draws its fog and glow that way with a shader
+  // meant for others set, which turned both upside down.
+  void Device::chooseVertexShader() {
+    Shader* shader = (m_ffpFvf & FvfPositionMask) == FvfXyzRhw ? nullptr : m_setVertexShader;
     if (m_vertexShader == shader)
       return;
     // The fixed-function pixel stage's fog takes the vertex mode without a
@@ -3030,6 +3064,7 @@ namespace dxup::legacy {
         m_pixelConstantsDirty = true;
       m_ffpFvf = ffpFvf;
       m_vertexConstantsDirty = true;
+      chooseVertexShader();
     }
     m_decl = decl;
     m_dirty |= DirtyLayout | DirtyShaders;
@@ -3300,7 +3335,9 @@ namespace dxup::legacy {
     // samplers with NaN or one out of range.
     const float bias = asFloat(ss[SampMipMapLodBias]);
     desc.MipLODBias = bias == bias ? (std::max)(-16.0f, (std::min)(bias, 15.99f)) : 0.0f;
-    desc.MinLOD = float(ss[SampMaxMipLevel]);
+    // Counts from the texture's most detailed level (SetLOD); without a mip
+    // filter it does nothing (as Windows' on AMD).
+    desc.MinLOD = mip == 0 ? 0.0f : float(ss[SampMaxMipLevel]);
     desc.MaxLOD = mip == 0 || bias != bias ? desc.MinLOD : D3D11_FLOAT32_MAX;
     // Shadow maps: 1 where the reference is not farther than the depth.
     desc.ComparisonFunc = compare ? D3D11_COMPARISON_LESS_EQUAL : D3D11_COMPARISON_NEVER;
@@ -3359,7 +3396,8 @@ namespace dxup::legacy {
     if (vs) {
       for (const auto& in : vs->info.inputs) {
         const VertexElement* e = find(in.usage, in.usageIndex);
-        // Pre-transformed positions feed position inputs too.
+        // (Elements after the first of pre-transformed positions, which
+        // skip the shader.)
         if (!e && in.usage == UsePosition)
           e = find(UsePositionT, in.usageIndex);
         add(semanticName9(in.usage), in.usageIndex, e, DXGI_FORMAT_R32G32B32A32_FLOAT, kDefaultZeroOffset);
@@ -4127,6 +4165,78 @@ namespace dxup::legacy {
     m_context->Unmap(m_trace9Staging.get(), 0);
     logMessage(LogLevel::Warn, "trace9   probe %08x %08x (target %ux%u format %u)", words[0], words[1], target->width(sub),
       target->height(sub), uint32_t(target->desc().format));
+    // The draw changed the pixel: what its textures hold.
+    const uint64_t value = uint64_t(words[1]) << 32 | words[0];
+    if (m_trace9ProbeTarget == target && m_trace9ProbeValue != value)
+      for (uint32_t sampler = 0; sampler < kSamplerCount; sampler++)
+        if (m_textures[sampler])
+          traceContents9(sampler, m_textures[sampler]);
+    m_trace9ProbeTarget = target;
+    m_trace9ProbeValue = value;
+  }
+
+  // A target as raw texels: dxup_trace9_<draw><name>_<width>x<height>_<DXGI
+  // format>.raw next to the DLL (tracing only).
+  void Device::dumpTarget9(Texture* target, const char* name) {
+    if (!target || !target->resource() || target->desc().samples > 1)
+      return;
+    D3D11_TEXTURE2D_DESC td;
+    target->resource()->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = td.MiscFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Ref<ID3D11Texture2D> staging;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, staging.put())))
+      return;
+    m_context->CopyResource(staging.get(), target->resource());
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(m_context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)))
+      return;
+    char file[96];
+    snprintf(file, sizeof(file), "dxup_trace9_%u%s_%ux%u_%u.raw", m_trace9Draw, name, td.Width, td.Height, unsigned(td.Format));
+    if (FILE* f = dxupOpenSibling(file, "wb")) {
+      for (uint32_t row = 0; row < td.Height; row++)
+        fwrite(static_cast<const uint8_t*>(mapped.pData) + size_t(row) * mapped.RowPitch, 1, target->pitch(0), f);
+      fclose(f);
+    }
+    m_context->Unmap(staging.get(), 0);
+  }
+
+  // The share of zero bytes in each level of a texture (tracing only).
+  void Device::traceContents9(uint32_t sampler, Texture* texture) {
+    if (!texture->resource() || texture->desc().samples > 1 || texture->desc().renderTarget)
+      return;
+    D3D11_TEXTURE2D_DESC td;
+    texture->resource()->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = td.MiscFlags = 0;
+    if (texture->desc().cube)
+      td.ArraySize = 6;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Ref<ID3D11Texture2D> staging;
+    if (FAILED(m_device->CreateTexture2D(&td, nullptr, staging.put())))
+      return;
+    m_context->CopyResource(staging.get(), texture->resource());
+    std::string text;
+    for (uint32_t level = 0; level < td.MipLevels; level++) {
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (FAILED(m_context->Map(staging.get(), level, D3D11_MAP_READ, 0, &mapped)))
+        break;
+      const uint32_t rows = formatInfo(texture->desc().format).block ? (texture->height(level) + 3) / 4 : texture->height(level);
+      size_t zeros = 0, sum = 0;
+      const size_t bytes = size_t(rows) * texture->pitch(level);
+      for (uint32_t row = 0; row < rows; row++)
+        for (uint32_t i = 0; i < texture->pitch(level) && i < mapped.RowPitch; i++) {
+          const uint8_t byte = static_cast<const uint8_t*>(mapped.pData)[size_t(row) * mapped.RowPitch + i];
+          zeros += byte == 0;
+          sum += byte;
+        }
+      m_context->Unmap(staging.get(), level);
+      char part[48];
+      snprintf(part, sizeof(part), " %zu%%/%zu", bytes ? zeros * 100 / bytes : 0, bytes ? sum / bytes : 0);
+      text += part;
+    }
+    logMessage(LogLevel::Warn, "trace9   contents s%u %ux%u (zero bytes/mean by level):%s", sampler, td.Width, td.Height, text.c_str());
   }
 
   double Device::DepthReadback::at(uint32_t x, uint32_t y) const {
@@ -5299,18 +5409,30 @@ namespace dxup::legacy {
       if (range)
         widenVertexRange(a);
     }
-    if (m_trace9)
+    bool dumped = false;
+    if (m_trace9) {
       traceDraw9(a);
+      dumped = m_pixelShader && std::find(m_trace9Dumps.begin(), m_trace9Dumps.end(), m_pixelShader->hash()) != m_trace9Dumps.end();
+      if (dumped) {
+        dumpTarget9(m_renderTargets[0], "a");
+        for (uint32_t sampler = 0; sampler < kPixelSamplers; sampler++)
+          if (m_textures[sampler] && m_textures[sampler]->desc().renderTarget)
+            dumpTarget9(m_textures[sampler], ("s" + std::to_string(sampler)).c_str());
+      }
+    }
     struct ProbeAfter {
       Device* device;
+      bool dumped;
       ~ProbeAfter() {
         if (!device->m_trace9)
           return;
+        if (dumped)
+          device->dumpTarget9(device->m_renderTargets[0], "b");
         device->traceProbe9();
         if (!device->m_trace9DepthDone && device->m_renderStates[RsZEnable] && device->m_renderStates[RsZWriteEnable])
           device->traceDepthMean9();
       }
-    } probeAfter{ this };
+    } probeAfter{ this, dumped };
     if (!m_decl)
       return dropDraw(DropDeclaration);
 
@@ -6141,11 +6263,20 @@ namespace dxup::legacy {
     if (m_trace9) {
       m_trace9 = false;
       logMessage(LogLevel::Warn, "trace9: end of frame, %u draws", m_trace9Draw);
+      if (!m_trace9Dumps.empty())
+        dumpTarget9(source, "end");
     }
     // dxup_trace9_go.txt next to the DLL, looked for every two seconds.
     const uint64_t now = GetTickCount64();
-    if (!m_trace9Done && now - m_trace9LastCheck >= 2000) {
+    if (now - m_copyMemoryTrimmed >= 2000) {
+      m_copyMemoryTrimmed = now;
+      trimCopyMemory();
+    }
+    // (Headless tests aim at a frame.)
+    const bool look = now - m_trace9LastCheck >= (headless::enabled() ? 200u : 2000u);
+    if (look)
       m_trace9LastCheck = now;
+    if (look && !m_trace9Done) {
       static const std::wstring goPath = dxupSiblingPathW(L"dxup_trace9_go.txt");
       if (!goPath.empty() && GetFileAttributesW(goPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         m_trace9 = m_trace9Done = true;
@@ -6156,6 +6287,12 @@ namespace dxup::legacy {
         if (_wfopen_s(&f, goPath.c_str(), L"r") == 0 && f) {
           if (fscanf_s(f, "%d %d", &m_trace9X, &m_trace9Y) != 2)
             m_trace9X = m_trace9Y = -1;
+          // Then pixel shaders (hashes as in the log): target 0 before and
+          // after their draws goes to files.
+          m_trace9Dumps.clear();
+          unsigned long long hash = 0;
+          while (fscanf_s(f, "%llx", &hash) == 1)
+            m_trace9Dumps.push_back(hash);
           std::fclose(f);
         }
         logMessage(LogLevel::Warn, "trace9: next frame, probe %d, %d", m_trace9X, m_trace9Y);

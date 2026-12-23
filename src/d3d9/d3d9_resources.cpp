@@ -419,6 +419,22 @@ namespace dxup::d3d9 {
     return (m_usage & D3DUSAGE_AUTOGENMIPMAP) ? 1 : m_texture->desc().levels;
   }
 
+  // The most detailed level drawn with, of managed textures only: games that
+  // stream textures load the small levels first and name what is still empty
+  // (Crysis).
+  template<typename Base>
+  DWORD TextureCommon<Base>::SetLOD(DWORD lod) {
+    if (this->pool() != D3DPOOL_MANAGED)
+      return 0;
+    std::unique_lock<std::recursive_mutex> guard(this->m_device->mutex(), std::defer_lock);
+    if (this->m_device->multithreaded()) guard.lock();
+    const DWORD old = m_lod;
+    m_lod = (std::min)(lod, DWORD(m_texture->desc().levels - 1));
+    if (m_lod != old)
+      this->m_device->run([texture = m_texture.get(), lod = m_lod](legacy::Device&) { texture->setLod(lod); });
+    return old;
+  }
+
   template<typename Base>
   void TextureCommon<Base>::GenerateMipSubLevels() {
     if (!(m_usage & D3DUSAGE_AUTOGENMIPMAP))
@@ -725,7 +741,7 @@ namespace dxup::d3d9 {
         *data = m_appData + offset;
         return D3D_OK;
       }
-      std::vector<uint8_t> memory = buffer->takeSpare();
+      legacy::CopyBytes memory = buffer->takeSpare();
       // At most 16 MB (64 MB in a 64-bit process) made per buffer, and
       // two buffers' worth; more locks wait for the worker.
       const size_t budget = (std::max)(size_t(total) * 2, sizeof(void*) == 4 ? size_t(16u << 20) : size_t(64u << 20));
@@ -734,7 +750,7 @@ namespace dxup::d3d9 {
           memory.resize(total);
           m_extraMemory += total;
         } catch (const std::bad_alloc&) {
-          memory = std::vector<uint8_t>();
+          memory = legacy::CopyBytes();
         }
       }
       if (!memory.empty()) {

@@ -29,7 +29,7 @@ legacy_shaders += custom_target('ffp_source',
 )
 
 legacy_lib = static_library('dxup_legacy',
-  ['legacy_selftest.cpp', 'd3d9_shader.cpp', 'd3d9_dxbc.cpp', legacy_shaders],
+  ['legacy_selftest.cpp', 'legacy_memory.cpp', 'd3d9_shader.cpp', 'd3d9_dxbc.cpp', legacy_shaders],
   include_directories : ['.', '..'],
   dependencies        : [util_dep],
 )

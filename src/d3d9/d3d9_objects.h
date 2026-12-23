@@ -283,7 +283,7 @@ namespace dxup::d3d9 {
     TextureCommon(Device* device, D3DPOOL pool) : Resource<Base>(device, pool) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return this->addRefPublic(); }
     ULONG STDMETHODCALLTYPE Release() override { return this->releasePublic(); }
-    DWORD STDMETHODCALLTYPE SetLOD(DWORD lod) override { const DWORD old = m_lod; m_lod = lod; return old; }
+    DWORD STDMETHODCALLTYPE SetLOD(DWORD lod) override;
     DWORD STDMETHODCALLTYPE GetLOD() override { return m_lod; }
     DWORD STDMETHODCALLTYPE GetLevelCount() override;
     HRESULT STDMETHODCALLTYPE SetAutoGenFilterType(D3DTEXTUREFILTERTYPE type) override { m_autoGenFilter = type; return D3D_OK; }
