@@ -3645,6 +3645,22 @@ namespace dxup {
 
         uint32_t copyRowBytes = computeRowPitch(width, imgDesc.format);
         uint32_t numRows      = computeNumRows(height, imgDesc.format);
+        // 32-bit processes: in parts, whose upload memory is kept for the
+        // next (the backend keeps little there, and none above 16 MB).
+        constexpr uint64_t kPart = 4ull << 20;
+        if (sizeof(void*) == 4 && depth == 1 && SrcRowPitch && uint64_t(copyRowBytes) * numRows > 2 * kPart
+         && !static_cast<uint32_t>(imgDesc.bindFlags & BindFlags::DepthStencil) && !d3d12::isPlanarVideoFormat(imgDesc.format)) {
+          const uint32_t block = getFormatBlockSize(imgDesc.format);
+          const uint32_t partRows = uint32_t(kPart / copyRowBytes);
+          const UINT left = pDstBox ? pDstBox->left : 0, top = pDstBox ? pDstBox->top : 0, front = pDstBox ? pDstBox->front : 0;
+          for (uint32_t row = 0; row < numRows; row += partRows) {
+            const D3D11_BOX part = { left, top + row * block, front, left + width,
+                                     top + (std::min)((row + partRows) * block, height), front + 1 };
+            UpdateSubresource(pDstResource, DstSubresource, &part,
+              static_cast<const uint8_t*>(pSrcData) + size_t(row) * SrcRowPitch, SrcRowPitch, SrcDepthPitch);
+          }
+          return;
+        }
         UploadLayout uploadLayout = getImageUploadLayout(
           m_device->GetBackendType(),
           backend,
@@ -6445,20 +6461,6 @@ namespace dxup {
         m_pipelineLookup.insert(key, keyHash, pipeline.get());
       bindGraphicsPipelineState(pipeline.get());
       return true;
-    }
-
-    // Temporary upload buffers are recycled by exact size: rounding sizes
-    // above the suballocated range to four classes per power of two lets
-    // updates of varying size (boxed atlas updates) reuse them instead of
-    // creating a resource each time, for at most a quarter more memory.
-    static uint64_t uploadSizeClass(uint64_t size) {
-      if (size <= 65536)
-        return size;
-      uint64_t power = 1;
-      while (power < size)
-        power <<= 1;
-      const uint64_t step = power / 8;
-      return (size + step - 1) / step * step;
     }
 
     bool boundOmUavs() const {

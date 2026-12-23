@@ -33,6 +33,7 @@ namespace dxup::d3d12 {
       uint32_t                           subresource;
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;   // in the buffer's resource
       std::shared_ptr<void>              owner;       // instead of upload: someone else recycles the buffer
+      uint32_t                           top = 0;     // the row of the subresource the footprint goes to
     };
     struct BufferCopy {
       Rc<IBackendBuffer> upload;
@@ -61,6 +62,8 @@ namespace dxup::d3d12 {
 
     ID3D12Fence* fence() const { return m_fence.Get(); }
     bool completed(uint64_t value) const { return m_fence->GetCompletedValue() >= value; }
+    // Whether the queue no longer holds the owners of that value's copies.
+    bool letGoOf(uint64_t value) const { return m_letGo.load(std::memory_order_acquire) >= value; }
 
   private:
     struct Batch {
@@ -87,6 +90,7 @@ namespace dxup::d3d12 {
     std::mutex                        m_mutex;
     std::atomic<bool>                 m_recording{false};
     std::atomic<bool>                 m_inFlight{false};
+    std::atomic<uint64_t>             m_letGo{0};
     Batch                             m_open;
     std::deque<Batch>                 m_batches;      // handed in, in order
     std::vector<ComPtr<ID3D12CommandAllocator>> m_allocators;   // free

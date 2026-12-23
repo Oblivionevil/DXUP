@@ -2,6 +2,7 @@
 
 #include "../directx/directx_backend.h"
 #include "../util/util_paths.h"
+#include "../util/util_upload_copy.h"
 #include <cstring>
 
 #ifdef _WIN32
@@ -237,7 +238,7 @@ namespace dxup {
   inline void copyUploadRows(uint8_t* dst, uint32_t dstPitch, const uint8_t* src, uint32_t srcPitch,
                              uint32_t rowBytes, uint32_t numRows, DXGI_FORMAT format) {
     if (srcPitch == dstPitch && srcPitch >= rowBytes && numRows) {
-      std::memcpy(dst, src, size_t(srcPitch) * (numRows - 1) + rowBytes);
+      copyToUpload(dst, src, size_t(srcPitch) * (numRows - 1) + rowBytes);
       return;
     }
     for (uint32_t row = 0; row < numRows; row++)

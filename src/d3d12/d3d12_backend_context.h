@@ -281,6 +281,7 @@ namespace dxup::d3d12 {
       Rc<IBackendBuffer>                 upload;
       uint32_t                           subresource;
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;   // in the buffer's resource
+      uint32_t                           top = 0;     // the row of the subresource it goes to
     };
     struct InitialBufferCopy {
       Rc<IBackendBuffer> upload;
@@ -1371,6 +1372,9 @@ namespace dxup::d3d12 {
     // before it is submitted).
     template<typename T>
     void noteCopyUse(T* resource) { m_copyWait = (std::max)(m_copyWait, resource->takeCopyFence()); }
+    void clearUnfilled(D3D12BackendImage* image);
+    ComPtr<ID3D12Resource> m_zeros;   // a buffer of them, as large as the largest subresource needed
+    uint64_t m_zerosSize = 0;
     void waitForInitialCopies();
     bool fillOnCopyQueue(D3D12BackendImage* image, const ImageSubresource& subresource, D3D12BackendBuffer* upload,
                          uint64_t offset, const ImageCopyRegion& region, bool regionLayout);
@@ -1662,9 +1666,9 @@ namespace dxup::d3d12 {
     ID3D12PipelineState* getOrCreateScalePso(uint32_t pass, DXGI_FORMAT format);
     void drawScalePass(ID3D12PipelineState* pso, D3D12BackendImage* dst, DXGI_FORMAT dstFormat,
                        D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant);
-    ComPtr<ID3DBlob> m_mipGenVsBytecode;
+    D3D12_SHADER_BYTECODE m_mipGenVsBytecode = {};
     // Downsampling shaders for 1D, 2D and 3D images (all as arrays but 3D).
-    std::array<ComPtr<ID3DBlob>, 3> m_mipGenPsBytecode;
+    std::array<D3D12_SHADER_BYTECODE, 3> m_mipGenPsBytecode = {};
     std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> m_mipGenPsoCache;
     // Reused for every mip: render target views are read when bound.
     D3D12_CPU_DESCRIPTOR_HANDLE m_mipGenRtv = {};
@@ -1795,6 +1799,18 @@ namespace dxup::d3d12 {
     D3D12BackendBuffer* m_soBuffers[4] = {};
     ComPtr<ID3D12Resource> m_soReadback;          // filled size readback
     void transitionStreamOutputCounter(D3D12BackendBuffer* buffer, D3D12_RESOURCE_STATES state);
+    // DrawAuto: the vertex count comes out of the filled size on the GPU, in
+    // arguments for ExecuteIndirect (offset in m_drawAutoArguments).
+    bool writeDrawAutoArguments(D3D12BackendBuffer* buffer, uint32_t stride, uint64_t& offset);
+    static constexpr uint32_t kDrawAutoSlots = 256;
+    ComPtr<ID3D12RootSignature> m_drawAutoRootSignature;
+    ComPtr<ID3D12PipelineState> m_drawAutoPso;
+    ComPtr<ID3D12Resource> m_drawAutoArguments;
+    // In the open command list: each begins with the common state, which
+    // buffers return to.
+    D3D12_RESOURCE_STATES m_drawAutoState = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t m_drawAutoSlot = 0;
+    bool m_drawAutoFailed = false;
 
     // Overlay upload buffer (persistent, mapped once)
 

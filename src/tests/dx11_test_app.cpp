@@ -404,6 +404,9 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"texture_update_throughput", &Dx11TestApp::testTextureUpdateThroughput},
         {"resource_creation_throughput", &Dx11TestApp::testResourceCreationThroughput},
         {"concurrent_initial_data", &Dx11TestApp::testConcurrentInitialData},
+        {"large_updates", &Dx11TestApp::testLargeUpdates},
+        {"staging_reuse", &Dx11TestApp::testStagingReuse},
+        {"large_unfilled_textures", &Dx11TestApp::testLargeUnfilledTextures},
         {"transient_targets", &Dx11TestApp::testTransientTargets},
         {"initial_buffer_first_use", &Dx11TestApp::testInitialBufferFirstUse},
         {"filled_after_creation", &Dx11TestApp::testFilledAfterCreation},
@@ -437,6 +440,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"query_released_while_active", &Dx11TestApp::testQueryReleasedWhileActive},
         {"dxgi_object_identity", &Dx11TestApp::testDxgiObjectIdentity},
         {"geometry_stream_output_draw_auto", &Dx11TestApp::testGeometryStreamOutputDrawAuto},
+        {"draw_auto_particles", &Dx11TestApp::testDrawAutoParticles},
         {"stream_output_per_buffer_size", &Dx11TestApp::testStreamOutputPerBufferSize},
         {"tessellation_pipeline", &Dx11TestApp::testTessellationPipeline},
         {"indirect_draw", &Dx11TestApp::testIndirectDraw},
@@ -4301,6 +4305,335 @@ float4 main(float4 position : SV_Position) : SV_Target {
         m_context->Flush();
         const double releaseUs = elapsedUs(start) / kCount;
         std::printf("  create %-16s %8.1f us, release %6.1f us\n", c.name, createUs, releaseUs);
+      }
+      return true;
+    }
+
+    // UpdateSubresource with megabytes (whole subresources, boxes, buffer
+    // ranges; tight rows and rows with a gap, data at odd addresses): every
+    // byte arrives where it belongs, and nothing beside it changes. The
+    // second round finds upload memory of the first again.
+    bool testLargeUpdates(std::string& error) {
+      auto value = [](uint32_t seed, size_t at) { return uint8_t((at * 2654435761u >> 24) ^ (seed * 31)); };
+      struct Case { UINT width, height, mips; DXGI_FORMAT format; UINT texel, block; UINT gap; bool whole; D3D11_BOX box; };
+      static const Case kCases[] = {
+        { 2048, 2048, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 0, true, {} },                       // 16 MB
+        { 2048, 2048, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 0, false, { 0, 3, 0, 2048, 2047, 1 } },
+        { 1500, 2100, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 0, true, {} },                       // rows padded in upload memory
+        { 1500, 2100, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 20, false, { 7, 5, 0, 1499, 2099, 1 } },
+        { 4096, 4096, 13, DXGI_FORMAT_BC3_UNORM, 16, 4, 0, true, {} },                          // 16 MB of blocks
+        { 4096, 4096, 1, DXGI_FORMAT_BC3_UNORM, 16, 4, 16, false, { 8, 4, 0, 4096, 4092, 1 } },
+      };
+      for (uint32_t round = 0; round < 2; round++) {
+        for (uint32_t index = 0; index < uint32_t(std::size(kCases)); index++) {
+          const Case& c = kCases[index];
+          const uint32_t seed = round * 16 + index + 1;
+          D3D11_TEXTURE2D_DESC desc = { c.width, c.height, c.mips, 1, c.format, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+          ComPtr<ID3D11Texture2D> texture, staging;
+          HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+          desc.MipLevels = 1;
+          desc.Usage = D3D11_USAGE_STAGING;
+          desc.BindFlags = 0;
+          desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          if (SUCCEEDED(hr)) hr = m_device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf());
+          if (FAILED(hr)) {
+            error = "CreateTexture2D failed: " + formatHResult(hr);
+            return false;
+          }
+          const UINT rowBytes = c.width / c.block * c.texel, rows = (c.height + c.block - 1) / c.block;
+          const std::vector<uint8_t> zero(size_t(rowBytes) * rows, 0);
+          m_context->UpdateSubresource(texture.Get(), 0, nullptr, zero.data(), rowBytes, 0);
+          const UINT left = c.whole ? 0 : c.box.left / c.block * c.texel, right = c.whole ? rowBytes : c.box.right / c.block * c.texel;
+          const UINT top = c.whole ? 0 : c.box.top / c.block, bottom = c.whole ? rows : c.box.bottom / c.block;
+          const UINT pitch = right - left + c.gap;
+          std::vector<uint8_t> data(size_t(pitch) * (bottom - top) + 3, 0xee);
+          for (UINT y = 0; y < bottom - top; y++)
+            for (UINT x = 0; x < right - left; x++) data[3 + size_t(y) * pitch + x] = value(seed, size_t(y) * pitch + x);
+          m_context->UpdateSubresource(texture.Get(), 0, c.whole ? nullptr : &c.box, data.data() + 3, pitch, 0);
+          m_context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), 0, nullptr);
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          hr = m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+          if (FAILED(hr)) {
+            error = "Map failed: " + formatHResult(hr);
+            return false;
+          }
+          bool good = true;
+          for (UINT y = 0; y < rows && good; y++) {
+            const auto* row = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+            for (UINT x = 0; x < rowBytes && good; x++) {
+              const bool inside = y >= top && y < bottom && x >= left && x < right;
+              const uint8_t expected = inside ? value(seed, size_t(y - top) * pitch + (x - left)) : 0;
+              if (row[x] != expected) {
+                error = "texture case " + std::to_string(index) + " round " + std::to_string(round) + ": row " + std::to_string(y)
+                      + " byte " + std::to_string(x) + " is " + std::to_string(row[x]) + ", expected " + std::to_string(expected);
+                good = false;
+              }
+            }
+          }
+          m_context->Unmap(staging.Get(), 0);
+          if (!good) return false;
+        }
+        // Buffers: whole, and ranges at odd offsets, on both sides of the
+        // size from which they go straight into upload memory.
+        constexpr UINT kBytes = 20u << 20;
+        D3D11_BUFFER_DESC desc = { kBytes, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+        ComPtr<ID3D11Buffer> buffer, staging;
+        HRESULT hr = m_device->CreateBuffer(&desc, nullptr, buffer.GetAddressOf());
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&desc, nullptr, staging.GetAddressOf());
+        if (FAILED(hr)) {
+          error = "CreateBuffer failed: " + formatHResult(hr);
+          return false;
+        }
+        std::vector<uint8_t> expected(kBytes), data(kBytes + 1);
+        struct Range { UINT offset, size; };
+        for (const Range& r : { Range{ 0, kBytes }, Range{ 1001, 65536 }, Range{ 70003, 65537 }, Range{ 300001, 600007 }, Range{ 5000000, 9000001 },
+                                Range{ 300100, 100 } }) {
+          for (UINT i = 0; i < r.size; i++) {
+            data[1 + i] = value(r.offset + round + 5, i);
+            expected[r.offset + i] = data[1 + i];
+          }
+          const D3D11_BOX box = { r.offset, 0, 0, r.offset + r.size, 1, 1 };
+          m_context->UpdateSubresource(buffer.Get(), 0, r.size == kBytes ? nullptr : &box, data.data() + 1, 0, 0);
+        }
+        m_context->CopyResource(staging.Get(), buffer.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        hr = m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr)) {
+          error = "Map of the buffer failed: " + formatHResult(hr);
+          return false;
+        }
+        const auto* bytes = static_cast<const uint8_t*>(mapped.pData);
+        const size_t wrong = size_t(std::mismatch(expected.begin(), expected.end(), bytes).first - expected.begin());
+        m_context->Unmap(staging.Get(), 0);
+        if (wrong != kBytes) {
+          error = "buffer byte " + std::to_string(wrong) + " differs in round " + std::to_string(round);
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Textures of 16 to 32 MB made without contents read as zeros where
+    // nothing was written, whatever lay in their memory before: untouched,
+    // with some levels or a part of one filled, copied out of and read by a
+    // shader, written by a compute shader.
+    bool testLargeUnfilledTextures(std::string& error) {
+      constexpr UINT kSize = 2300, kMips = 3;   // 20 MB and its first mips
+      ComPtr<ID3D11ComputeShader> sumShader, writeShader;
+      if (!createComputeShader("Texture2D<uint> t : register(t0); RWByteAddressBuffer o : register(u0);"
+                               "[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { uint v = 0;"
+                               " for (uint y = 0; y < 2300; y++) v |= id.x < 2300 ? t.Load(int3(id.x, y, 0)) : 0;"
+                               " o.InterlockedOr(0, v); }", "main", sumShader, error)
+       || !createComputeShader("RWTexture2D<uint> t : register(u0); [numthreads(1, 1, 1)] void main() { t[uint2(5, 5)] = 0x77; }",
+                               "main", writeShader, error))
+        return false;
+      D3D11_BUFFER_DESC bufferDesc = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+      ComPtr<ID3D11Buffer> result;
+      if (!createBuffer(bufferDesc, nullptr, 0, result, error)) return false;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC rawView = {};
+      rawView.Format = DXGI_FORMAT_R32_TYPELESS;
+      rawView.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+      rawView.Buffer = { 0, 4, D3D11_BUFFER_UAV_FLAG_RAW };
+      ComPtr<ID3D11UnorderedAccessView> resultView;
+      HRESULT hr = m_device->CreateUnorderedAccessView(result.Get(), &rawView, resultView.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "view failed: " + formatHResult(hr);
+        return false;
+      }
+      const std::vector<uint32_t> dirt(size_t(kSize) * kSize, 0xabababab), some(size_t(kSize) * kSize, 0x11223344);
+      D3D11_TEXTURE2D_DESC desc = { kSize, kSize, kMips, 1, DXGI_FORMAT_R32_UINT, { 1, 0 }, D3D11_USAGE_DEFAULT,
+                                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
+      D3D11_TEXTURE2D_DESC readDesc = desc;
+      readDesc.Usage = D3D11_USAGE_STAGING;
+      readDesc.BindFlags = 0;
+      readDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Texture2D> read;
+      hr = m_device->CreateTexture2D(&readDesc, nullptr, read.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "staging texture failed: " + formatHResult(hr);
+        return false;
+      }
+      auto pitch = [&](UINT mip) { return (kSize >> mip) * 4; };
+      for (uint32_t round = 0; round < 12; round++) {
+        {
+          // Memory with something in it goes back.
+          const D3D11_SUBRESOURCE_DATA initial[kMips] = { { dirt.data(), pitch(0), 0 }, { dirt.data(), pitch(1), 0 }, { dirt.data(), pitch(2), 0 } };
+          ComPtr<ID3D11Texture2D> before[2];
+          for (auto& texture : before) {
+            hr = m_device->CreateTexture2D(&desc, initial, texture.GetAddressOf());
+            if (SUCCEEDED(hr)) m_context->CopyResource(read.Get(), texture.Get());
+          }
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          if (SUCCEEDED(hr) && SUCCEEDED(m_context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &mapped))) m_context->Unmap(read.Get(), 0);
+        }
+        m_context->Flush();
+        ComPtr<ID3D11Texture2D> texture;
+        if (SUCCEEDED(hr)) hr = m_device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+        if (FAILED(hr)) {
+          error = "texture failed: " + formatHResult(hr);
+          return false;
+        }
+        const uint32_t kind = round % 6;
+        const D3D11_BOX part = { 100, 200, 0, 300, 250, 1 };
+        if (kind == 1) m_context->UpdateSubresource(texture.Get(), 1, nullptr, some.data(), pitch(1), 0);
+        if (kind == 2) m_context->UpdateSubresource(texture.Get(), 0, &part, some.data(), pitch(0), 0);
+        if (kind == 3) for (UINT mip = 0; mip < kMips; mip++) m_context->UpdateSubresource(texture.Get(), mip, nullptr, some.data(), pitch(mip), 0);
+        if (kind == 4) {
+          ComPtr<ID3D11ShaderResourceView> view;
+          m_device->CreateShaderResourceView(texture.Get(), nullptr, view.GetAddressOf());
+          const UINT zeros[4] = {};
+          m_context->ClearUnorderedAccessViewUint(resultView.Get(), zeros);
+          m_context->CSSetShader(sumShader.Get(), nullptr, 0);
+          m_context->CSSetShaderResources(0, 1, view.GetAddressOf());
+          m_context->CSSetUnorderedAccessViews(0, 1, resultView.GetAddressOf(), nullptr);
+          m_context->Dispatch((kSize + 63) / 64, 1, 1);
+          m_context->ClearState();
+          std::vector<uint32_t> seen;
+          if (!readBackUints(result.Get(), 1, seen, error)) return false;
+          if (seen[0]) {
+            error = "a shader read " + std::to_string(seen[0]) + " from a texture never written";
+            return false;
+          }
+        }
+        if (kind == 5) {
+          ComPtr<ID3D11UnorderedAccessView> view;
+          m_device->CreateUnorderedAccessView(texture.Get(), nullptr, view.GetAddressOf());
+          m_context->CSSetShader(writeShader.Get(), nullptr, 0);
+          m_context->CSSetUnorderedAccessViews(0, 1, view.GetAddressOf(), nullptr);
+          m_context->Dispatch(1, 1, 1);
+          m_context->ClearState();
+        }
+        m_context->CopyResource(read.Get(), texture.Get());
+        for (UINT mip = 0; mip < kMips; mip++) {
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          hr = m_context->Map(read.Get(), mip, D3D11_MAP_READ, 0, &mapped);
+          if (FAILED(hr)) {
+            error = "Map failed: " + formatHResult(hr);
+            return false;
+          }
+          for (UINT y = 0; y < kSize >> mip; y++) {
+            const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch);
+            for (UINT x = 0; x < kSize >> mip; x++) {
+              const bool written = kind == 3 || (kind == 1 && mip == 1)
+                || (kind == 2 && !mip && x >= part.left && x < part.right && y >= part.top && y < part.bottom);
+              const uint32_t expected = written ? 0x11223344u : kind == 5 && !mip && x == 5 && y == 5 ? 0x77u : 0u;
+              if (row[x] != expected) {
+                m_context->Unmap(read.Get(), mip);
+                error = "round " + std::to_string(round) + ", mip " + std::to_string(mip) + " at " + std::to_string(x) + "," + std::to_string(y)
+                      + ": " + std::to_string(row[x]) + " instead of " + std::to_string(expected);
+                return false;
+              }
+            }
+          }
+          m_context->Unmap(read.Get(), mip);
+        }
+      }
+      return true;
+    }
+
+    // A staging resource for each upload, released right after its copy was
+    // recorded, and one for each readback: the next ones may get its memory
+    // only once the GPU is done with it. GPU work before keeps the copies
+    // waiting.
+    bool testStagingReuse(std::string& error) {
+      constexpr UINT kSize = 256;
+      constexpr uint32_t kCount = 96;
+      auto value = [](uint32_t index, uint32_t at) { return at * 2654435761u + index * 0x01010101u; };
+      std::vector<ComPtr<ID3D11Texture2D>> textures(kCount);
+      std::vector<ComPtr<ID3D11Buffer>> buffers(kCount);
+      TextureTarget busy;
+      if (!createColorTarget(2048, 2048, D3D11_BIND_RENDER_TARGET, busy, error)) return false;
+      std::vector<uint32_t> data(kSize * kSize);
+      for (uint32_t round = 0; round < 3; round++) {
+        for (uint32_t i = 0; i < kCount; i++) {
+          const uint32_t index = round * kCount + i + 1;
+          for (uint32_t at = 0; at < data.size(); at++) data[at] = value(index, at);
+          for (int n = 0; n < 4; n++) {
+            const float color[4] = { float(n), float(i), 0, 1 };
+            m_context->ClearRenderTargetView(busy.rtv.Get(), color);
+          }
+          D3D11_TEXTURE2D_DESC desc = { kSize, kSize, 1, 1, DXGI_FORMAT_R32_UINT, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+          HRESULT hr = textures[i] ? S_OK : m_device->CreateTexture2D(&desc, nullptr, textures[i].GetAddressOf());
+          desc.Usage = D3D11_USAGE_STAGING;
+          desc.BindFlags = 0;
+          desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+          const D3D11_SUBRESOURCE_DATA initial = { data.data(), kSize * 4, 0 };
+          ComPtr<ID3D11Texture2D> upload;
+          if (SUCCEEDED(hr)) hr = m_device->CreateTexture2D(&desc, i % 2 ? &initial : nullptr, upload.GetAddressOf());
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          if (SUCCEEDED(hr) && !(i % 2)) {
+            hr = m_context->Map(upload.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
+            if (SUCCEEDED(hr)) {
+              for (UINT y = 0; y < kSize; y++)
+                std::memcpy(static_cast<uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, &data[size_t(y) * kSize], kSize * 4);
+              m_context->Unmap(upload.Get(), 0);
+            }
+          }
+          if (SUCCEEDED(hr)) m_context->CopyResource(textures[i].Get(), upload.Get());
+          upload.Reset();
+
+          D3D11_BUFFER_DESC bufferDesc = { UINT(data.size() * 4), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+          if (SUCCEEDED(hr) && !buffers[i]) hr = m_device->CreateBuffer(&bufferDesc, nullptr, buffers[i].GetAddressOf());
+          bufferDesc.Usage = D3D11_USAGE_STAGING;
+          bufferDesc.BindFlags = 0;
+          bufferDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+          ComPtr<ID3D11Buffer> bufferUpload;
+          if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&bufferDesc, nullptr, bufferUpload.GetAddressOf());
+          if (SUCCEEDED(hr)) hr = m_context->Map(bufferUpload.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
+          if (FAILED(hr)) {
+            error = "creating or mapping a staging resource failed: " + formatHResult(hr);
+            return false;
+          }
+          std::memcpy(mapped.pData, data.data(), data.size() * 4);
+          m_context->Unmap(bufferUpload.Get(), 0);
+          m_context->CopyResource(buffers[i].Get(), bufferUpload.Get());
+          if (i % 16 == 15) m_context->Flush();
+        }
+        for (uint32_t i = 0; i < kCount; i++) {
+          const uint32_t index = round * kCount + i + 1;
+          D3D11_TEXTURE2D_DESC desc = { kSize, kSize, 1, 1, DXGI_FORMAT_R32_UINT, { 1, 0 }, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+          D3D11_BUFFER_DESC bufferDesc = { UINT(data.size() * 4), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+          ComPtr<ID3D11Texture2D> read;
+          ComPtr<ID3D11Buffer> bufferRead;
+          HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, read.GetAddressOf());
+          if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&bufferDesc, nullptr, bufferRead.GetAddressOf());
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          if (SUCCEEDED(hr)) {
+            m_context->CopyResource(read.Get(), textures[i].Get());
+            m_context->CopyResource(bufferRead.Get(), buffers[i].Get());
+            hr = m_context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+          }
+          if (FAILED(hr)) {
+            error = "reading back failed: " + formatHResult(hr);
+            return false;
+          }
+          for (uint32_t at = 0; at < data.size(); at++) {
+            uint32_t got = 0;
+            std::memcpy(&got, static_cast<const uint8_t*>(mapped.pData) + size_t(at / kSize) * mapped.RowPitch + size_t(at % kSize) * 4, 4);
+            if (got != value(index, at)) {
+              m_context->Unmap(read.Get(), 0);
+              error = "texture " + std::to_string(i) + " of round " + std::to_string(round) + ": wrong at " + std::to_string(at);
+              return false;
+            }
+          }
+          m_context->Unmap(read.Get(), 0);
+          hr = m_context->Map(bufferRead.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+          if (FAILED(hr)) {
+            error = "Map of the buffer failed: " + formatHResult(hr);
+            return false;
+          }
+          for (uint32_t at = 0; at < data.size(); at++) {
+            if (static_cast<const uint32_t*>(mapped.pData)[at] != value(index, at)) {
+              m_context->Unmap(bufferRead.Get(), 0);
+              error = "buffer " + std::to_string(i) + " of round " + std::to_string(round) + ": wrong at " + std::to_string(at);
+              return false;
+            }
+          }
+          m_context->Unmap(bufferRead.Get(), 0);
+        }
       }
       return true;
     }
@@ -8386,6 +8719,147 @@ float4 main(float4 position : SV_Position, float4 color : COLOR0) : SV_Target {
       m_context->DrawAuto();
 
       return expectTexturePixel(target.texture.Get(), 64, 64, Rgba8{255, 255, 0, 255}, 12, error);
+    }
+
+    // Particles as games keep them: each pass draws what the one before
+    // streamed out into the other buffer (DrawAuto), with a compute shader's
+    // and the pixel shader's bindings alive across it. The number doubles
+    // each time, then every other one goes; a draw of a buffer nothing was
+    // streamed into draws nothing.
+    bool testDrawAutoParticles(std::string& error) {
+      static const char* kVertex = "float4 main(float4 p : POSITION) : POSITION { return p; }";
+      static const char* kGeometry = R"(
+cbuffer Settings : register(b0) { uint thin; };
+struct Out { float4 position : POSITION; };
+[maxvertexcount(2)]
+void main(point float4 p[1] : POSITION, inout PointStream<Out> stream) {
+  Out o;
+  if (thin) {
+    if (frac(p[0].x * 0.5) == 0) { o.position = p[0]; stream.Append(o); stream.RestartStrip(); }
+    return;
+  }
+  o.position = float4(p[0].x * 2, p[0].yzw);     stream.Append(o); stream.RestartStrip();
+  o.position = float4(p[0].x * 2 + 1, p[0].yzw); stream.Append(o); stream.RestartStrip();
+}
+)";
+      // One pixel per particle, in the color of a constant buffer.
+      static const char* kDrawVertex =
+        "float4 main(float4 p : POSITION) : SV_Position { return float4((p.x + 0.5) / 128 * 2 - 1, 0, 0, 1); }";
+      static const char* kDrawPixel = "cbuffer C : register(b0) { float4 color; }; float4 main() : SV_Target { return color; }";
+      static const char* kCompute =
+        "cbuffer C : register(b0) { float4 color; }; RWByteAddressBuffer o : register(u0);"
+        "[numthreads(1, 1, 1)] void main() { uint v; o.InterlockedAdd(0, uint(color.y * 255 + 0.5), v); }";
+
+      ComPtr<ID3D11VertexShader> vertexShader, drawVertexShader;
+      ComPtr<ID3DBlob> vertexBytecode, drawVertexBytecode;
+      ComPtr<ID3D11PixelShader> pixelShader;
+      ComPtr<ID3D11ComputeShader> computeShader;
+      ComPtr<ID3D11GeometryShader> geometryShader;
+      ComPtr<ID3D11InputLayout> layout;
+      const D3D11_SO_DECLARATION_ENTRY declaration[] = { { 0, "POSITION", 0, 0, 4, 0 } };
+      const UINT strides[] = { 16 };
+      const D3D11_INPUT_ELEMENT_DESC input[] = { { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 } };
+      if (!createVertexShader(kVertex, "main", vertexShader, vertexBytecode, error)
+       || !createVertexShader(kDrawVertex, "main", drawVertexShader, drawVertexBytecode, error)
+       || !createPixelShader(kDrawPixel, "main", pixelShader, error)
+       || !createComputeShader(kCompute, "main", computeShader, error)
+       || !createGeometryShaderWithStreamOutput(kGeometry, "main", declaration, 1, strides, 1, D3D11_SO_NO_RASTERIZED_STREAM, geometryShader, error)
+       || !createInputLayout(input, 1, vertexBytecode.Get(), layout, error))
+        return false;
+
+      D3D11_BUFFER_DESC desc = { 16 * 256, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_STREAM_OUTPUT, 0, 0, 0 };
+      ComPtr<ID3D11Buffer> particles[2], never, first, passConstants[2], color, counter;
+      const float start[4] = { 0, 0, 0, 1 };
+      const uint32_t thin[2][4] = { { 0 }, { 1 } };
+      const float green[4] = { 0, 1, 0, 1 };
+      if (!createBuffer(desc, nullptr, 0, particles[0], error) || !createBuffer(desc, nullptr, 0, particles[1], error)
+       || !createBuffer(desc, nullptr, 0, never, error))
+        return false;
+      desc = { 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+      if (!createBuffer(desc, start, 0, first, error)) return false;
+      desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      if (!createBuffer(desc, thin[0], 0, passConstants[0], error) || !createBuffer(desc, thin[1], 0, passConstants[1], error)
+       || !createBuffer(desc, green, 0, color, error))
+        return false;
+      desc = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0 };
+      if (!createBuffer(desc, nullptr, 0, counter, error)) return false;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC view = {};
+      view.Format = DXGI_FORMAT_R32_TYPELESS;
+      view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+      view.Buffer = { 0, 4, D3D11_BUFFER_UAV_FLAG_RAW };
+      ComPtr<ID3D11UnorderedAccessView> uav;
+      HRESULT hr = m_device->CreateUnorderedAccessView(counter.Get(), &view, uav.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateUnorderedAccessView failed: " + formatHResult(hr);
+        return false;
+      }
+      const UINT zeros[4] = {};
+      m_context->ClearUnorderedAccessViewUint(uav.Get(), zeros);
+
+      TextureTarget target;
+      if (!createColorTarget(128, 1, D3D11_BIND_RENDER_TARGET, target, error)) return false;
+      ID3D11RenderTargetView* rtv = target.rtv.Get();
+      ID3D11Buffer* none = nullptr;
+      const UINT stride = 16, zero = 0;
+      m_context->IASetInputLayout(layout.Get());
+      m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+      setViewport(128, 1);
+      m_context->CSSetShader(computeShader.Get(), nullptr, 0);
+      m_context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+      m_context->CSSetConstantBuffers(0, 1, color.GetAddressOf());
+
+      uint32_t dispatches = 0;
+      for (uint32_t frame = 0; frame < 3; frame++) {
+        // 1 -> 2 -> ... -> 128 particles, then the 64 even ones.
+        uint32_t current = 0;
+        for (uint32_t pass = 0; pass < 8; pass++) {
+          ID3D11Buffer* source = pass ? particles[current ^ 1].Get() : first.Get();
+          m_context->SOSetTargets(1, &none, &zero);
+          m_context->IASetVertexBuffers(0, 1, &source, &stride, &zero);
+          m_context->SOSetTargets(1, particles[current].GetAddressOf(), &zero);
+          m_context->VSSetShader(vertexShader.Get(), nullptr, 0);
+          m_context->GSSetShader(geometryShader.Get(), nullptr, 0);
+          m_context->GSSetConstantBuffers(0, 1, passConstants[pass == 7].GetAddressOf());
+          m_context->PSSetShader(nullptr, nullptr, 0);
+          if (pass) m_context->DrawAuto(); else m_context->Draw(1, 0);
+          // The compute bindings are still there afterwards.
+          m_context->Dispatch(1, 1, 1);
+          dispatches++;
+          current ^= 1;
+        }
+        m_context->SOSetTargets(1, &none, &zero);
+        m_context->GSSetShader(nullptr, nullptr, 0);
+        m_context->VSSetShader(drawVertexShader.Get(), nullptr, 0);
+        m_context->PSSetShader(pixelShader.Get(), nullptr, 0);
+        m_context->PSSetConstantBuffers(0, 1, color.GetAddressOf());
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        const float black[4] = {};
+        m_context->ClearRenderTargetView(rtv, black);
+        ID3D11Buffer* source = particles[current ^ 1].Get();
+        m_context->IASetVertexBuffers(0, 1, &source, &stride, &zero);
+        m_context->DrawAuto();
+        m_context->IASetVertexBuffers(0, 1, never.GetAddressOf(), &stride, &zero);
+        m_context->DrawAuto();   // nothing in it
+        for (uint32_t x = 0; x < 128; x++) {
+          Rgba8 pixel;
+          if (!readBackPixel(target.texture.Get(), x, 0, pixel, error)) return false;
+          const bool lit = pixel.g > 128;
+          if (lit != (x % 2 == 0)) {
+            error = "frame " + std::to_string(frame) + ": particle " + std::to_string(x) + (lit ? " drawn, but was dropped" : " missing");
+            return false;
+          }
+        }
+        ID3D11RenderTargetView* noTarget = nullptr;
+        m_context->OMSetRenderTargets(1, &noTarget, nullptr);
+      }
+      m_context->ClearState();
+      std::vector<uint32_t> count;
+      if (!readBackUints(counter.Get(), 1, count, error)) return false;
+      if (count[0] != dispatches * 255) {
+        error = "the compute shader counted " + std::to_string(count[0]) + ", expected " + std::to_string(dispatches * 255);
+        return false;
+      }
+      return true;
     }
 
     bool testTessellationPipeline(std::string& error) {

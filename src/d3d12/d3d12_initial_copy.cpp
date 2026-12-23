@@ -83,7 +83,7 @@ namespace dxup::d3d12 {
       src.pResource = copies[i].uploadResource;
       src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
       src.PlacedFootprint = copies[i].footprint;
-      m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      m_list->CopyTextureRegion(&dst, 0, copies[i].top, 0, &src, nullptr);
       if (copies[i].owner)
         m_open.owners.push_back(copies[i].owner);
       else
@@ -170,10 +170,15 @@ namespace dxup::d3d12 {
   }
 
   void D3D12InitialCopyQueue::letGo(std::vector<Batch>& finished) {
+    if (finished.empty())
+      return;
     for (Batch& batch : finished)
       for (auto& upload : batch.uploads)
         m_recycle(std::move(upload));
+    const uint64_t last = finished.back().value;
     finished.clear();
+    uint64_t before = m_letGo.load(std::memory_order_relaxed);
+    while (before < last && !m_letGo.compare_exchange_weak(before, last, std::memory_order_release, std::memory_order_relaxed)) { }
   }
 
   void D3D12InitialCopyQueue::waitForRoom(uint64_t bytes, uint64_t limit) {

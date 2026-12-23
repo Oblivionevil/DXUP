@@ -19,6 +19,25 @@ d3d12_draw_path_src = files([
   'd3d12_cs_thread.cpp',
 ])
 
+# The shaders of the backend's own passes (d3d12_internal.hlsl): compiled
+# while building, not at their first use in a game.
+if is_windows
+  fxc = find_program('fxc', required : true)
+  foreach shader : [
+      ['mipgen_vs', 'vs_5_0', 'mipgen_vs', '/DVS=1'],
+      ['mipgen_1d_ps', 'ps_5_0', 'mipgen_ps', '/DDIM=0'],
+      ['mipgen_2d_ps', 'ps_5_0', 'mipgen_ps', '/DDIM=1'],
+      ['mipgen_3d_ps', 'ps_5_0', 'mipgen_ps', '/DDIM=2'],
+      ['draw_auto_cs', 'cs_5_0', 'draw_auto_cs', '/DDRAW_AUTO=1'],
+    ]
+    d3d12_draw_path_src += custom_target(shader[0],
+      input   : 'd3d12_internal.hlsl',
+      output  : shader[0] + '.h',
+      command : [fxc, '/nologo', '/O3', shader[3], '/T', shader[1], '/E', shader[2], '/Vn', 'g_' + shader[0], '/Fh', '@OUTPUT@', '@INPUT@'],
+    )
+  endforeach
+endif
+
 d3d12_backend_deps = [util_dep, directx_backend_dep]
 
 if is_windows

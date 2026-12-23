@@ -3,6 +3,7 @@
 #include "d3d12_backend_context.h"
 #include "../util/util_types.h"
 #include "../util/util_paths.h"
+#include "../util/util_upload_copy.h"
 
 #include <array>
 #include <cstdio>
@@ -958,12 +959,47 @@ namespace dxup {
       return;
     }
 
+    if (size > kDirectUpdateBytes && buffer->getDesc().usage != ResourceUsage::Dynamic
+     && updateThroughUpload(buffer, offset, size, static_cast<const uint8_t*>(data)))
+      return;
+
     BackendGpuUse* use = trackGpuUse(stagingGpuUse(buffer));
     emitArray(static_cast<const uint8_t*>(data), static_cast<size_t>(size),
       [buffer, offset, use](CsWorkerState& s, const uint8_t* copy, size_t n) {
         const GpuUseRelease release{ use };
         s.ctx->updateBuffer(s.resolve(buffer), offset, n, copy);
       });
+  }
+
+  bool CsThreadContext::updateThroughUpload(IBackendBuffer* buffer, uint64_t offset, uint64_t size, const uint8_t* data) {
+    if (!m_device || !buffer)
+      return false;
+    // 32-bit processes: in parts whose memory is recycled.
+    constexpr uint64_t kPart = d3d12::kSmallAddressSpace ? 4ull << 20 : UINT64_MAX;
+    for (uint64_t done = 0; done < size;) {
+      const uint64_t bytes = (std::min)(size - done, kPart);
+      BufferDesc desc = {};
+      desc.size = uploadSizeClass(bytes);
+      desc.usage = ResourceUsage::Dynamic;
+      desc.cpuAccess = CpuAccess::Write;
+      auto upload = m_device->createBuffer(desc);
+      auto* memory = upload ? static_cast<uint8_t*>(static_cast<d3d12::D3D12BackendBuffer*>(upload.get())->getPersistentMappedData()) : nullptr;
+      if (!memory) {
+        // The rest the usual way.
+        if (!done)
+          return false;
+        emitArray(data + done, static_cast<size_t>(size - done),
+          [buffer, at = offset + done](CsWorkerState& s, const uint8_t* copy, size_t n) {
+            s.ctx->updateBuffer(s.resolve(buffer), at, n, copy);
+          });
+        return true;
+      }
+      copyToUpload(memory, data + done, static_cast<size_t>(bytes));
+      copyBuffer(buffer, offset + done, upload.get(), 0, bytes);
+      retainTemporaryBuffer(std::move(upload));
+      done += bytes;
+    }
+    return true;
   }
 
   CsDataBlock::CsDataBlock(size_t bytes) : m_size(bytes) {

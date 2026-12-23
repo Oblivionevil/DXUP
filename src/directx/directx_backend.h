@@ -538,6 +538,9 @@ namespace dxup {
     BindFlags       bindFlags   = BindFlags::None;
     CpuAccess       cpuAccess   = CpuAccess::None;
     uint32_t        miscFlags   = 0;
+    // All of its contents follow at once: what its memory held before does
+    // not show.
+    bool            initialData = false;
   };
 
   struct BufferViewDesc {

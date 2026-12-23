@@ -6,7 +6,9 @@
 #include "../util/util_config.h"
 #include "../util/util_types.h"
 #include "../util/util_paths.h"
+#include "../util/util_upload_copy.h"
 
+#include <emmintrin.h>
 #include <algorithm>
 #include <cctype>
 #include <deque>
@@ -1010,7 +1012,9 @@ namespace dxup::d3d12 {
   }
 
   void D3D12BackendImage::initStaging(std::shared_ptr<D3D12BackendBuffer> buffer, StagingLayout layout, uint8_t* mapped,
-                                      ID3D12Device* device, std::shared_ptr<D3D12StagingSpareRegistry> spareRegistry) {
+                                      ID3D12Device* device, std::shared_ptr<D3D12StagingSpareRegistry> spareRegistry,
+                                      std::shared_ptr<D3D12PlacedAllocator> allocator) {
+    m_stagingAllocator = std::move(allocator);
     m_stagingBuffer = std::move(buffer);
     m_staging = std::move(layout);
     m_mappedData = mapped;
@@ -1065,9 +1069,12 @@ namespace dxup::d3d12 {
       D3D12_RESOURCE_DESC bufferDesc = m_resource->GetDesc();
       ComPtr<ID3D12Resource> resource;
       void* mapped = nullptr;
-      if (FAILED(m_stagingDevice->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource)))
-       || FAILED(resource->Map(0, nullptr, &mapped)) || !mapped)
+      if ((!m_stagingAllocator
+           || !m_stagingAllocator->createPlaced(m_stagingDevice.Get(), bufferDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, resource))
+       && FAILED(m_stagingDevice->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource))))
+        return false;
+      if (FAILED(resource->Map(0, nullptr, &mapped)) || !mapped)
         return false;
       next.buffer = std::make_shared<D3D12BackendBuffer>(resource, m_stagingBuffer->getDesc());
       next.mapped = static_cast<uint8_t*>(mapped);
@@ -1114,6 +1121,42 @@ namespace dxup::d3d12 {
     return m_spareRegistered;
   }
 
+  namespace {
+    // D24S8 texels of a row, 16 at a time, from and to Direct3D 12's planes.
+    // Both return how many they made: the caller does the rest one by one.
+    uint32_t joinDepthStencil(const uint32_t* depth, const uint8_t* stencil, uint32_t width, uint8_t* out) {
+      const __m128i zero = _mm_setzero_si128(), mask = _mm_set1_epi32(0x00ffffff);
+      uint32_t x = 0;
+      for (; x + 16 <= width; x += 16) {
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(stencil + x));
+        const __m128i low = _mm_unpacklo_epi8(zero, s), high = _mm_unpackhi_epi8(zero, s);
+        const __m128i top[4] = { _mm_unpacklo_epi16(zero, low), _mm_unpackhi_epi16(zero, low),
+                                 _mm_unpacklo_epi16(zero, high), _mm_unpackhi_epi16(zero, high) };
+        for (uint32_t i = 0; i < 4; i++) {
+          const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(depth + x + i * 4));
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(x + i * 4) * 4), _mm_or_si128(_mm_and_si128(d, mask), top[i]));
+        }
+      }
+      return x;
+    }
+
+    uint32_t splitDepthStencil(const uint8_t* in, uint32_t width, uint32_t* depth, uint8_t* stencil) {
+      const __m128i mask = _mm_set1_epi32(0x00ffffff);
+      uint32_t x = 0;
+      for (; x + 16 <= width; x += 16) {
+        __m128i top[4];
+        for (uint32_t i = 0; i < 4; i++) {
+          const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + size_t(x + i * 4) * 4));
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + x + i * 4), _mm_and_si128(v, mask));
+          top[i] = _mm_srli_epi32(v, 24);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(stencil + x),
+          _mm_packus_epi16(_mm_packs_epi32(top[0], top[1]), _mm_packs_epi32(top[2], top[3])));
+      }
+      return x;
+    }
+  }
+
   uint8_t* D3D12BackendImage::mapStaging(uint32_t subresource, MapMode mode, ImageSubresourceLayout& layout) {
     const uint32_t subresources = getMipLevelCount() * getArraySubresourceCount();
     if (!m_stagingBuffer || subresource >= subresources || subresource >= m_staging.footprints.size())
@@ -1138,7 +1181,7 @@ namespace dxup::d3d12 {
       const auto* depthRow = reinterpret_cast<const uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       const uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       uint8_t* out = texels.data() + size_t(y) * rowPitch;
-      for (uint32_t x = 0; x < width; x++) {
+      for (uint32_t x = m_interleavedTexelSize == 4 ? joinDepthStencil(depthRow, stencilRow, width, out) : 0; x < width; x++) {
         if (m_interleavedTexelSize == 4) {
           const uint32_t value = (depthRow[x] & 0x00FFFFFFu) | (uint32_t(stencilRow[x]) << 24);
           std::memcpy(out + x * 4, &value, 4);
@@ -1172,7 +1215,7 @@ namespace dxup::d3d12 {
       auto* depthRow = reinterpret_cast<uint32_t*>(m_mappedData + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch);
       uint8_t* stencilRow = m_mappedData + stencil.Offset + size_t(y) * stencil.Footprint.RowPitch;
       const uint8_t* in = texels.data() + size_t(y) * rowPitch;
-      for (uint32_t x = 0; x < width; x++) {
+      for (uint32_t x = m_interleavedTexelSize == 4 ? splitDepthStencil(in, width, depthRow, stencilRow) : 0; x < width; x++) {
         if (m_interleavedTexelSize == 4) {
           uint32_t value = 0;
           std::memcpy(&value, in + x * 4, 4);
@@ -2017,6 +2060,8 @@ namespace dxup::d3d12 {
     m_textureAllocator->shutdown();
     m_bufferAllocator->shutdown();
     m_dynamicBufferAllocator->shutdown();
+    m_stagingAllocator->shutdown();
+    m_stagingWriteAllocator->shutdown();
     logPsoStats("device destroyed");
 #endif
   }
@@ -2945,7 +2990,7 @@ namespace dxup::d3d12 {
      || static_cast<D3D12BackendBuffer*>(buffer.get())->isSuballocated())
       return false;
 
-    if (!isReusableUploadBuffer(desc) || desc.size > kMaxRecycledBytes / 4)
+    if (!isReusableUploadBuffer(desc) || desc.size > kMaxRecycledSize)
       return false;
     // Command lists and buffer views keep buffers through the retire owner
     // (which the reference count above does not see): one they still hold
@@ -3229,11 +3274,20 @@ namespace dxup::d3d12 {
           allocator = m_bufferAllocator.get();
         else if (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD && desc.usage == ResourceUsage::Dynamic)
           allocator = m_dynamicBufferAllocator.get();
+        else if (desc.usage == ResourceUsage::Staging)
+          allocator = (static_cast<uint32_t>(desc.cpuAccess) & static_cast<uint32_t>(CpuAccess::Read))
+            ? m_stagingAllocator.get() : m_stagingWriteAllocator.get();
       }
       hitch.rename(allocator ? "createBuffer (placed)" : "createBuffer (committed)");
-      if (allocator && allocator->createPlaced(m_device.Get(), resourceDesc, initialState, nullptr, resource))
+      if (allocator && allocator->createPlaced(m_device.Get(), resourceDesc, initialState, nullptr, resource)) {
         hr = S_OK;
-      else {
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead = { 0, 0 };
+        if (desc.usage == ResourceUsage::Staging && desc.size > kUnclearedStaging && SUCCEEDED(resource->Map(0, &noRead, &mapped)) && mapped) {
+          std::memset(mapped, 0, size_t(desc.size));
+          resource->Unmap(0, nullptr);
+        }
+      } else {
         hr = m_device->CreateCommittedResource(
           &heapProps, sharedBuffer ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE,
           &resourceDesc, initialState,
@@ -3497,6 +3551,7 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12Resource> resource;
     HRESULT hr = E_FAIL;
     uint32_t lazyTiles = 0;
+    bool unfilled = false;
     // Render targets and depth buffers of their own resource: one dropped a
     // moment ago with this description comes back (D3D12ImageRecycler).
     constexpr uint32_t kSharedMiscRecycle = 0x2 | 0x200 | 0x100 | 0x800;
@@ -3523,8 +3578,14 @@ namespace dxup::d3d12 {
         && resourceDesc.SampleDesc.Count == 1
         && !(desc.miscFlags & kSharedMisc)
         && !m_gpuSyncValidationEnabled;
-      if (placeable && m_textureAllocator->createPlaced(m_device.Get(), resourceDesc, initialState, clearValue, resource))
+      if (placeable && m_textureAllocator->createPlaced(m_device.Get(), resourceDesc, initialState, clearValue, resource,
+            desc.initialData ? UINT64_MAX : kMaxPlacedUnfilled))
         hr = S_OK;
+      else if (placeable && !desc.initialData && getImagePlaneCount(desc.format) == 1
+            && m_textureAllocator->createPlaced(m_device.Get(), resourceDesc, initialState, clearValue, resource)) {
+        hr = S_OK;
+        unfilled = true;
+      }
       else if (!shared && (resource = createLazyTarget(resourceDesc, initialState, clearValue, lazyTiles)))
         hr = S_OK;
       else {
@@ -3551,6 +3612,8 @@ namespace dxup::d3d12 {
       desc,
       (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0);
     image->setCurrentState(recycled ? recycledStates.all : initialState);
+    if (unfilled)
+      image->setUnfilled(image->getSubresourceCount());
     for (uint32_t i = 0; i < recycledStates.each.size() && i < image->getSubresourceCount(); i++)
       image->setSubresourceState(i, recycledStates.each[i]);
     image->m_lazyTiles.store(lazyTiles, std::memory_order_release);
@@ -3681,13 +3744,20 @@ namespace dxup::d3d12 {
     bufferDesc.SampleDesc.Count = 1;
     bufferDesc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ComPtr<ID3D12Resource> resource;
-    HRESULT hr = m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc,
-      D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
-    if (SUCCEEDED(hr))
-      memstats::track(m_device.Get(), resource.Get(), memstats::Internal);
+    const bool placed = !m_gpuSyncValidationEnabled
+      && m_stagingAllocator->createPlaced(m_device.Get(), bufferDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, resource);
+    HRESULT hr = S_OK;
+    if (!placed) {
+      hr = m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
+      if (SUCCEEDED(hr))
+        memstats::track(m_device.Get(), resource.Get(), memstats::Internal);
+    }
     void* mapped = nullptr;
     if (SUCCEEDED(hr))
       hr = resource->Map(0, nullptr, &mapped);
+    if (placed && !desc.initialData && totalSize > kUnclearedStaging && SUCCEEDED(hr) && mapped)
+      std::memset(mapped, 0, size_t(totalSize));
     if (FAILED(hr) || !mapped) {
       logMessage(LogLevel::Error, "createStagingImage failed hr=0x%08X size=%llu", hr,
         static_cast<unsigned long long>(totalSize));
@@ -3699,7 +3769,7 @@ namespace dxup::d3d12 {
     auto buffer = std::make_shared<D3D12BackendBuffer>(resource, stagingBufferDesc);
     auto image = std::make_shared<D3D12BackendImage>(std::move(resource), desc, false);
     image->initStaging(std::move(buffer), std::move(layout), static_cast<uint8_t*>(mapped), m_device.Get(),
-      m_stagingSpareRegistry);
+      m_stagingSpareRegistry, m_stagingAllocator);
     return BackendRetireQueue::wrap<IBackendImage>(m_retireQueue, std::move(image));
 #else
     (void)textureDesc;
@@ -4186,6 +4256,13 @@ namespace dxup::d3d12 {
     ProbeBytecode partner;
 
     if (stage == ShaderStage::Vertex) {
+      // Without a position (a geometry shader or stream output follows) it
+      // makes no pipeline with a pixel shader.
+      if (dxbc::readSignature(code, codeSize, true, signature)
+       && std::none_of(signature.elements.begin(), signature.elements.end(),
+            [](const auto& element) { return element.systemValue == D3D_NAME_POSITION; }))
+        return;
+      signature = {};
       // Every attribute from one buffer as four 32-bit components.
       if (dxbc::readSignature(code, codeSize, false, signature)) {
         for (const auto& element : signature.elements) {
@@ -6184,7 +6261,7 @@ namespace dxup::d3d12 {
         list.reserve(copies.size());
         for (auto& copy : copies) {
           ID3D12Resource* source = static_cast<D3D12BackendBuffer*>(copy.upload.get())->getResource();
-          list.push_back({ std::move(copy.upload), source, copy.subresource, copy.footprint, nullptr });
+          list.push_back({ std::move(copy.upload), source, copy.subresource, copy.footprint, nullptr, copy.top });
         }
         const uint64_t value = m_initialCopies->record(image->getResource(), list.data(), list.size(), copied);
         copies.clear();
@@ -6212,10 +6289,43 @@ namespace dxup::d3d12 {
       while (last + 1 < count && endOf(last + 1) - start <= kInitialUploadChunk / 2)
         last++;
       const uint64_t bytes = endOf(last) - start;
-      if (copyQueue)
-        m_initialCopies->waitForRoom(bytes, kInitialUploadsInFlight);
-      else
-        waitForInitialUploads(bytes);
+      auto makeRoom = [&](uint64_t size) {
+        if (copyQueue)
+          m_initialCopies->waitForRoom(size, kInitialUploadsInFlight);
+        else
+          waitForInitialUploads(size);
+      };
+      if (bytes > kInitialUploadPart && footprints[first].Footprint.Depth == 1) {
+        const auto& whole = footprints[first].Footprint;
+        const uint32_t rowHeight = whole.Height / rows[first];   // 4 of block formats
+        const uint32_t partRows = uint32_t(kInitialUploadPart / whole.RowPitch);
+        for (uint32_t row = 0; row < rows[first]; row += partRows) {
+          const uint32_t count = (std::min)(partRows, rows[first] - row);
+          const uint64_t size = uint64_t(count) * whole.RowPitch;
+          makeRoom(size);
+          InitialUpload upload;
+          if (!allocateInitialUpload(size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, upload))
+            return false;
+          const uint8_t* src = static_cast<const uint8_t*>(data[first].data) + size_t(row) * data[first].rowPitch;
+          if (rowBytes[first] == whole.RowPitch && data[first].rowPitch == whole.RowPitch) {
+            copyToUpload(upload.data, src, size_t(size));
+          } else {
+            for (uint32_t i = 0; i < count; i++)
+              std::memcpy(upload.data + size_t(i) * whole.RowPitch, src + size_t(i) * data[first].rowPitch, size_t(rowBytes[first]));
+          }
+          copies.push_back({ upload.buffer, first, footprints[first], row * rowHeight });
+          copies.back().footprint.Offset = upload.offset;
+          copies.back().footprint.Footprint.Height = count * rowHeight;
+          copied += size;
+          if (copied >= kInitialUploadsPerRecord && !record())
+            return false;
+        }
+        first++;
+        if (first == count && !copies.empty() && !record())
+          return false;
+        continue;
+      }
+      makeRoom(bytes);
       InitialUpload upload;
       if (!allocateInitialUpload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, upload))
         return false;
@@ -6227,13 +6337,13 @@ namespace dxup::d3d12 {
           const uint8_t* slice = src + size_t(z) * data[i].slicePitch;
           uint8_t* dstSlice = dst + size_t(z) * rows[i] * footprint.RowPitch;
           if (rowBytes[i] == footprint.RowPitch && data[i].rowPitch == footprint.RowPitch) {
-            std::memcpy(dstSlice, slice, size_t(rowBytes[i]) * rows[i]);
+            copyToUpload(dstSlice, slice, size_t(rowBytes[i]) * rows[i]);
             continue;
           }
           for (uint32_t row = 0; row < rows[i]; row++)
             std::memcpy(dstSlice + size_t(row) * footprint.RowPitch, slice + size_t(row) * data[i].rowPitch, size_t(rowBytes[i]));
         }
-        copies.push_back({ upload.buffer, i, footprints[i] });
+        copies.push_back({ upload.buffer, i, footprints[i], 0 });
         copies.back().footprint.Offset = upload.offset + (footprints[i].Offset - start);
       }
       copied += bytes;
@@ -6269,7 +6379,7 @@ namespace dxup::d3d12 {
         InitialUpload upload;
         if (!allocateInitialUpload(bytes, 256, upload))
           return false;
-        std::memcpy(upload.data, static_cast<const uint8_t*>(data) + done, size_t(bytes));
+        copyToUpload(upload.data, static_cast<const uint8_t*>(data) + done, size_t(bytes));
         ID3D12Resource* source = static_cast<D3D12BackendBuffer*>(upload.buffer.get())->getResource();
         const D3D12InitialCopyQueue::BufferCopy copy = { std::move(upload.buffer), source, upload.offset,
           buffer->getOffset() + done, bytes };
@@ -6289,7 +6399,7 @@ namespace dxup::d3d12 {
       InitialUpload upload;
       if (!allocateInitialUpload(bytes, 256, upload))
         return false;
-      std::memcpy(upload.data, static_cast<const uint8_t*>(data) + done, size_t(bytes));
+      copyToUpload(upload.data, static_cast<const uint8_t*>(data) + done, size_t(bytes));
       copies.push_back({ upload.buffer, upload.offset, done, bytes });
       done += bytes;
       copied += bytes;

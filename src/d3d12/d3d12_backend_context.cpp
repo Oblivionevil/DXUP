@@ -3,6 +3,14 @@
 #include "d3d12_cs_thread.h"
 #include "../util/util_types.h"
 #include "../util/util_paths.h"
+#include "../util/util_upload_copy.h"
+#ifdef _WIN32
+#include "mipgen_vs.h"
+#include "mipgen_1d_ps.h"
+#include "mipgen_2d_ps.h"
+#include "mipgen_3d_ps.h"
+#include "draw_auto_cs.h"
+#endif
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -3765,6 +3773,96 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  bool D3D12BackendContext::writeDrawAutoArguments(D3D12BackendBuffer* buffer, uint32_t stride, uint64_t& offset) {
+    if (m_drawAutoFailed)
+      return false;
+    if (!m_drawAutoPso) {
+      m_drawAutoFailed = true;   // until all of it is there
+      auto* device = m_device->getDevice();
+      D3D12_ROOT_PARAMETER params[3] = {};
+      params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+      params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+      params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      params[2].Constants.Num32BitValues = 1;
+      D3D12_ROOT_SIGNATURE_DESC desc = {};
+      desc.NumParameters = 3;
+      desc.pParameters = params;
+      ComPtr<ID3DBlob> serialized, errors;
+      HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), errors.GetAddressOf());
+      if (SUCCEEDED(hr))
+        hr = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&m_drawAutoRootSignature));
+      D3D12_HEAP_PROPERTIES heap = {};
+      heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC arguments = {};
+      arguments.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      arguments.Width = kDrawAutoSlots * sizeof(D3D12_DRAW_ARGUMENTS);
+      arguments.Height = 1;
+      arguments.DepthOrArraySize = 1;
+      arguments.MipLevels = 1;
+      arguments.SampleDesc.Count = 1;
+      arguments.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      arguments.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      if (SUCCEEDED(hr))
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &arguments, D3D12_RESOURCE_STATE_COMMON, nullptr,
+          IID_PPV_ARGS(&m_drawAutoArguments));
+      if (SUCCEEDED(hr)) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
+        pso.pRootSignature = m_drawAutoRootSignature.Get();
+        pso.CS = { g_draw_auto_cs, sizeof(g_draw_auto_cs) };
+        hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_drawAutoPso));
+      }
+      if (FAILED(hr)) {
+        logMessage(LogLevel::Error, "DrawAuto: no pass for the vertex count (0x%08x %s), it is read back", static_cast<unsigned>(hr),
+          errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+        return false;
+      }
+      m_drawAutoFailed = false;
+    }
+
+    ID3D12Resource* counter = buffer->streamOutputCounter();
+    transitionStreamOutputCounter(buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    holdBatchResource(counter);
+    holdBatchResource(m_drawAutoArguments.Get());
+    flushBarriers();
+    offset = uint64_t(m_drawAutoSlot) * sizeof(D3D12_DRAW_ARGUMENTS);
+    m_drawAutoSlot = (m_drawAutoSlot + 1) % kDrawAutoSlots;
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = m_drawAutoArguments.Get();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = m_drawAutoState;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    m_cmdList->ResourceBarrier(1, &barrier);
+    // DXUP's own work: whatever the application's predicate.
+    const bool paused = pausePredication();
+    m_cmdList->SetComputeRootSignature(m_drawAutoRootSignature.Get());
+    m_cmdList->SetPipelineState(m_drawAutoPso.Get());
+    m_cmdList->SetComputeRootShaderResourceView(0, counter->GetGPUVirtualAddress());
+    m_cmdList->SetComputeRootUnorderedAccessView(1, m_drawAutoArguments->GetGPUVirtualAddress() + offset);
+    m_cmdList->SetComputeRoot32BitConstants(2, 1, &stride, 0);
+    m_cmdList->Dispatch(1, 1, 1);
+    resumePredication(paused);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    m_cmdList->ResourceBarrier(1, &barrier);
+    m_drawAutoState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    // A buffer that is still a stream output target keeps being written.
+    for (uint32_t i = 0; i < m_soBufferCount; i++) {
+      if (m_soBuffers[i] == buffer)
+        transitionStreamOutputCounter(buffer, D3D12_RESOURCE_STATE_STREAM_OUT);
+    }
+    // The application's pipeline and compute bindings again; the graphics
+    // bindings were not touched.
+    if (m_computeRootSignature)
+      m_cmdList->SetComputeRootSignature(m_computeRootSignature);
+    invalidateRootCache(true);
+    markDescriptorStageDirty(static_cast<uint32_t>(ShaderStage::Compute));
+    m_psoDirtyAfterFlush = true;
+    return true;
+  }
+#endif
+
   uint64_t D3D12BackendContext::getStreamOutputFilledSize(IBackendBuffer* buffer) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
@@ -3830,7 +3928,26 @@ namespace dxup::d3d12 {
     prepareShaderAccess(false);
     if (!vertexBuffer || !stride)
       return;
-    // D3D12 has no DrawAuto: read back how much stream output wrote.
+    // Direct3D 12 has no DrawAuto. A buffer stream output never wrote draws
+    // nothing.
+    auto* d3d12Buffer = static_cast<D3D12BackendBuffer*>(vertexBuffer);
+    if (!d3d12Buffer->streamOutputCounter() || m_deviceRemoved)
+      return;
+    if (m_graphicsPipelineFailed)
+      return m_device->noteFailedPipelineDraw();
+    uint64_t arguments = 0;
+    if (writeDrawAutoArguments(d3d12Buffer, stride, arguments)) {
+      if (m_drawCapture)
+        captureDraw(false, 0, 0, 0, 0, 0);   // (not drawn again: the arguments are the GPU's)
+      commitDescriptorBindings();
+      flushCommandBarriers();
+      m_cmdList->ExecuteIndirect(m_device->getDrawIndirectSignature(), 1, m_drawAutoArguments.Get(), arguments, nullptr, 0);
+      m_drawOpsSinceFlush++;
+      submitIfGpuIdle();
+      if (m_drawOpsSinceFlush >= kDrawOpsFlushThreshold) flush();
+      return;
+    }
+    // Without the pass: read back how much stream output wrote.
     const uint64_t filledSize = getStreamOutputFilledSize(vertexBuffer);
     const uint32_t vertexCount = static_cast<uint32_t>(filledSize / stride);
     if (vertexCount)
@@ -4367,7 +4484,7 @@ namespace dxup::d3d12 {
     // memory changes otherwise (swap chain buffers, lazily committed ones)
     // still mark them.
     ShaderAccessTransitionScope shaderAccess(m_shaderAccessTransition,
-      !image->isRetargetable() && !image->isLazyUncommitted());
+      !image->isRetargetable() && !image->isLazyUncommitted() && !image->anyUnfilled());
     if (needed == kShaderReadState && !m_copyOnly && image->hasUniformState()
      && (image->getCurrentState() == D3D12_RESOURCE_STATE_COPY_DEST || image->getCurrentState() == D3D12_RESOURCE_STATE_COMMON)
      && image->isPlainTexture())
@@ -4945,6 +5062,9 @@ namespace dxup::d3d12 {
     const uint64_t value = m_device->initialCopies()->record(image->getResource(), &copy, 1, bytes);
     if (!value)
       return false;
+    upload->copyQueueValue = value;
+    if (image->anyUnfilled())
+      image->noteFilled(index);
     image->setCopyFence(value);
     noteFilledImage(image);
     noteImageWrite(image);
@@ -5440,7 +5560,7 @@ namespace dxup::d3d12 {
       srcLoc.pResource = static_cast<D3D12BackendBuffer*>(copies[i].upload.get())->getResource();
       srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
       srcLoc.PlacedFootprint = copies[i].footprint;
-      m_cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+      m_cmdList->CopyTextureRegion(&dstLoc, 0, copies[i].top, 0, &srcLoc, nullptr);
       m_copyOpsSinceFlush++;
       if (m_pendingUploads.empty() || m_pendingUploads.back() != copies[i].upload)
         m_pendingUploads.push_back(copies[i].upload);
@@ -5499,6 +5619,62 @@ namespace dxup::d3d12 {
       m_pendingRetired.push_back(image);
     }
     m_filledTaken.clear();
+  }
+
+  void D3D12BackendContext::clearUnfilled(D3D12BackendImage* image) {
+    const std::vector<uint8_t> unfilled = image->takeUnfilled();
+    if (std::find(unfilled.begin(), unfilled.end(), uint8_t(1)) == unfilled.end())
+      return;
+    auto* device = m_device->getDevice();
+    const D3D12_RESOURCE_DESC desc = image->getTextureDesc();
+    uint64_t largest = 0;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(unfilled.size());
+    for (uint32_t i = 0; i < unfilled.size(); i++) {
+      UINT64 bytes = 0;
+      if (unfilled[i])
+        device->GetCopyableFootprints(&desc, i, 1, 0, &footprints[i], nullptr, nullptr, &bytes);
+      if (bytes != UINT64_MAX)
+        largest = (std::max)(largest, uint64_t(bytes));
+    }
+    if (m_zerosSize < largest) {
+      retireResource(m_zeros);
+      m_zerosSize = 0;
+      // A resource of its own: zeros.
+      D3D12_HEAP_PROPERTIES heap = {};
+      heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC buffer = {};
+      buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      buffer.Width = largest;
+      buffer.Height = 1;
+      buffer.DepthOrArraySize = 1;
+      buffer.MipLevels = 1;
+      buffer.SampleDesc.Count = 1;
+      buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(&m_zeros))))
+        return;
+      m_zerosSize = largest;
+    }
+    holdBatchResource(m_zeros.Get());
+    holdBatchResource(image->getResource());
+    transitionResource(image, D3D12_RESOURCE_STATE_COPY_DEST);
+    flushBarriers();
+    const bool paused = pausePredication();
+    for (uint32_t i = 0; i < unfilled.size(); i++) {
+      if (!unfilled[i])
+        continue;
+      D3D12_TEXTURE_COPY_LOCATION to = {};
+      to.pResource = image->getResource();
+      to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      to.SubresourceIndex = i;
+      D3D12_TEXTURE_COPY_LOCATION from = {};
+      from.pResource = m_zeros.Get();
+      from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      from.PlacedFootprint = footprints[i];
+      m_cmdList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    resumePredication(paused);
+    m_copyOpsSinceFlush++;
   }
 
   void D3D12BackendContext::waitForInitialCopies() {
@@ -5699,6 +5875,11 @@ namespace dxup::d3d12 {
         std::remove_if(m_inFlightUploads.begin(), m_inFlightUploads.end(),
           [this, completed](FencedUpload& upload) {
             if (completed < upload.fenceValue)
+              return false;
+            // The copy queue may still read it, or hold it: dropped now, the
+            // next large upload would take new memory.
+            if (const uint64_t copy = static_cast<D3D12BackendBuffer*>(upload.buffer.get())->copyQueueValue;
+                copy && m_device->initialCopies() && !m_device->initialCopies()->letGoOf(copy))
               return false;
             if (perfStatsEnabled() && !m_copyOnly)
               m_perfIntervalCompletedUploads++;
@@ -6554,7 +6735,7 @@ namespace dxup::d3d12 {
             restoreBoundBufferState(d3d12Buffer);
             return;
           }
-          std::memcpy(ptr, static_cast<const uint8_t*>(regions[i].data) + done, static_cast<size_t>(piece));
+          copyToUpload(ptr, static_cast<const uint8_t*>(regions[i].data) + done, static_cast<size_t>(piece));
           markGpuUse(stagingUse);
           transitionResource(d3d12Buffer, D3D12_RESOURCE_STATE_COPY_DEST);
           holdBatchResource(d3d12Buffer->getResource());
@@ -6581,7 +6762,7 @@ namespace dxup::d3d12 {
         continue;
 
       relativeOffset = alignUp(relativeOffset, kUploadAlignment);
-      std::memcpy(static_cast<uint8_t*>(uploadPtr) + relativeOffset, regions[i].data, static_cast<size_t>(regions[i].size));
+      copyToUpload(static_cast<uint8_t*>(uploadPtr) + relativeOffset, regions[i].data, static_cast<size_t>(regions[i].size));
 
       UploadedRegion uploaded = {};
       uploaded.dstOffset = regions[i].offset;
@@ -8758,58 +8939,10 @@ namespace dxup::d3d12 {
       return;
     }
 
-    // Compile fullscreen triangle VS
-    static const char kMipGenVsSrc[] =
-      "void main(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0) {\n"
-      "  uv = float2((id << 1) & 2, id & 2);\n"
-      "  pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);\n"
-      "  uv.y = 1.0 - uv.y;\n"
-      "}\n";
-
-    hr = D3DCompile(kMipGenVsSrc, sizeof(kMipGenVsSrc) - 1, "mipgen_vs", nullptr, nullptr,
-      "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-      m_mipGenVsBytecode.ReleaseAndGetAddressOf(), errorBlob.ReleaseAndGetAddressOf());
-    if (FAILED(hr)) {
-      logMessage(LogLevel::Error, "MipGen VS compile failed: 0x%08x %s",
-        hr, errorBlob ? (const char*)errorBlob->GetBufferPointer() : "");
-      return;
-    }
-
-    // Linear downsampling: pixel centres of the smaller mip fall between
-    // two (2D: 2x2, 3D: 2x2x2) texels of the larger one.
-    static const char kMipGenPsSrc[] =
-      "#if DIM == 0\n"
-      "Texture1DArray<float4> srcTex : register(t0);\n"
-      "#elif DIM == 1\n"
-      "Texture2DArray<float4> srcTex : register(t0);\n"
-      "#else\n"
-      "Texture3D<float4> srcTex : register(t0);\n"
-      "#endif\n"
-      "SamplerState samp : register(s0);\n"
-      "cbuffer slice : register(b0) { float sliceDepth; };\n"
-      "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
-      "#if DIM == 0\n"
-      "  return srcTex.SampleLevel(samp, float2(uv.x, 0.0), 0.0);\n"
-      "#elif DIM == 1\n"
-      "  return srcTex.SampleLevel(samp, float3(uv, 0.0), 0.0);\n"
-      "#else\n"
-      "  return srcTex.SampleLevel(samp, float3(uv, sliceDepth), 0.0);\n"
-      "#endif\n"
-      "}\n";
-
-    static const char* const kDimensions[] = { "0", "1", "2" };
-    for (uint32_t dim = 0; dim < 3; dim++) {
-      const D3D_SHADER_MACRO defines[] = { { "DIM", kDimensions[dim] }, { nullptr, nullptr } };
-      hr = D3DCompile(kMipGenPsSrc, sizeof(kMipGenPsSrc) - 1, "mipgen_ps", defines, nullptr,
-        "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-        m_mipGenPsBytecode[dim].ReleaseAndGetAddressOf(), errorBlob.ReleaseAndGetAddressOf());
-      if (FAILED(hr)) {
-        logMessage(LogLevel::Error, "MipGen PS compile failed: 0x%08x %s",
-          hr, errorBlob ? (const char*)errorBlob->GetBufferPointer() : "");
-        m_mipGenRootSignature.Reset();
-        return;
-      }
-    }
+    m_mipGenVsBytecode = { g_mipgen_vs, sizeof(g_mipgen_vs) };
+    m_mipGenPsBytecode[0] = { g_mipgen_1d_ps, sizeof(g_mipgen_1d_ps) };
+    m_mipGenPsBytecode[1] = { g_mipgen_2d_ps, sizeof(g_mipgen_2d_ps) };
+    m_mipGenPsBytecode[2] = { g_mipgen_3d_ps, sizeof(g_mipgen_3d_ps) };
 
     logMessage(LogLevel::Info, "MipGen resources initialized successfully");
 #endif
@@ -8822,13 +8955,13 @@ namespace dxup::d3d12 {
     if (it != m_mipGenPsoCache.end())
       return it->second.Get();
 
-    if (!m_mipGenVsBytecode || !m_mipGenPsBytecode[dimension] || !m_mipGenRootSignature)
+    if (!m_mipGenRootSignature)
       return nullptr;
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = m_mipGenRootSignature.Get();
-    psoDesc.VS = { m_mipGenVsBytecode->GetBufferPointer(), m_mipGenVsBytecode->GetBufferSize() };
-    psoDesc.PS = { m_mipGenPsBytecode[dimension]->GetBufferPointer(), m_mipGenPsBytecode[dimension]->GetBufferSize() };
+    psoDesc.VS = m_mipGenVsBytecode;
+    psoDesc.PS = m_mipGenPsBytecode[dimension];
     psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -9076,7 +9209,7 @@ namespace dxup::d3d12 {
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = m_mipGenRootSignature.Get();
-    psoDesc.VS = { m_mipGenVsBytecode->GetBufferPointer(), m_mipGenVsBytecode->GetBufferSize() };
+    psoDesc.VS = m_mipGenVsBytecode;
     psoDesc.PS = { blob->GetBufferPointer(), blob->GetBufferSize() };
     psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     psoDesc.SampleMask = UINT_MAX;
@@ -9238,7 +9371,7 @@ namespace dxup::d3d12 {
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = m_mipGenRootSignature.Get();
-    psoDesc.VS = { m_mipGenVsBytecode->GetBufferPointer(), m_mipGenVsBytecode->GetBufferSize() };
+    psoDesc.VS = m_mipGenVsBytecode;
     psoDesc.PS = { blob->GetBufferPointer(), blob->GetBufferSize() };
     psoDesc.SampleMask = UINT_MAX;
     psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -9805,6 +9938,8 @@ namespace dxup::d3d12 {
     }
     if (image->isLazyUncommitted() && lazyCommitDue(newState))
       commitLazyImage(image);
+    if (image->anyUnfilled())
+      clearUnfilled(image);
     if (memstats::enabled() && (newState & kImageWriteStates))
       memstats::noteWritten(image->getResource());
     if (newState & kImageWriteStates)
@@ -9859,6 +9994,8 @@ namespace dxup::d3d12 {
     }
     if (image->isLazyUncommitted() && lazyCommitDue(newState))
       commitLazyImage(image);
+    if (image->anyUnfilled())
+      clearUnfilled(image);
     if (memstats::enabled() && (newState & kImageWriteStates))
       memstats::noteWritten(image->getResource());
     if (newState & kImageWriteStates)
@@ -9917,6 +10054,8 @@ namespace dxup::d3d12 {
     }
     if (image->isLazyUncommitted() && lazyCommitDue(newState))
       commitLazyImage(image);
+    if (image->anyUnfilled())
+      clearUnfilled(image);
     if (memstats::enabled() && (newState & kImageWriteStates))
       memstats::noteWritten(image->getResource());
     if (newState & kImageWriteStates)
@@ -9957,6 +10096,8 @@ namespace dxup::d3d12 {
     }
     if (image->isLazyUncommitted() && lazyCommitDue(newState))
       commitLazyImage(image);
+    if (image->anyUnfilled())
+      clearUnfilled(image);
     if (memstats::enabled() && (newState & kImageWriteStates))
       memstats::noteWritten(image->getResource());
     if (newState & kImageWriteStates)
@@ -10216,6 +10357,7 @@ namespace dxup::d3d12 {
 
   void D3D12BackendContext::resetCommandList() {
     HitchScope hitch("backend resetCommandList");
+    m_drawAutoState = D3D12_RESOURCE_STATE_COMMON;
     bool asyncReset = m_commandAllocatorCount > 1;
     uint64_t waitFenceValue = m_fenceValue;
     bool waitedForGpu = false;

@@ -111,7 +111,7 @@ namespace dxup::d3d12 {
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = m_mipGenRootSignature.Get();
-    psoDesc.VS = { m_mipGenVsBytecode->GetBufferPointer(), m_mipGenVsBytecode->GetBufferSize() };
+    psoDesc.VS = m_mipGenVsBytecode;
     psoDesc.PS = { blob->GetBufferPointer(), blob->GetBufferSize() };
     psoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     psoDesc.SampleMask = UINT_MAX;

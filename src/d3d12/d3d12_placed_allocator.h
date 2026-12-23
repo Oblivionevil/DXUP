@@ -46,10 +46,12 @@ namespace dxup::d3d12 {
     static constexpr uint64_t kDefaultHeapSize = 64ull << 20;
 
     // Larger resources than maxPlacedSize take a committed resource of
-    // their own.
+    // their own. custom: memory as that of heapType, but the resources may
+    // be in any state (GetCustomHeapProperties).
     D3D12PlacedAllocator(D3D12_HEAP_FLAGS heapFlags, uint64_t maxPlacedSize,
-                         D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT, uint64_t heapSize = kDefaultHeapSize)
-    : m_heapFlags(heapFlags), m_maxPlacedSize(maxPlacedSize), m_heapType(heapType), m_heapSize(heapSize),
+                         D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT, uint64_t heapSize = kDefaultHeapSize,
+                         bool custom = false)
+    : m_heapFlags(heapFlags), m_maxPlacedSize(maxPlacedSize), m_heapType(heapType), m_heapSize(heapSize), m_custom(custom),
       m_lowWater((std::min)(heapSize / 2, (std::max)(maxPlacedSize, heapSize / 4))) { }
 
     ~D3D12PlacedAllocator() { shutdown(); }
@@ -106,12 +108,13 @@ namespace dxup::d3d12 {
     }
 
     // Creates resource placed in one of the heaps; false when it does not
-    // fit, and the caller creates a committed resource instead.
+    // fit (or is larger than maxSize), and the caller creates a committed
+    // resource instead.
     bool createPlaced(ID3D12Device* device, D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES state,
-                      const D3D12_CLEAR_VALUE* clearValue, ComPtr<ID3D12Resource>& resource) {
+                      const D3D12_CLEAR_VALUE* clearValue, ComPtr<ID3D12Resource>& resource, uint64_t maxSize = UINT64_MAX) {
       desc.Alignment = 0;
       D3D12_RESOURCE_ALLOCATION_INFO info = allocationInfo(device, desc);
-      if (info.SizeInBytes == UINT64_MAX || !info.SizeInBytes || info.SizeInBytes > m_maxPlacedSize)
+      if (info.SizeInBytes == UINT64_MAX || !info.SizeInBytes || info.SizeInBytes > (std::min)(m_maxPlacedSize, maxSize))
         return false;
 
       Range range;
@@ -126,7 +129,7 @@ namespace dxup::d3d12 {
       auto* releaser = new RangeReleaser(shared_from_this(), range);
       resource->SetPrivateDataInterface(kReleaserGuid, releaser);
       releaser->Release();
-      memstats::attach(resource.Get(), memstats::PlacedResource, m_heapType == D3D12_HEAP_TYPE_UPLOAD, range.size);
+      memstats::attach(resource.Get(), memstats::PlacedResource, m_heapType != D3D12_HEAP_TYPE_DEFAULT, range.size);
       return true;
     }
 
@@ -274,14 +277,17 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12Heap> createHeap(ID3D12Device* device) const {
       D3D12_HEAP_DESC heapDesc = {};
       heapDesc.SizeInBytes = m_heapSize;
-      heapDesc.Properties.Type = m_heapType;
+      if (m_custom)
+        heapDesc.Properties = device->GetCustomHeapProperties(0, m_heapType);
+      else
+        heapDesc.Properties.Type = m_heapType;
       heapDesc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
       heapDesc.Flags = m_heapFlags;
       ComPtr<ID3D12Heap> heap;
       if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(&heap))))
         return nullptr;
       memstats::track(heap.Get(), memstats::PlacedHeap);
-      if (m_heapType == D3D12_HEAP_TYPE_UPLOAD) {
+      if (m_heapType != D3D12_HEAP_TYPE_DEFAULT) {
         // The first Map of a resource in a CPU-visible heap maps the whole
         // heap, 4-5 ms for 64 MB on NVIDIA; the mapping outlives the
         // resource. Here, not on the thread that creates the next buffer.
@@ -296,7 +302,8 @@ namespace dxup::d3d12 {
         ComPtr<ID3D12Resource> resource;
         void* mapped = nullptr;
         const D3D12_RANGE noRead = { 0, 0 };
-        if (SUCCEEDED(device->CreatePlacedResource(heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+        if (SUCCEEDED(device->CreatePlacedResource(heap.Get(), 0, &desc,
+            m_custom ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ,
             nullptr, IID_PPV_ARGS(&resource))))
           resource->Map(0, &noRead, &mapped);
       }
@@ -418,6 +425,7 @@ namespace dxup::d3d12 {
     const uint64_t         m_maxPlacedSize;
     const D3D12_HEAP_TYPE  m_heapType;
     const uint64_t         m_heapSize;
+    const bool             m_custom;
     const uint64_t         m_lowWater;
     std::mutex             m_mutex;
     std::vector<Heap>      m_heaps;

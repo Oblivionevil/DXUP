@@ -172,6 +172,7 @@ namespace dxup {
     if (!m_backend) return nullptr;
 
     ImageDesc backendDesc = convertTexture1DDesc(desc);
+    backendDesc.initialData = initialData != nullptr;
     auto image = m_backend->createImage(backendDesc);
 
     if (image && initialData && image->isCpuAccessible()) {
@@ -240,6 +241,7 @@ namespace dxup {
     if (!m_backend) return nullptr;
 
     ImageDesc backendDesc = convertTexture2DDesc(desc);
+    backendDesc.initialData = initialData != nullptr;
     auto image = m_backend->createImage(backendDesc);
 
     if (image && initialData && image->isCpuAccessible()) {
@@ -323,6 +325,7 @@ namespace dxup {
     if (!m_backend) return nullptr;
 
     ImageDesc backendDesc = convertTexture3DDesc(desc);
+    backendDesc.initialData = initialData != nullptr;
     auto image = m_backend->createImage(backendDesc);
 
     if (image && initialData && image->isCpuAccessible()) {

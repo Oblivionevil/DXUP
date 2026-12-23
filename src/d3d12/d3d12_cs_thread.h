@@ -338,6 +338,10 @@ namespace dxup {
     void* mapBuffer(IBackendBuffer* buffer, MapMode mode) override;
     void unmapBuffer(IBackendBuffer* buffer) override;
     void updateBuffer(IBackendBuffer* buffer, uint64_t offset, uint64_t size, const void* data) override;
+    // Larger ones go straight into upload memory here, not through a copy
+    // for the worker.
+    static constexpr uint64_t kDirectUpdateBytes = 64ull << 10;
+    bool updateThroughUpload(IBackendBuffer* buffer, uint64_t offset, uint64_t size, const uint8_t* data);
     void updateBufferRegions(IBackendBuffer* buffer, const BufferUpdateRegion* regions, uint32_t regionCount) override;
     void retainTemporaryBuffer(Rc<IBackendBuffer> buffer) override;
     void retireAfterGpu(std::vector<std::shared_ptr<void>>& objects) override;

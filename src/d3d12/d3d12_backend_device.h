@@ -357,6 +357,9 @@ namespace dxup::d3d12 {
         m_replayId = static_cast<const D3D12BackendBuffer*>(from)->m_replayId;
     }
     uint32_t inPlaceWrites = 0;
+    // Upload memory: the copy queue's fence value of the last copy from it
+    // (the thread that records).
+    uint64_t copyQueueValue = 0;
 
     D3D12_RESOURCE_STATES getCurrentState() const { return m_sharedState ? *m_sharedState : m_currentState; }
     void setCurrentState(D3D12_RESOURCE_STATES state) {
@@ -567,7 +570,8 @@ namespace dxup::d3d12 {
       std::vector<UINT64>                             rowSizes;
     };
     void initStaging(std::shared_ptr<D3D12BackendBuffer> buffer, StagingLayout layout, uint8_t* mapped,
-                     ID3D12Device* device, std::shared_ptr<D3D12StagingSpareRegistry> spareRegistry);
+                     ID3D12Device* device, std::shared_ptr<D3D12StagingSpareRegistry> spareRegistry,
+                     std::shared_ptr<D3D12PlacedAllocator> allocator);
     // Swaps in memory holding the current contents; the old memory stays a
     // spare until the GPU passed readFence (renameStagingImage).
     bool renameStaging(uint64_t readFence, uint64_t completedFence);
@@ -622,6 +626,17 @@ namespace dxup::d3d12 {
     Fill fill() const { return m_fill; }
     void setFill(Fill fill) { m_fill = fill; }
     uint64_t copyFence() const { return m_copyFence; }
+    // A large texture made without contents in memory others had before:
+    // the subresources nothing was copied into yet. The first use on the
+    // frames' queue finds zeros there (D3D12BackendContext::clearUnfilled),
+    // as in the memory of its own Windows' Direct3D 11 gives large ones.
+    void setUnfilled(uint32_t subresources) { m_unfilled.assign(subresources, 1); m_anyUnfilled = subresources != 0; }
+    bool anyUnfilled() const { return m_anyUnfilled; }
+    void noteFilled(uint32_t subresource) {
+      if (subresource < m_unfilled.size())
+        m_unfilled[subresource] = 0;
+    }
+    std::vector<uint8_t> takeUnfilled() { m_anyUnfilled = false; return std::move(m_unfilled); }
     // Waits in a context's list of written textures (settleFilledImages).
     bool filledNoted() const { return m_filledNoted; }
     void setFilledNoted(bool noted) { m_filledNoted = noted; }
@@ -714,6 +729,7 @@ namespace dxup::d3d12 {
     std::shared_ptr<D3D12StagingSpareRegistry> m_spareRegistry;
     bool                      m_spareRegistered = false;   // in m_spareRegistry->images
     ComPtr<ID3D12Device>      m_stagingDevice;
+    std::shared_ptr<D3D12PlacedAllocator> m_stagingAllocator;
     uint32_t                  m_stagingMaps = 0;
     // Depth-stencil staging images: D3D11 maps depth and stencil
     // interleaved (4 or 8 bytes a texel), D3D12 keeps them in two planes.
@@ -734,6 +750,8 @@ namespace dxup::d3d12 {
     ClearRecord               m_clearRecord;
     uint64_t                  m_copyFence = 0;
     Fill                      m_fill = Fill::Unknown;
+    bool                      m_anyUnfilled = false;
+    std::vector<uint8_t>      m_unfilled;
     bool                      m_filledNoted = false;
     uint32_t                  m_recycleRounds = 0;
     std::weak_ptr<D3D12ImageRecycler> m_recycler;
@@ -1429,6 +1447,9 @@ namespace dxup::d3d12 {
     // Upload memory kept for reuse past a present: in a 32-bit process each
     // byte of it is address space (2 GB without large-address awareness).
     static constexpr uint64_t kMaxRecycledBytes = kSmallAddressSpace ? (32ull << 20) : (256ull << 20);
+    // The largest single one: in 32-bit processes a 1440p video's frame
+    // (a dynamic texture mapped for each), not those of a texture load.
+    static constexpr uint64_t kMaxRecycledSize = kSmallAddressSpace ? (16ull << 20) : (64ull << 20);
     std::atomic<uint64_t> m_recycledBufferBytes{ 0 };   // written under the mutex
     // Under the mutex: plain loads and stores, no locked instruction (a
     // dynamic buffer's rename recycles one); trimRecycledBuffers reads it
@@ -1455,8 +1476,14 @@ namespace dxup::d3d12 {
 
     D3D12UploadSuballocator   m_uploadSuballocator{ D3D12_HEAP_TYPE_UPLOAD };
     D3D12UploadSuballocator   m_defaultSuballocator{ D3D12_HEAP_TYPE_DEFAULT };
+    // Up to 32 MB: a 4096x4096 BC7 texture with its mips has 21. One of its
+    // own made the thread that loads it wait for the kernel (0.6 ms). Those
+    // above 16 without initial data are noted as unfilled: placed ones begin
+    // with what lay there before, and Windows' Direct3D 11 shows zeros in
+    // large ones.
+    static constexpr uint64_t kMaxPlacedUnfilled = 16ull << 20;
     std::shared_ptr<D3D12PlacedAllocator> m_textureAllocator =
-      std::make_shared<D3D12PlacedAllocator>(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, 16ull << 20);
+      std::make_shared<D3D12PlacedAllocator>(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, 32ull << 20);
 #ifdef _WIN32
     // Render targets and depth buffers dropped a moment ago (D3D12ImageRecycler).
     std::shared_ptr<D3D12ImageRecycler> m_imageRecycler = std::make_shared<D3D12ImageRecycler>();
@@ -1473,6 +1500,19 @@ namespace dxup::d3d12 {
     std::shared_ptr<D3D12PlacedAllocator> m_dynamicBufferAllocator =
       std::make_shared<D3D12PlacedAllocator>(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, kSmallAddressSpace ? 8ull << 20 : 32ull << 20,
         D3D12_HEAP_TYPE_UPLOAD, kSmallAddressSpace ? 16ull << 20 : D3D12PlacedAllocator::kDefaultHeapSize);
+    // Staging resources: CPU memory the GPU copies from and to, cached and
+    // write-combined. Games make one for each upload or readback; one of
+    // its own costs a kernel allocation (0.25 ms, Windows' Direct3D 11 few
+    // microseconds).
+    // Small new ones hold what lay there before, as Windows' do; larger ones
+    // are cleared.
+    static constexpr uint64_t kUnclearedStaging = 1ull << 20;
+    static constexpr uint64_t kMaxPlacedStaging = kSmallAddressSpace ? 4ull << 20 : 16ull << 20;
+    static constexpr uint64_t kStagingHeap = kSmallAddressSpace ? 8ull << 20 : 32ull << 20;
+    std::shared_ptr<D3D12PlacedAllocator> m_stagingAllocator = std::make_shared<D3D12PlacedAllocator>(
+      D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, kMaxPlacedStaging, D3D12_HEAP_TYPE_READBACK, kStagingHeap, true);
+    std::shared_ptr<D3D12PlacedAllocator> m_stagingWriteAllocator = std::make_shared<D3D12PlacedAllocator>(
+      D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, kMaxPlacedStaging, D3D12_HEAP_TYPE_UPLOAD, kStagingHeap, true);
   public:
 #ifdef _WIN32
     void trimImageRecycler();
@@ -1489,6 +1529,8 @@ namespace dxup::d3d12 {
       m_textureAllocator->trim();
       m_bufferAllocator->trim();
       m_dynamicBufferAllocator->trim();
+      m_stagingAllocator->trim();
+      m_stagingWriteAllocator->trim();
     }
     D3D12UploadSuballocator& getUploadSuballocator() { return m_uploadSuballocator; }
     // Graphics and compute pipelines made so far (dxup_memory_stats.txt).
@@ -1532,6 +1574,9 @@ namespace dxup::d3d12 {
     // Loads that outrun the GPU wait for it with at most this much on its
     // way: the copies share the queue with the frames, which wait for them.
     static constexpr uint64_t kInitialUploadChunk = kSmallAddressSpace ? 2ull << 20 : 8ull << 20;
+    // Larger subresources go in parts there: they take less address space
+    // at a time, and what is above kMaxRecycledSize would be new each time.
+    static constexpr uint64_t kInitialUploadPart = kSmallAddressSpace ? 4ull << 20 : UINT64_MAX;
     static constexpr uint64_t kInitialUploadsInFlight = kSmallAddressSpace ? 16ull << 20 : 64ull << 20;
     static constexpr uint64_t kInitialUploadsPerRecord = kInitialUploadsInFlight / 2;
     // Textures and buffers from this size on take the copy queue.
