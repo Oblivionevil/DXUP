@@ -953,7 +953,7 @@ namespace dxup::d3d9 {
       default:                             return;
     }
     m_valid = SUCCEEDED(d3d11->CreateQuery(&desc, m_query.put()));
-    if (m_valid && device->worker())
+    if (m_valid && device->mayRecord())
       m_results = std::make_unique<Results>();
   }
 

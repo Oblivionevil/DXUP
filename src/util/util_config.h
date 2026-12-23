@@ -131,10 +131,12 @@ namespace dxup {
   //                                  thread of their own while DXUP's worker
   //                                  records the next (for games DXUP's
   //                                  worker thread limits; see SubmitQueue)
-  //   d3d9.workerThread = true       experimental: Direct3D 8/9 draws are
-  //                                  translated on a thread of their own,
-  //                                  the game's render thread only records
-  //                                  them (see d3d9::Worker)
+  //   d3d9.workerThread = false      Direct3D 8/9 draws are always translated
+  //                                  on the game's render thread (true:
+  //                                  always on a thread of their own, that
+  //                                  one only records them; default: auto,
+  //                                  so once its draws take long, see
+  //                                  d3d9::Worker)
   //   d3d9.backend = d3d12           Direct3D 9 straight on DXUP's D3D12
   //                                  backend, without its d3d11.dll (see
   //                                  legacy_direct.h; default, back to
@@ -284,7 +286,8 @@ namespace dxup {
     bool     d3d9DxupCompiler = true;
     // Direct3D 8/9 calls reach the legacy core on a thread of their own
     // (d3d9.workerThread, see d3d9::Worker).
-    bool     d3d9WorkerThread = false;
+    // -1: once a game draws so much that it pays (Device::considerWorker).
+    int32_t  d3d9WorkerThread = -1;
     // What Direct3D 9, 8 and 7 run on (d3d9.backend, d3d8.backend, ddraw.backend).
     LegacyBackend d3d9Backend = LegacyBackend::D3D12;
     LegacyBackend d3d8Backend = LegacyBackend::D3D12;

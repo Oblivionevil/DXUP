@@ -131,7 +131,7 @@ namespace Dxup.Tests
             Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sharpen = 0\n")[0].Settings.Sharpen == null, "dxgi.sharpen 0 is off");
             Check(more.SpatialSharpness == 0.5f && more.CustomVendorId == "10de" && more.CustomDeviceId == "2684"
                && more.CustomDeviceDesc == "NVIDIA GeForce RTX 4090" && !more.DirectBackBuffer && more.FloatEmulation == "strict"
-               && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread && !more.D3d9Direct && !more.D3d8Direct && !more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks
+               && more.NanDepth == "zero" && more.FxcCompiler && more.D3d9WorkerThread == true && !more.D3d9Direct && !more.D3d8Direct && !more.DdrawDirect && more.SubmitThread && more.RecordThread && !more.PixelOutputMasks
                && !more.BarrierHoisting && more.RelaxedUavBarriers == false && more.LazyTargets == true && more.FastAnisotropy == false,
                 "games.cfg keeps the advanced and Direct3D 7-9 settings");
             Check(more.HighPriority && text.Contains("dxgi.highPriority = true"), "games.cfg keeps the high priority switch");
@@ -168,6 +168,9 @@ namespace Dxup.Tests
             lazy.Set("d3d12.lazyTargets", "yes");
             lazy.Set("d3d12.fastAnisotropy", "fast");
             Check(!lazy.LazyTargets.HasValue && !lazy.FastAnisotropy.HasValue, "d3d12.lazyTargets = yes is DXUP's automatic choice");
+            var worker = GamesConfig.Parse("[game]\ndir = C:\\A\nd3d9.workerThread = false\n\n[game]\ndir = C:\\B\nd3d9.workerThread = auto\n");
+            Check(worker[0].Settings.D3d9WorkerThread == false && GamesConfig.Format(worker).Contains("d3d9.workerThread = false")
+               && !worker[1].Settings.D3d9WorkerThread.HasValue && !new GameSettings().D3d9WorkerThread.HasValue, "d3d9.workerThread off, on and automatic");
             var commented = GamesConfig.Parse("[game]\ndir = C:\\Games\\#1\nname = Foo #1\nenabled = true # on\n"
                 + "d3d11.samplerAnisotropy = 16 # max\ndxgi.customVendorId = 10de # nvidia\n"
                 + "dxgi.customDeviceDesc = Radeon RX 7900 #2\nd3d11.future = x # kept\n");

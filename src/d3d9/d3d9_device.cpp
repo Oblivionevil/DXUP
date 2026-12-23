@@ -7,6 +7,7 @@
 #include "../util/util_types.h"
 
 #include <algorithm>
+#include <thread>
 #include <cmath>
 
 namespace dxup::d3d9 {
@@ -427,12 +428,68 @@ namespace dxup::d3d9 {
     logMessage(LogLevel::Info, "D3D9 device: %ux%u format %u, %u back buffers, %s, multisample %u, interval 0x%x",
       params->BackBufferWidth, params->BackBufferHeight, params->BackBufferFormat, params->BackBufferCount,
       params->Windowed ? "windowed" : "fullscreen", params->MultiSampleType, params->PresentationInterval);
-    if (UserOverrides::get().d3d9WorkerThread) {
-      m_worker = std::make_unique<Worker>(m_core.get());
-      m_recorder = m_worker.get();
-      logMessage(LogLevel::Info, "D3D9: calls on the core made by a worker thread (d3d9.workerThread)");
-    }
+    // By itself only where a processor is free for it, and the address space
+    // for the memory it gives discarding locks.
+    if (UserOverrides::get().d3d9WorkerThread > 0)
+      startWorker("d3d9.workerThread");
+    else
+      m_autoWorker = UserOverrides::get().d3d9WorkerThread < 0 && std::thread::hardware_concurrency() >= 8 && !shortAddressSpace();
     return D3D_OK;
+  }
+
+  void Device::startWorker(const char* why) {
+    m_autoWorker = false;
+    try {
+      m_worker = std::make_unique<Worker>(m_core.get());
+    } catch (const std::exception&) {
+      logMessage(LogLevel::Warn, "D3D9: no thread for the calls on the core, they stay on the game's");
+      return;
+    }
+    m_recorder = m_worker.get();
+    logMessage(LogLevel::Info, "D3D9: calls on the core made by a worker thread (%s)", why);
+  }
+
+  void Device::considerWorker() {
+    // What draws take of the game's thread, which the worker would take
+    // over, timed in one of four frames: in most of them it must be worth it
+    // (one that compiles shaders says nothing). From 0.1 ms on (1200 draws)
+    // frames of 4.4 ms got shorter by more than the draws took, their setters
+    // move too. Very short frames lose by the threads' waits for each other:
+    // Mirror's Edge 4 % of 1000 frames a second.
+    constexpr uint32_t kFrames = 64, kTimed = kFrames / 4 - 1;
+    constexpr double kLongMs = 0.1, kShortFrameMs = 2.5;
+    LARGE_INTEGER now;
+    if (m_timeDraws) {
+      static const double msPerCount = [] {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        return 1000.0 / double(frequency.QuadPart);
+      }();
+      QueryPerformanceCounter(&now);
+      const uint64_t ticks = __rdtsc() - m_frameStart;
+      const double frameMs = double(now.QuadPart - m_frameQpc) * msPerCount;
+      const double ms = ticks ? frameMs * double(m_drawTicks) / double(ticks) : 0.0;
+      m_drawMs += ms;
+      m_longFrames += ms >= kLongMs && frameMs >= kShortFrameMs;
+      m_drawTicks = 0;
+      m_timeDraws = false;
+    }
+    if (++m_countedFrames < kFrames) {
+      if (m_countedFrames % 4 == 0) {
+        QueryPerformanceCounter(&now);
+        m_frameQpc = now.QuadPart;
+        m_frameStart = __rdtsc();
+        m_timeDraws = true;
+      }
+      return;
+    }
+    logMessage(LogLevel::Info, "D3D9: %u draws a frame take %.2f ms of the game's thread (%u of %u frames for the worker)",
+      m_draws / kTimed, m_drawMs / kTimed, m_longFrames, kTimed);
+    const bool start = m_longFrames >= kTimed * 4 / 5;
+    m_draws = m_countedFrames = m_longFrames = 0;
+    m_drawMs = 0.0;
+    if (start)
+      startWorker("its draws take long");
   }
 
   std::shared_ptr<legacy::Texture> Device::makeTexture(const legacy::TextureDesc& desc) {
@@ -471,8 +528,11 @@ namespace dxup::d3d9 {
 
   void Device::endFrame() {
     Worker* worker = m_recorder;
-    if (!worker)
+    if (!worker) {
+      if (m_autoWorker)
+        considerWorker();
       return;
+    }
     worker->endFrame();
     // What made the application's thread wait for the worker (it gives up
     // the worker's gain): logged per frame now and then.
@@ -2394,6 +2454,7 @@ namespace dxup::d3d9 {
       const UINT vertices = vertexCountOf(type, primitiveCount);
       if (!vertices)
         return D3D_OK;
+      const DrawTimer timer(this);
       if (Worker* worker = m_recorder)
         worker->emit([t = primitive(type), startVertex, vertices](legacy::Device& core) { core.drawPrimitive(t, startVertex, vertices); });
       else
@@ -2409,6 +2470,7 @@ namespace dxup::d3d9 {
       const UINT indices = vertexCountOf(type, primitiveCount);
       if (!indices)
         return D3D_OK;
+      const DrawTimer timer(this);
       if (Worker* worker = m_recorder)
         worker->emit([t = primitive(type), baseVertex, minIndex, numVertices, startIndex, indices](legacy::Device& core) {
           core.drawIndexedPrimitive(t, baseVertex, minIndex, numVertices, startIndex, indices);
@@ -2425,6 +2487,7 @@ namespace dxup::d3d9 {
       return D3DERR_INVALIDCALL;
     auto body = [&]() [[msvc::forceinline]] -> HRESULT {
       const UINT vertices = vertexCountOf(type, primitiveCount);
+      const DrawTimer timer(this);
       // As Direct3D 9: stream 0 is unset afterwards.
       m_streams[0].buffer.reset();
       m_streams[0].offset = m_streams[0].stride = 0;
@@ -2450,6 +2513,7 @@ namespace dxup::d3d9 {
       return D3DERR_INVALIDCALL;
     auto body = [&]() [[msvc::forceinline]] -> HRESULT {
       const UINT count = vertexCountOf(type, primitiveCount);
+      const DrawTimer timer(this);
       const bool index32 = indexFormat == D3DFMT_INDEX32;
       // As Direct3D 9: stream 0 and the indices are unset afterwards.
       m_streams[0].buffer.reset();

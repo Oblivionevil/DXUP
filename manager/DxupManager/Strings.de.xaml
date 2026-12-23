@@ -238,8 +238,9 @@ Läuft das Spiel noch?</sys:String>
   <sys:String x:Key="OptCompilerDxup">DXUP (schnell, empfohlen)</sys:String>
   <sys:String x:Key="OptCompilerFxc">Microsoft fxc (langsam, zum Vergleichen)</sys:String>
   <sys:String x:Key="D3d9Worker">Worker-Thread (Direct3D 8/9)</sys:String>
-  <sys:String x:Key="D3d9WorkerOn">Draws auf einem eigenen Thread übersetzen (experimentell)</sys:String>
-  <sys:String x:Key="D3d9WorkerHint">Der Render-Thread des Spiels zeichnet seine Direct3D-8- und -9-Aufrufe nur auf; DXUP übersetzt sie auf einem zweiten Thread. Hilft Spielen, deren Render-Thread die Bildrate begrenzt.</sys:String>
+  <sys:String x:Key="OptD3d9WorkerOn">Immer</sys:String>
+  <sys:String x:Key="OptD3d9WorkerOff">Nie</sys:String>
+  <sys:String x:Key="D3d9WorkerHint">Der Render-Thread des Spiels zeichnet seine Direct3D-8- und -9-Aufrufe nur auf; DXUP übersetzt sie auf einem zweiten Thread. Automatisch: sobald das Zeichnen den Render-Thread des Spiels lange beschäftigt.</sys:String>
   <sys:String x:Key="LegacyDirect">Direkt auf D3D12</sys:String>
   <sys:String x:Key="D3d9DirectOn">Direct3D 9 ohne Umweg über d3d11.dll</sys:String>
   <sys:String x:Key="D3d8DirectOn">Direct3D 8 ohne Umweg über d3d11.dll</sys:String>

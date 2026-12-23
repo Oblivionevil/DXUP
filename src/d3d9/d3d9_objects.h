@@ -10,6 +10,7 @@
 // application). Surfaces and volumes of textures, and back buffers of
 // swap chains, count on their container.
 
+#include <intrin.h>
 #include <windows.h>
 #include <d3d9.h>
 
@@ -662,6 +663,8 @@ namespace dxup::d3d9 {
     Worker* worker() const { return m_worker.get(); }
     // The worker while it records calls (null: they are made at once).
     Worker* recorder() const { return m_recorder; }
+    // Calls are recorded, or may be later (d3d9.workerThread auto).
+    bool mayRecord() const { return m_worker || m_autoWorker; }
     // fn(core), recorded for the worker or made now.
     template<typename Fn>
     __forceinline void run(Fn&& fn) {
@@ -923,6 +926,28 @@ namespace dxup::d3d9 {
     std::unique_ptr<legacy::Device> m_core;
     std::unique_ptr<Worker>         m_worker;
     Worker*                         m_recorder = nullptr;   // m_worker but in Direct scopes
+    // d3d9.workerThread auto: the worker starts once the game's draws take
+    // long, timed in one of four frames.
+    bool                            m_autoWorker = false;
+    bool                            m_timeDraws = false;   // this frame
+    uint32_t                        m_draws = 0, m_countedFrames = 0, m_longFrames = 0;   // since the last look
+    double                          m_drawMs = 0.0;
+    uint64_t                        m_drawTicks = 0, m_frameStart = 0;   // of the timed frame
+    int64_t                         m_frameQpc = 0;
+    // A draw call's time, in a frame that is timed.
+    struct DrawTimer {
+      Device* device;
+      uint64_t start;
+      explicit DrawTimer(Device* d) : device(d), start(d->m_timeDraws ? __rdtsc() : 0) {}
+      ~DrawTimer() {
+        if (start) {
+          device->m_drawTicks += __rdtsc() - start;
+          device->m_draws++;
+        }
+      }
+    };
+    void startWorker(const char* why);
+    void considerWorker();
     // Waits for the worker (Direct) by cause, logged now and then.
     std::vector<std::pair<const char*, uint32_t>> m_directWaits;
     uint32_t                        m_framesSinceWaits = 0;

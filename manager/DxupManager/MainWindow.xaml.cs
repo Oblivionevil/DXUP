@@ -121,6 +121,8 @@ namespace Dxup.Manager
                 new Option(Loc.T("OptNanAuto"), null), new Option(Loc.T("OptNanDiscard"), "discard"), new Option(Loc.T("OptNanZero"), "zero"));
             SetOptions(CompilerBox, plain,
                 new Option(Loc.T("OptCompilerDxup"), false), new Option(Loc.T("OptCompilerFxc"), true));
+            SetOptions(D3d9WorkerBox, plain,
+                new Option(Loc.T("OptAuto"), null), new Option(Loc.T("OptD3d9WorkerOn"), true), new Option(Loc.T("OptD3d9WorkerOff"), false));
             SetOptions(UavBox, plain,
                 new Option(Loc.T("OptAuto"), null), new Option(Loc.T("OptUavRelaxed"), true), new Option(Loc.T("OptUavStrict"), false));
             SetOptions(LazyBox, plain,
@@ -451,7 +453,7 @@ namespace Dxup.Manager
             Select(FloatBox, settings.FloatEmulation);
             Select(NanDepthBox, settings.NanDepth);
             Select(CompilerBox, settings.FxcCompiler);
-            D3d9WorkerBox.IsChecked = settings.D3d9WorkerThread;
+            Select(D3d9WorkerBox, settings.D3d9WorkerThread);
             D3d9DirectBox.IsChecked = settings.D3d9Direct;
             D3d8DirectBox.IsChecked = settings.D3d8Direct;
             DdrawDirectBox.IsChecked = settings.DdrawDirect;
@@ -837,7 +839,7 @@ namespace Dxup.Manager
             settings.FloatEmulation = Value<string>(FloatBox);
             settings.NanDepth = Value<string>(NanDepthBox);
             settings.FxcCompiler = Value<bool>(CompilerBox);
-            settings.D3d9WorkerThread = D3d9WorkerBox.IsChecked == true;
+            settings.D3d9WorkerThread = BoolValue(D3d9WorkerBox);
             settings.D3d9Direct = D3d9DirectBox.IsChecked == true;
             settings.D3d8Direct = D3d8DirectBox.IsChecked == true;
             settings.DdrawDirect = DdrawDirectBox.IsChecked == true;

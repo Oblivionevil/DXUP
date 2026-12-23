@@ -5409,6 +5409,130 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     return wrong ? 1 : 0;
   }
 
+  // Frames of thousands of draws, so that DXUP starts its worker thread
+  // while the program runs (d3d9.workerThread auto): each frame's picture is
+  // checked, with what may be under way at the change: a buffer locked over
+  // Present, an occlusion query read in the next frame, locks of a dynamic
+  // buffer. 0: every picture right, else 10 and more.
+  int workerSwitchChild(const Runtime& dxup) {
+    IDirect3D9* d3d = dxup.create(D3D_SDK_VERSION);
+    HWND window = createWindow();
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = kWidth;
+    pp.BackBufferHeight = kHeight;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.hDeviceWindow = window;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    IDirect3DDevice9* device = nullptr;
+    if (!d3d || FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device)))
+      return 10;
+    // Cells of 2x2 pixels; the last one is drawn from the buffer held over
+    // Present, the others many times over from the dynamic one.
+    constexpr int kColumns = kWidth / 2, kCells = kColumns * (kHeight / 2), kDraws = 24000, kFrames = 220;
+    auto colorOf = [](int frame, int draw) { return 0xff000000u | (uint32_t(frame) * 7919u + uint32_t(draw) * 104729u) % 0xffffffu; };
+    auto quad = [](TLVertex* v, int cell, uint32_t color) {
+      const float x = float(cell % kColumns * 2) - 0.5f, y = float(cell / kColumns * 2) - 0.5f;
+      v[0] = { x, y, 0.5f, 1.0f, color };
+      v[1] = { x + 2.0f, y, 0.5f, 1.0f, color };
+      v[2] = { x, y + 2.0f, 0.5f, 1.0f, color };
+      v[3] = { x + 2.0f, y + 2.0f, 0.5f, 1.0f, color };
+    };
+    IDirect3DVertexBuffer9* dynamic = nullptr;
+    IDirect3DVertexBuffer9* held = nullptr;
+    IDirect3DQuery9* query = nullptr;
+    IDirect3DSurface9* back = nullptr;
+    IDirect3DSurface9* copy = nullptr;
+    constexpr DWORD kFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+    if (FAILED(device->CreateVertexBuffer(kDraws * 4 * sizeof(TLVertex), D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, kFvf, D3DPOOL_DEFAULT, &dynamic, nullptr))
+     || FAILED(device->CreateVertexBuffer(4 * sizeof(TLVertex), D3DUSAGE_WRITEONLY, kFvf, D3DPOOL_MANAGED, &held, nullptr))
+     || FAILED(device->CreateQuery(D3DQUERYTYPE_OCCLUSION, &query))
+     || FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back))
+     || FAILED(device->CreateOffscreenPlainSurface(kWidth, kHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, nullptr)))
+      return 11;
+    TLVertex* heldMemory = nullptr;
+    if (FAILED(held->Lock(0, 0, reinterpret_cast<void**>(&heldMemory), 0)))
+      return 12;
+    int code = 0;
+    for (int frame = 0; frame < kFrames && !code; frame++) {
+      if (frame) {
+        DWORD pixels = 0;
+        const ULONGLONG start = GetTickCount64();
+        HRESULT hr;
+        while ((hr = query->GetData(&pixels, sizeof(pixels), D3DGETDATA_FLUSH)) == S_FALSE && GetTickCount64() - start < 5000)
+          ;
+        if (hr != S_OK || pixels != 4)
+          code = 13;
+      }
+      quad(heldMemory, kCells - 1, colorOf(frame, kDraws));
+      held->Unlock();
+      device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+      device->BeginScene();
+      device->SetFVF(kFvf);
+      device->SetRenderState(D3DRS_ZENABLE, FALSE);
+      device->SetRenderState(D3DRS_LIGHTING, FALSE);
+      device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+      device->SetStreamSource(0, dynamic, 0, sizeof(TLVertex));
+      for (int part = 0; part < 4; part++) {
+        constexpr int kPart = kDraws / 4;
+        TLVertex* v = nullptr;
+        if (FAILED(dynamic->Lock(UINT(part * kPart * 4 * sizeof(TLVertex)), kPart * 4 * sizeof(TLVertex), reinterpret_cast<void**>(&v),
+                                 part ? D3DLOCK_NOOVERWRITE : D3DLOCK_DISCARD))) {
+          code = 14;
+          break;
+        }
+        for (int i = 0; i < kPart; i++)
+          quad(v + i * 4, (part * kPart + i) % (kCells - 1), colorOf(frame, part * kPart + i));
+        dynamic->Unlock();
+        for (int i = 0; i < kPart; i++)
+          device->DrawPrimitive(D3DPT_TRIANGLESTRIP, UINT((part * kPart + i) * 4), 2);
+      }
+      device->SetStreamSource(0, held, 0, sizeof(TLVertex));
+      query->Issue(D3DISSUE_BEGIN);
+      device->DrawPrimitive(D3DPT_TRIANGLESTRIP, 0, 2);
+      query->Issue(D3DISSUE_END);
+      device->EndScene();
+      // Every picture around the frames where the worker may start (after
+      // each 64), and now and then.
+      if (!code && (frame % 64 >= 60 || frame % 64 < 5 || frame % 16 == 0)) {
+        D3DLOCKED_RECT locked = {};
+        if (FAILED(device->GetRenderTargetData(back, copy)) || FAILED(copy->LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
+          code = 15;
+        } else {
+          for (int y = 0; y < kHeight && !code; y++)
+            for (int x = 0; x < kWidth; x++) {
+              const int cell = y / 2 * kColumns + x / 2;
+              const int draw = cell == kCells - 1 ? kDraws : (kDraws - 1 - cell) / (kCells - 1) * (kCells - 1) + cell;
+              const uint32_t pixel = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(locked.pBits) + y * locked.Pitch)[x];
+              if ((pixel & 0xffffffu) != (colorOf(frame, draw) & 0xffffffu)) {
+                std::printf("  frame %d, pixel %d,%d: %06x instead of %06x\n", frame, x, y, pixel & 0xffffffu, colorOf(frame, draw) & 0xffffffu);
+                code = 16;
+                break;
+              }
+            }
+          copy->UnlockRect();
+        }
+      }
+      // Open over Present, where the worker starts.
+      if (FAILED(held->Lock(0, 0, reinterpret_cast<void**>(&heldMemory), 0)))
+        code = 12;
+      device->Present(nullptr, nullptr, nullptr, nullptr);
+      // (Very short frames never start it.)
+      Sleep(3);
+    }
+    held->Unlock();
+    copy->Release();
+    back->Release();
+    query->Release();
+    held->Release();
+    dynamic->Release();
+    const ULONG references = device->Release();
+    d3d->Release();
+    DestroyWindow(window);
+    return code ? code : references ? 17 : 0;
+  }
+
   int directChild(const Runtime& dxup) {
     IDirect3D9* d3d = dxup.create(D3D_SDK_VERSION);
     HWND window = createWindow();
@@ -6258,7 +6382,7 @@ int main(int argc, char** argv) {
   int benchFrames = 0, benchDraws = 0;
   const char* benchShadersPath = nullptr;
   size_t benchShadersLimit = 0;
-  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false;
+  bool childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false, childWorkerSwitch = false;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
   UINT presentBack[2] = {}, presentDump = 0;
@@ -6271,6 +6395,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--forced-msaa-child") == 0) childForcedMsaa = true;
     else if (std::strcmp(argv[i], "--direct-child") == 0) childDirect = true;
     else if (std::strcmp(argv[i], "--unlocked-read-child") == 0) childUnlockedRead = true;
+    else if (std::strcmp(argv[i], "--worker-switch-child") == 0) childWorkerSwitch = true;
     else if (std::strcmp(argv[i], "--raised-msaa-child") == 0) childRaisedMsaa = true;
     else if (std::strcmp(argv[i], "--sgssaa-child") == 0) childSgssaa = true;
     else if (std::strcmp(argv[i], "--glitch-child") == 0) childGlitch = true;
@@ -6356,6 +6481,8 @@ int main(int argc, char** argv) {
     return directChild(dxup);
   if (childUnlockedRead)
     return unlockedReadChild(dxup);
+  if (childWorkerSwitch)
+    return workerSwitchChild(dxup);
   if (childRaisedMsaa) {
     const int pixels = raisedMsaaPixels(dxup);
     return pixels < 0 ? 255 : (std::min)(pixels, 254);
@@ -6573,6 +6700,41 @@ int main(int argc, char** argv) {
     const int code = runLarge("--unlocked-read-child");
     std::printf("%s %-20s code %d\n", code == 0 ? "ok  " : "FAIL", "unlocked_read", code);
     code == 0 ? passed++ : failed++;
+  }
+  // The worker thread starts by itself once draws take long (its log line),
+  // and stays off when told so.
+  if (!filter || std::strstr("worker_switch", filter)) {
+    const std::wstring marker = dir + L"dxup_info_log.txt";
+    const std::wstring log = dir + L"logdxup_dxup_d3d9.log";
+    auto runLogged = [&](const char* settings, bool& started) {
+      int code = -1;
+      started = false;
+      if (FILE* f = _wfopen(marker.c_str(), L"w"))
+        std::fclose(f);
+      DeleteFileW(log.c_str());
+      if (FILE* f = _wfopen(conf.c_str(), L"w")) {
+        std::fputs(settings, f);
+        std::fclose(f);
+        code = runLarge("--worker-switch-child", 120000);
+        DeleteFileW(conf.c_str());
+      }
+      DeleteFileW(marker.c_str());
+      if (FILE* l = _wfopen(log.c_str(), L"r")) {
+        char line[2048];
+        while (std::fgets(line, sizeof(line), l))
+          started |= std::strstr(line, "worker thread (its draws take long)") != nullptr;
+        std::fclose(l);
+      }
+      return code;
+    };
+    bool startedAuto = false, startedOff = false;
+    const int automatic = runLogged("d3d9.workerThread = auto\n", startedAuto);
+    const int off = runLogged("d3d9.workerThread = false\n", startedOff);
+    // (Never by itself with fewer than 8 processors.)
+    const bool expected = std::thread::hardware_concurrency() >= 8;
+    const bool ok = automatic == 0 && off == 0 && startedAuto == expected && !startedOff;
+    std::printf("%s %-20s auto %d (started %d), off %d (started %d)\n", ok ? "ok  " : "FAIL", "worker_switch", automatic, startedAuto, off, startedOff);
+    ok ? passed++ : failed++;
   }
   // Direct3D 9 on the D3D12 backend itself (d3d9.backend, children with
   // dxup.conf). A device that falls back to DXUP's d3d11.dll fails here.

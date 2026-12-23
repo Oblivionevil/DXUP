@@ -53,7 +53,7 @@ namespace Dxup.Shared
         public string FloatEmulation;    // Direct3D 7-9 shaders' 0 * inf: strict, off; null = auto
         public string NanDepth;          // Direct3D 7-9 vertices with NaN depth: discard, zero; null = auto
         public bool FxcCompiler;         // Direct3D 7-9 shaders through Microsoft's compiler instead of DXUP's
-        public bool D3d9WorkerThread;    // Direct3D 8/9 calls translated on a thread of their own
+        public bool? D3d9WorkerThread;   // Direct3D 8/9 calls translated on a thread of their own; null = once a game's draws take long
         public bool D3d9Direct = true;   // Direct3D 9 on the D3D12 backend itself, without d3d11.dll
         public bool D3d8Direct = true;   // Direct3D 8 the same way
         public bool DdrawDirect = true;  // DirectDraw and Direct3D 7 the same way
@@ -161,7 +161,7 @@ namespace Dxup.Shared
                     }
                     return true;
                 case "d3d9.shadercompiler": FxcCompiler = value.Trim().Equals("fxc", StringComparison.OrdinalIgnoreCase); return true;
-                case "d3d9.workerthread": D3d9WorkerThread = ParseBool(value) ?? false; return true;
+                case "d3d9.workerthread": D3d9WorkerThread = ParseChoice(value); return true;
                 case "d3d9.backend": D3d9Direct = value.Trim().StartsWith("d3d12", StringComparison.OrdinalIgnoreCase); return true;
                 case "d3d8.backend": D3d8Direct = value.Trim().StartsWith("d3d12", StringComparison.OrdinalIgnoreCase); return true;
                 case "ddraw.backend": DdrawDirect = value.Trim().StartsWith("d3d12", StringComparison.OrdinalIgnoreCase); return true;
@@ -244,7 +244,7 @@ namespace Dxup.Shared
             if (!string.IsNullOrEmpty(FloatEmulation)) yield return Entry("d3d9.floatEmulation", FloatEmulation);
             if (!string.IsNullOrEmpty(NanDepth)) yield return Entry("d3d9.nanDepth", NanDepth);
             if (FxcCompiler) yield return Entry("d3d9.shaderCompiler", "fxc");
-            if (D3d9WorkerThread) yield return Entry("d3d9.workerThread", "true");
+            if (D3d9WorkerThread.HasValue) yield return Entry("d3d9.workerThread", D3d9WorkerThread.Value ? "true" : "false");
             if (!D3d9Direct) yield return Entry("d3d9.backend", "d3d11");
             if (!D3d8Direct) yield return Entry("d3d8.backend", "d3d11");
             if (!DdrawDirect) yield return Entry("ddraw.backend", "d3d11");
@@ -340,7 +340,7 @@ namespace Dxup.Shared
             Entry("dxgi.menu", "true"), Entry("dxgi.menuKey", DefaultMenuKey),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),
             Entry("d3d9.floatEmulation", "auto"), Entry("d3d9.nanDepth", "auto"), Entry("d3d9.shaderCompiler", "dxup"),
-            Entry("d3d9.workerThread", "false"), Entry("d3d9.backend", "d3d12"), Entry("d3d8.backend", "d3d12"),
+            Entry("d3d9.workerThread", "auto"), Entry("d3d9.backend", "d3d12"), Entry("d3d8.backend", "d3d12"),
             Entry("ddraw.backend", "d3d12"), Entry("d3d12.submitThread", "false"), Entry("d3d12.recordThread", "false"),
             Entry("d3d12.pixelOutputMasks", "true"), Entry("d3d12.barrierHoisting", "true"),
             Entry("d3d11.relaxedUavBarriers", "auto"), Entry("d3d12.lazyTargets", "auto"), Entry("d3d12.fastAnisotropy", "auto"),

@@ -620,7 +620,6 @@ namespace dxup {
       overrides.d3d9FloatEmulation = emulation == "strict" || emulation == "true" || emulation == "on" || emulation == "1" ? 1
         : emulation == "false" || emulation == "off" || emulation == "0" ? 0 : -1;
       overrides.d3d9DxupCompiler = config.getString("d3d9.shaderCompiler", "dxup") != "fxc";
-      overrides.d3d9WorkerThread = config.getBool("d3d9.workerThread", false);
       auto legacyBackend = [](const std::string& value) {
         return value == "d3d12" ? LegacyBackend::D3D12 : value == "d3d12only" ? LegacyBackend::D3D12Only : LegacyBackend::D3D11;
       };
@@ -638,6 +637,7 @@ namespace dxup {
         return value == "true" || value == "on" || value == "1" ? 1
           : value == "false" || value == "off" || value == "0" ? 0 : -1;
       };
+      overrides.d3d9WorkerThread = choice("d3d9.workerThread");
       overrides.lazyTargets = choice("d3d12.lazyTargets");
       overrides.fastAnisotropy = choice("d3d12.fastAnisotropy");
     }
@@ -658,7 +658,7 @@ namespace dxup {
         result.upscaler, result.upscalerSharpness, static_cast<unsigned long long>(result.upscalerShader),
         result.upscalerAuto ? 1 : 0, result.spatialUpscale ? 1 : 0, result.spatialSharpness, result.renderScale, result.sharpen, result.frameGeneration ? 1 : 0, result.sdrGamma,
         result.relaxedUavBarriers ? 1 : 0, result.recordThread ? 1 : 0, result.submitThread ? 1 : 0, result.fastAnisotropy,
-        result.d3d9WorkerThread ? 1 : 0);
+        result.d3d9WorkerThread);
 #ifdef _WIN32
       if (result.spoofVendorId || result.spoofDeviceId || !result.spoofDescription.empty()) {
         char description[128] = {};
