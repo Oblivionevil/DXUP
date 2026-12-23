@@ -630,16 +630,6 @@ namespace dxup::legacy {
       return getFormatFamily(dst) == getFormatFamily(src) || !getFormatBlockBytes(dst) != !getFormatBlockBytes(src);
     }
 
-    uint64_t uploadSizeClass(uint64_t size) {
-      if (size <= 65536)
-        return size;
-      uint64_t power = 1;
-      while (power < size)
-        power <<= 1;
-      const uint64_t step = power / 8;
-      return (size + step - 1) / step * step;
-    }
-
     class DirectContext final : public ID3D11DeviceContext1 {
     public:
       DirectContext(DirectDevice* device, Rc<IBackendContext> context)
@@ -1544,7 +1534,15 @@ namespace dxup::legacy {
             m_ctx->resolveFinite(texture->raw, texture->GetMsaaShadow(), formats.typed);
             forcedMsaaPassRan();
           } else {
-            m_ctx->resolveSubresource(texture->raw, 0, texture->GetMsaaShadow(), 0, formats.typed);
+            // 8-bit colors as sRGB, as Texture::resolveFormat.
+            DXGI_FORMAT format = formats.typed;
+            if (texture->raw->getDesc().format == getFormatFamily(format)
+             && texture->GetMsaaShadow()->getDesc().format == getFormatFamily(format)) {
+              if (format == DXGI_FORMAT_B8G8R8A8_UNORM) format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+              else if (format == DXGI_FORMAT_B8G8R8X8_UNORM) format = DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+              else if (format == DXGI_FORMAT_R8G8B8A8_UNORM) format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            }
+            m_ctx->resolveSubresource(texture->raw, 0, texture->GetMsaaShadow(), 0, format);
           }
           texture->SetMsaaState(DirectTexture2D::MsaaState::Synced);
           // The depth resolve leaves the image's stencil as it was: older,

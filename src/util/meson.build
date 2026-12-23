@@ -3,6 +3,7 @@ util_src = files([
   'util_menu.cpp',
   'util_topmost.cpp',
   'util_types.cpp',
+  'util_vblank.cpp',
 ])
 
 util_lib = static_library('dxup_util',

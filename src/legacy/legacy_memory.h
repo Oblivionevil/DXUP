@@ -34,4 +34,19 @@ namespace dxup::legacy {
 
   using CopyBytes = std::vector<uint8_t, CopyAllocator<uint8_t>>;
 
+  // Memory for one conversion, not zeroed.
+  template<typename T>
+  class Scratch {
+  public:
+    explicit Scratch(size_t count) : m_data(static_cast<T*>(takeCopyMemory(count * sizeof(T)))), m_size(count) {}
+    ~Scratch() { giveCopyMemory(m_data, m_size * sizeof(T)); }
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+    T* data() const { return m_data; }
+    size_t size() const { return m_size; }
+  private:
+    T* m_data;
+    size_t m_size;
+  };
+
 }

@@ -25,7 +25,8 @@ namespace dxup::d3d9 {
       case D3DFMT_D24X4S4: case D3DFMT_D16: case D3DFMT_D32F_LOCKABLE: case D3DFMT_D24FS8:
         return true;
       default:
-        return format == D3DFORMAT(legacy::FormatINTZ);
+        return format == D3DFORMAT(legacy::FormatINTZ) || format == D3DFORMAT(legacy::FormatDF16)
+            || format == D3DFORMAT(legacy::FormatDF24);
     }
   }
 
@@ -68,14 +69,44 @@ namespace dxup::d3d9 {
   }
 
   bool supportsFormat(D3DFORMAT format, DWORD usage, D3DRESOURCETYPE type) {
-    if (usage & D3DUSAGE_DEPTHSTENCIL) {
-      if (!isDepthFormat(format))
+    // Questions about a format besides what it is created as. Asked with
+    // D3DUSAGE_RENDERTARGET too: yes for a format that cannot write sRGB
+    // leaves a game's picture dark.
+    if (usage & (D3DUSAGE_QUERY_SRGBREAD | D3DUSAGE_QUERY_SRGBWRITE)) {
+      const bool target = format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8B8G8R8
+        || format == D3DFMT_X8B8G8R8;
+      const bool compressed = format == D3DFMT_DXT1 || format == D3DFMT_DXT2 || format == D3DFMT_DXT3
+        || format == D3DFMT_DXT4 || format == D3DFMT_DXT5;
+      if (!target && (!compressed || (usage & D3DUSAGE_QUERY_SRGBWRITE)))
         return false;
-      if (format == D3DFMT_D32 || format == D3DFMT_D15S1 || format == D3DFMT_D24X4S4)
-        return false;
-      // Shadow maps and INTZ: depth textures shaders read.
-      return type == D3DRTYPE_SURFACE || type == D3DRTYPE_TEXTURE || type == D3DRTYPE_CUBETEXTURE;
     }
+    if ((usage & D3DUSAGE_QUERY_LEGACYBUMPMAP) && format != D3DFMT_V8U8 && format != D3DFMT_Q8W8V8U8
+     && format != D3DFMT_V16U16 && format != D3DFMT_Q16W16V16U16)
+      return false;
+    if (usage & D3DUSAGE_DMAP)
+      return false;
+    if (usage & D3DUSAGE_QUERY_VERTEXTEXTURE)
+      return isTextureFormat(format) && format != D3DFMT_R8G8B8;
+    if ((usage & D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING) && !isRenderTargetFormat(format))
+      return false;
+    // 24-bit texels no GPU has (converted when created all the same): D3DX
+    // would load every picture without alpha into them.
+    if (format == D3DFMT_R8G8B8)
+      return false;
+    if (isDepthFormat(format)) {
+      switch (format) {
+        case D3DFMT_D32: case D3DFMT_D15S1: case D3DFMT_D24X4S4: case D3DFMT_D24FS8:
+          return false;
+        // Shadow maps and INTZ: depth textures shaders read.
+        case D3DFMT_D16_LOCKABLE:
+          return (usage & D3DUSAGE_DEPTHSTENCIL) && type == D3DRTYPE_SURFACE;
+        default:
+          return !(usage & D3DUSAGE_RENDERTARGET)
+            && (type == D3DRTYPE_TEXTURE || (type == D3DRTYPE_SURFACE && (usage & D3DUSAGE_DEPTHSTENCIL)));
+      }
+    }
+    if (usage & D3DUSAGE_DEPTHSTENCIL)
+      return false;
     if (usage & D3DUSAGE_RENDERTARGET) {
       if (!isRenderTargetFormat(format) || type == D3DRTYPE_VOLUMETEXTURE)
         return false;
@@ -83,35 +114,13 @@ namespace dxup::d3d9 {
         return type == D3DRTYPE_SURFACE || type == D3DRTYPE_TEXTURE;
       return true;
     }
-    if (usage & D3DUSAGE_QUERY_VERTEXTEXTURE) {
-      return format == D3DFMT_R32F || format == D3DFMT_G32R32F || format == D3DFMT_A32B32G32R32F || format == D3DFMT_R16F
-          || format == D3DFMT_G16R16F || format == D3DFMT_A16B16G16R16F || format == D3DFMT_A8R8G8B8
-          || format == D3DFMT_X8R8G8B8 || format == D3DFMT_L8;
-    }
-    if (usage & (D3DUSAGE_QUERY_SRGBREAD | D3DUSAGE_QUERY_SRGBWRITE)) {
-      const bool srgb = format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8B8G8R8
-        || format == D3DFMT_DXT1 || format == D3DFMT_DXT2 || format == D3DFMT_DXT3 || format == D3DFMT_DXT4
-        || format == D3DFMT_DXT5;
-      if (!srgb)
-        return false;
-      if ((usage & D3DUSAGE_QUERY_SRGBWRITE) && !isRenderTargetFormat(format))
-        return false;
-    }
-    if (usage & D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING) {
-      if (!isRenderTargetFormat(format))
-        return false;
-    }
     if (type == D3DRTYPE_VERTEXBUFFER)
       return format == D3DFMT_VERTEXDATA;
     if (type == D3DRTYPE_INDEXBUFFER)
       return format == D3DFMT_INDEX16 || format == D3DFMT_INDEX32;
     if (type == D3DRTYPE_SURFACE)
       return isTextureFormat(format) || isRenderTargetFormat(format) || format == D3DFMT_YUY2 || format == D3DFMT_UYVY;
-    if (type == D3DRTYPE_VOLUMETEXTURE || type == D3DRTYPE_VOLUME) {
-      const legacy::FormatInfo info = legacy::formatInfo(legacy::Format(format));
-      return isTextureFormat(format) && !info.depth;
-    }
-    return isTextureFormat(format) || isDepthFormat(format);
+    return isTextureFormat(format);
   }
 
   // ============================================================
@@ -346,7 +355,21 @@ namespace dxup::d3d9 {
   HRESULT Interface::CheckDeviceFormat(UINT adapter, D3DDEVTYPE, D3DFORMAT, DWORD usage, D3DRESOURCETYPE type, D3DFORMAT format) {
     if (adapter >= m_adapters.size())
       return D3DERR_INVALIDCALL;
-    if (!supportsFormat(format, usage, type)) {
+    // NVIDIA's alpha to coverage (Device::updateAlphaToCoverage).
+    if (format == D3DFORMAT(MAKEFOURCC('A', 'T', 'O', 'C')) && !usage && type == D3DRTYPE_SURFACE
+     && m_adapters[adapter].desc.VendorId == 0x10de)
+      return D3D_OK;
+    // AMD's depth textures and Fetch4 (Device::updateFetch4): games ask for
+    // them to choose how they filter shadows (Unreal Engine 3).
+    const bool amd = m_adapters[adapter].desc.VendorId == 0x1002;
+    if (amd && format == D3DFORMAT(MAKEFOURCC('G', 'E', 'T', '4')) && !usage && type == D3DRTYPE_SURFACE)
+      return D3D_OK;
+    // Its depth resolve (Device::resolveDepth).
+    if (amd && format == D3DFORMAT(MAKEFOURCC('R', 'E', 'S', 'Z')) && !(usage & ~DWORD(D3DUSAGE_RENDERTARGET))
+     && (type == D3DRTYPE_SURFACE || type == D3DRTYPE_TEXTURE))
+      return D3D_OK;
+    const bool amdDepth = format == D3DFORMAT(legacy::FormatDF16) || format == D3DFORMAT(legacy::FormatDF24);
+    if ((amdDepth && !amd) || !supportsFormat(format, usage, type)) {
       // What the game asked for and did not get: it may leave out what
       // needs it (info log, each once).
       static std::mutex mutex;
@@ -373,9 +396,9 @@ namespace dxup::d3d9 {
       if (qualityLevels) *qualityLevels = 1;
       return D3D_OK;
     }
-    if (!isRenderTargetFormat(format) && !isDepthFormat(format))
+    if (!isRenderTargetFormat(format) && format != D3DFMT_D24S8 && format != D3DFMT_D24X8 && format != D3DFMT_D16)
       return D3DERR_NOTAVAILABLE;
-    if (format == D3DFORMAT(legacy::FormatNULL) || format == D3DFMT_A32B32G32R32F)
+    if (format == D3DFORMAT(legacy::FormatNULL) || format == D3DFMT_A32B32G32R32F || format == D3DFMT_A8)
       return D3DERR_NOTAVAILABLE;
     if (multisample == D3DMULTISAMPLE_NONMASKABLE) {
       if (qualityLevels) *qualityLevels = 3;   // 2, 4, 8 samples

@@ -128,7 +128,11 @@ namespace dxup::legacy {
     RsEmissiveMaterialSource = 148,
     RsVertexBlend          = 151,
     RsClipPlaneEnable      = 152,
+    RsWrap0                = 128,   // to RsWrap0 + 7
+    RsWrap8                = 198,   // to RsWrap8 + 7
     RsMultisampleAntialias = 161,
+    RsMultisampleMask      = 162,
+    RsAdaptiveTessY        = 181,
     RsColorWriteEnable     = 168,
     RsBlendOp              = 171,
     RsScissorTestEnable    = 174,

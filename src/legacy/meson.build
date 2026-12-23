@@ -8,15 +8,17 @@ legacy_shaders = []
 foreach shader : [
     ['ffp_vs', 'vs_5_0', 'vs_main'],
     ['ffp_ps', 'ps_5_0', 'ps_main'],
+    ['ffp_flat_ps', 'ps_5_0', 'ps_main', '/DFFP_FLAT=1'],
     ['quad_vs', 'vs_5_0', 'quad_vs'],
     ['clear_ps', 'ps_5_0', 'clear_ps'],
     ['blit_ps', 'ps_5_0', 'blit_ps'],
+    ['depth_resolve_ps', 'ps_5_0', 'depth_resolve_ps'],
     ['gamma_ps', 'ps_5_0', 'gamma_ps'],
   ]
   legacy_shaders += custom_target(shader[0],
     input   : 'ffp.hlsl',
     output  : shader[0] + '.h',
-    command : [fxc, '/nologo', '/O3', '/T', shader[1], '/E', shader[2], '/Vn', 'g_' + shader[0], '/Fh', '@OUTPUT@', '@INPUT@'],
+    command : [fxc, '/nologo', '/O3', shader.length() > 3 ? [shader[3]] : [], '/T', shader[1], '/E', shader[2], '/Vn', 'g_' + shader[0], '/Fh', '@OUTPUT@', '@INPUT@'],
   )
 endforeach
 

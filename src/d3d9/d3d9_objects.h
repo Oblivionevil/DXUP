@@ -15,6 +15,7 @@
 #include <d3d9.h>
 
 #include "../legacy/legacy_device.h"
+#include "../legacy/legacy_gdi.h"
 #include "d3d9_worker.h"
 
 #include <array>
@@ -59,6 +60,10 @@ namespace dxup::d3d9 {
     // the object.
     void* boundCore = nullptr;
     uint32_t boundFlags = 0;
+    // Objects the application let go of while a held set keeps them, since
+    // Device::releaseAbandoned last looked.
+    static std::atomic<uint32_t> s_abandoned;
+    bool abandoned() const { return !publicRefs(); }
   protected:
     static constexpr uint64_t kPrivateOne = uint64_t(1) << 32;
     ULONG addRefPublic() {
@@ -77,6 +82,8 @@ namespace dxup::d3d9 {
       } while (!m_refs.compare_exchange_weak(refs, next));
       const ULONG count = ULONG(refs & 0xffffffffu) - 1;
       if (count == 0) {
+        if (heldEpoch)
+          s_abandoned.fetch_add(1, std::memory_order_relaxed);
         onPublicReleased();
         releaseHold();
       }
@@ -233,13 +240,8 @@ namespace dxup::d3d9 {
     D3DMULTISAMPLE_TYPE m_multisample;
     DWORD               m_quality;
     bool                m_locked = false;
-    // GetDC: a DIB with the surface's pixels, written back on ReleaseDC
-    // where GDI changed them (m_dcOriginal: the DIB as filled).
-    HDC                 m_dc = nullptr;
-    HBITMAP             m_bitmap = nullptr;
-    HGDIOBJ             m_oldBitmap = nullptr;
-    void*               m_bits = nullptr;
-    std::vector<uint32_t> m_dcOriginal;
+    // Between GetDC and ReleaseDC.
+    std::unique_ptr<legacy::GdiCanvas> m_canvas;
   };
 
   class Volume final : public Resource<IDirect3DVolume9> {
@@ -724,6 +726,7 @@ namespace dxup::d3d9 {
     std::recursive_mutex& mutex() { return m_mutex; }
     bool multithreaded() const { return (m_behavior & D3DCREATE_MULTITHREADED) != 0; }
     bool ex() const { return m_ex; }
+    HWND focusWindow() const { return m_focusWindow; }
     // DXUP's D3D11 device under the core was removed (lost work).
     bool removed() const { return m_core && FAILED(m_core->d3d11()->GetDeviceRemovedReason()); }
     ULONG addRefInternal() { return addRefPublic(); }
@@ -1004,6 +1007,16 @@ namespace dxup::d3d9 {
   public:
     // At a Present (all: when bindings are cleared).
     void releaseHeld(bool all);
+    // Before something of bytes is created: what the application let go of
+    // since the last Present goes now. Games loading a level show nothing
+    // for seconds, and the old one's memory was kept beside the new one's.
+    void reclaim(uint64_t bytes) {
+      const uint32_t count = RefCounted::s_abandoned.load(std::memory_order_relaxed);
+      if (bytes >= (1u << 20) || count >= 64)
+        reclaimNow(count != 0);
+    }
+    void reclaimNow(bool abandoned);
+    void releaseAbandoned();
   private:
     StateBlock*                     m_recording = nullptr;
     D3DCLIPSTATUS9                  m_clipStatus = {};

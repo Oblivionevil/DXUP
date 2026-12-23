@@ -5,6 +5,7 @@
 #include "../legacy/legacy_formats.h"
 #include "../util/util_config.h"
 #include "../util/util_types.h"
+#include "../util/util_vblank.h"
 
 #include <algorithm>
 #include <thread>
@@ -230,7 +231,7 @@ namespace dxup::d3d9 {
       [source, resolved, withRect, rect, target, interval](legacy::Device& core, const uint8_t* gamma) {
         legacy::Texture* shown = source;
         if (resolved) {
-          core.context()->ResolveSubresource(resolved->resource(), 0, source->resource(), 0, source->dxgiFormat());
+          core.context()->ResolveSubresource(resolved->resource(), 0, source->resource(), 0, source->resolveFormat());
           shown = resolved;
         }
         const HRESULT hr = core.present(shown, withRect ? &rect : nullptr, target, interval,
@@ -304,7 +305,15 @@ namespace dxup::d3d9 {
   HRESULT SwapChain::GetRasterStatus(D3DRASTER_STATUS* status) {
     if (!status)
       return D3DERR_INVALIDCALL;
-    // Without the hardware's scanline: an estimate from the time.
+    bool blank = false;
+    uint32_t shown = 0;
+    const HWND window = m_params.hDeviceWindow ? m_params.hDeviceWindow : m_device->focusWindow();
+    if (vblank::scanLine(window, blank, shown)) {
+      status->InVBlank = blank;
+      status->ScanLine = blank ? 0 : shown;
+      return D3D_OK;
+    }
+    // No display to ask: an estimate from the time.
     LARGE_INTEGER now, frequency;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&frequency);
@@ -684,6 +693,44 @@ namespace dxup::d3d9 {
     m_core->resetState();
   }
 
+  std::atomic<uint32_t> RefCounted::s_abandoned{0};
+
+  void Device::reclaimNow(bool abandoned) {
+    if (abandoned)
+      releaseAbandoned();
+    // What went waits for the worker's commands before it: with the next
+    // command, not only at a Present.
+    if (m_recorder)
+      m_recorder->recordRetired();
+  }
+
+  void Device::releaseAbandoned() {
+    RefCounted::s_abandoned.store(0, std::memory_order_relaxed);
+    auto bound = [this](const RefCounted* object) {
+      for (const RefCounted* texture : m_textureObjects)
+        if (texture == object) return true;
+      for (const auto& stream : m_streams)
+        if (stream.buffer && static_cast<const RefCounted*>(stream.buffer.get()) == object) return true;
+      return (m_indices && static_cast<const RefCounted*>(m_indices.get()) == object)
+          || (m_declaration && static_cast<const RefCounted*>(m_declaration.get()) == object)
+          || (m_vertexShader && static_cast<const RefCounted*>(m_vertexShader.get()) == object)
+          || (m_pixelShader && static_cast<const RefCounted*>(m_pixelShader.get()) == object);
+    };
+    size_t kept = 0;
+    for (RefCounted* object : m_held) {
+      if (!object->abandoned() || bound(object))
+        m_held[kept++] = object;
+      else
+        m_heldReleasing.push_back(object);
+    }
+    m_held.resize(kept);
+    for (RefCounted* object : m_heldReleasing) {
+      object->heldEpoch = 0;
+      object->releasePrivate();
+    }
+    m_heldReleasing.clear();
+  }
+
   void Device::releaseHeld(bool all) {
     if (!all) {
       // Bound now: kept.
@@ -934,6 +981,7 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *texture = nullptr;
       DeviceLock lock(this);
+      reclaim(uint64_t(width) * height * 4);
       const UINT fullChain = UINT(std::floor(std::log2(double((std::max)(width, height))))) + 1;
       if (!levels || levels > fullChain)
         levels = fullChain;
@@ -971,6 +1019,7 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *texture = nullptr;
       DeviceLock lock(this);
+      reclaim(uint64_t(width) * height * depth * 4);
       const UINT fullChain = UINT(std::floor(std::log2(double((std::max)((std::max)(width, height), depth))))) + 1;
       if (!levels || levels > fullChain)
         levels = fullChain;
@@ -1002,6 +1051,7 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *texture = nullptr;
       DeviceLock lock(this);
+      reclaim(uint64_t(edge) * edge * 24);
       const UINT fullChain = UINT(std::floor(std::log2(double(edge)))) + 1;
       if (!levels || levels > fullChain)
         levels = fullChain;
@@ -1037,6 +1087,7 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *buffer = nullptr;
       DeviceLock lock(this);
+      reclaim(length);
       // Managed vertex buffers in a process of 2 GB: the copy goes once on
       // the GPU. With more it stays, as in Direct3D 9: some games go on
       // reading what a lock gave them after the unlock (Crysis: the terrain
@@ -1063,6 +1114,7 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *buffer = nullptr;
       DeviceLock lock(this);
+      reclaim(length);
       auto core = std::make_unique<legacy::Buffer>(m_core.get(), length, true, (usage & D3DUSAGE_DYNAMIC) != 0);
       if (!core->valid())
         return D3DERR_OUTOFVIDEOMEMORY;
@@ -1084,6 +1136,7 @@ namespace dxup::d3d9 {
         return D3DERR_INVALIDCALL;
       *surface = nullptr;
       DeviceLock lock(this);
+      reclaim(uint64_t(width) * height * 4);
       legacy::TextureDesc desc;
       desc.width = width;
       desc.height = height;
@@ -1093,6 +1146,7 @@ namespace dxup::d3d9 {
       desc.systemMemory = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
       desc.srgb = desc.renderTarget;
       desc.samples = samplesOf(multisample, quality);
+      desc.resolvedDepth = desc.depthStencil && legacy::Device::vendorId() == 0x1002;
       auto texture = makeTexture(desc);
       if (!texture->valid())
         return D3DERR_INVALIDCALL;
@@ -1146,7 +1200,9 @@ namespace dxup::d3d9 {
 
   namespace {
     // Rows of a rectangle from one surface into another of its format.
-    HRESULT copyRect(Surface* source, const RECT& sourceRect, Surface* destination, POINT destPoint) {
+    // direct: the destination may take the texels without a lock (the
+    // caller made the worker catch up).
+    HRESULT copyRect(Surface* source, const RECT& sourceRect, Surface* destination, POINT destPoint, bool direct) {
       if (source->format() != destination->format())
         return D3DERR_INVALIDCALL;
       const legacy::FormatInfo info = legacy::formatInfo(legacy::Format(source->format()));
@@ -1155,6 +1211,16 @@ namespace dxup::d3d9 {
       D3DLOCKED_RECT src = {}, dst = {};
       if (FAILED(source->LockRect(&src, &sourceRect, D3DLOCK_READONLY)))
         return D3DERR_INVALIDCALL;
+      if (direct && destRect.left >= 0 && destRect.top >= 0 && UINT(destRect.right) <= destination->width()
+       && UINT(destRect.bottom) <= destination->height() && destRect.right > destRect.left && destRect.bottom > destRect.top) {
+        const legacy::Box box = { UINT(destRect.left), UINT(destRect.top), 0, UINT(destRect.right), UINT(destRect.bottom), 1 };
+        const bool blocks = !info.block || !((box.left | box.top | box.right | box.bottom) & 3);
+        if (blocks && destination->texture()->update(destination->subresource(), box, src.pBits, UINT(src.Pitch),
+                                                     UINT(src.Pitch) * (info.block ? (box.bottom - box.top) / 4 : box.bottom - box.top))) {
+          source->UnlockRect();
+          return D3D_OK;
+        }
+      }
       const bool whole = destRect.left == 0 && destRect.top == 0 && UINT(destRect.right) == destination->width()
         && UINT(destRect.bottom) == destination->height();
       if (FAILED(destination->LockRect(&dst, &destRect, whole ? D3DLOCK_DISCARD : 0))) {
@@ -1181,7 +1247,8 @@ namespace dxup::d3d9 {
     Surface* src = asSurface(source);
     const RECT rect = sourceRect ? *sourceRect : RECT{ 0, 0, LONG(src->width()), LONG(src->height()) };
     const POINT point = destPoint ? *destPoint : POINT{ 0, 0 };
-    return copyRect(src, rect, asSurface(destination), point);
+    Direct direct(this, "UpdateSurface");
+    return copyRect(src, rect, asSurface(destination), point, true);
   }
 
   HRESULT Device::UpdateTexture(IDirect3DBaseTexture9* source, IDirect3DBaseTexture9* destination) {
@@ -1241,6 +1308,11 @@ namespace dxup::d3d9 {
         uint32_t srcRow = 0, dstRow = 0, srcSlice = 0, dstSlice = 0;
         if (!s->lockBox(srcSub, whole ? nullptr : &box, true, &srcData, &srcRow, &srcSlice))
           continue;
+        if (d->update(dstSub, box, srcData, info.block ? s->pitch(srcSub) : srcRow, srcSlice)) {
+          s->unlock(srcSub);
+          copied = true;
+          continue;
+        }
         if (!d->lockBox(dstSub, whole ? nullptr : &box, false, &dstData, &dstRow, &dstSlice, true)) {
           s->unlock(srcSub);
           continue;
@@ -1277,8 +1349,22 @@ namespace dxup::d3d9 {
     Surface* dst = asSurface(destination);
     if (src->width() != dst->width() || src->height() != dst->height())
       return D3DERR_INVALIDCALL;
+    // Straight into the application's memory, without a copy at the target.
+    if (src->format() == dst->format() && dst->texture()->desc().systemMemory) {
+      Direct direct(this, "GetRenderTargetData");
+      legacy::Texture* s = src->texture();
+      legacy::Texture* d = dst->texture();
+      void* data = nullptr;
+      uint32_t pitch = 0;
+      if (s->gpuWritten() && !d->locked(dst->subresource()) && d->lock(dst->subresource(), nullptr, false, &data, &pitch, true)) {
+        const bool read = s->readTo(src->subresource(), data, pitch);
+        d->unlock(dst->subresource());
+        if (read)
+          return D3D_OK;
+      }
+    }
     const RECT rect = { 0, 0, LONG(src->width()), LONG(src->height()) };
-    return copyRect(src, rect, dst, POINT{ 0, 0 });
+    return copyRect(src, rect, dst, POINT{ 0, 0 }, false);
   }
 
   HRESULT Device::GetFrontBufferData(UINT swapChain, IDirect3DSurface9* destination) {
@@ -1330,8 +1416,11 @@ namespace dxup::d3d9 {
     }
     if (s->desc().samples > 1) {
       // Multisampled: resolved, straight into the destination when it fits.
-      if (sameSize && wholeSource && wholeDest && s->dxgiFormat() == d->dxgiFormat() && d->desc().samples == 1) {
-        context->ResolveSubresource(d->resource(), dstSub, s->resource(), srcSub, s->dxgiFormat());
+      const auto resolveFormat = [s](const legacy::Texture* into) {
+        return into->hasSrgbViews() ? s->resolveFormat() : s->dxgiFormat();
+      };
+      if (sameSize && wholeSource && wholeDest && s->sameTexels(*d) && d->desc().samples == 1) {
+        context->ResolveSubresource(d->resource(), dstSub, s->resource(), srcSub, resolveFormat(d));
         d->markGpuWritten();
         return;
       }
@@ -1350,7 +1439,7 @@ namespace dxup::d3d9 {
         }
       }
       legacy::Texture* resolved = m_resolveTarget.get();
-      context->ResolveSubresource(resolved->resource(), 0, s->resource(), srcSub, s->dxgiFormat());
+      context->ResolveSubresource(resolved->resource(), 0, s->resource(), srcSub, resolveFormat(resolved));
       const legacy::Rect a = toRect(sr), b = toRect(dr);
       core.blit(d, dstSub, &b, resolved, 0, &a, linear, false, 0);
       return;
@@ -1365,7 +1454,7 @@ namespace dxup::d3d9 {
     const bool drawn = legacy::Device::vendorId() == 0x1002 && legacy::formatInfo(s->desc().format).bytesPerBlock >= 8
       && s->desc().renderTarget && d->desc().renderTarget
       && srcSub == 0 && s->desc().levels == 1 && !s->desc().cube && !s->desc().volume && s->srv();
-    if (!drawn && sameSize && s->dxgiFormat() == d->dxgiFormat() && s->desc().samples == d->desc().samples && s->d3dResource()
+    if (!drawn && sameSize && s->sameTexels(*d) && s->desc().samples == d->desc().samples && s->d3dResource()
      && d->d3dResource() && !s->desc().systemMemory && !d->desc().systemMemory) {
       D3D11_BOX box = { UINT(sr.left), UINT(sr.top), 0, UINT(sr.right), UINT(sr.bottom), 1 };
       context->CopySubresourceRegion(d->d3dResource(), dstSub, UINT(dr.left), UINT(dr.top), 0, s->d3dResource(), srcSub, &box);
@@ -2639,7 +2728,15 @@ namespace dxup::d3d9 {
     return D3D_OK;
   }
 
-  HRESULT Device::WaitForVBlank(UINT) {
+  HRESULT Device::WaitForVBlank(UINT swapChain) {
+    if (swapChain != 0 || !m_swapChain)
+      return D3DERR_INVALIDCALL;
+    HWND window = nullptr;
+    {
+      DeviceLock lock(this);
+      window = m_swapChain->window() ? m_swapChain->window() : m_focusWindow;
+    }
+    vblank::wait(window);
     return D3D_OK;
   }
 

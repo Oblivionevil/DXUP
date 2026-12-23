@@ -78,11 +78,17 @@ struct VSOutput {
 };
 
 // What the pixel stage reads: the varyings without the clip distances.
+// FFP_FLAT: D3DSHADE_FLAT, a primitive has its first vertex's colors.
+#ifdef FFP_FLAT
+#define FFP_COLOR nointerpolation float4
+#else
+#define FFP_COLOR float4
+#endif
 struct PSInput {
   float4 position : SV_Position;
   float4 fog      : FOG0;
-  float4 color0   : COLOR0;
-  float4 color1   : COLOR1;
+  FFP_COLOR color0 : COLOR0;
+  FFP_COLOR color1 : COLOR1;
   float4 tex[8]   : TEXCOORD0;
 };
 
@@ -254,7 +260,7 @@ SamplerState samplers[MAX_STAGES]     : register(s0);
 SamplerComparisonState compareSamplers[MAX_STAGES] : register(s8);
 
 cbuffer FfpPixel : register(b1) {
-  uint4  stageOps[MAX_STAGES];   // color op, alpha op, result (0 current, 1 temp), texture type | projected << 4 | count << 8 | keyed << 12
+  uint4  stageOps[MAX_STAGES];   // color op, alpha op, result (0 current, 1 temp), texture type | projected << 4 | count << 8 | keyed << 12 | no texture reads 0 << 13
   uint4  stageArgs[MAX_STAGES];  // color arg 1, 2, 0, alpha args 1 | 2 << 8 | 0 << 16
   float4 stageConstant[MAX_STAGES];
   float4 bumpMatrix[MAX_STAGES];
@@ -370,7 +376,7 @@ float4 ps_main(PSInput input) : SV_Target {
       const float q = count == 4 ? tc.w : (count == 3 ? tc.z : tc.y);
       if (q != 0.0f) tc.xyz /= q;
     }
-    float4 texel = 1.0f;
+    float4 texel = ((ops.w >> 13) & 1u) != 0 ? 0.0f : 1.0f;
     if (textureType == 1)
       texel = textures2d[stage].Sample(samplers[stage], tc.xy);
     else if (textureType == 4)
@@ -479,6 +485,18 @@ float4 blit_ps(QuadOutput input) : SV_Target {
   if (quadDepth.y != 0.0f && all(abs(texel.rgb - quadColor.rgb) < 0.5f / 255.0f))
     discard;
   return texel;
+}
+
+// The average of a pixel's depth samples (Device::resolveDepth).
+Texture2DMS<float> depthSamples : register(t0);
+
+float depth_resolve_ps(QuadOutput input) : SV_Depth {
+  uint width, height, count;
+  depthSamples.GetDimensions(width, height, count);
+  float sum = 0.0f;
+  for (uint i = 0; i < count; i++)
+    sum += depthSamples.Load(int2(input.position.xy), i);
+  return sum / float(count);
 }
 
 // Presentation through a gamma ramp (SetGammaRamp): 256 entries per

@@ -113,6 +113,13 @@ namespace dxup::legacy {
       case FormatA1R5G5B5: return DXGI_FORMAT_B5G5R5A1_UNORM;
       case FormatA4R4G4B4: return DXGI_FORMAT_B4G4R4A4_UNORM;
       case FormatA8:       return DXGI_FORMAT_A8_UNORM;
+      // Read with the missing channels put in (shaderComponentMapping);
+      // targets and textures making their mipmaps convert (convertedTarget).
+      case FormatL8:       return DXGI_FORMAT_R8_UNORM;
+      case FormatA8L8:     return DXGI_FORMAT_R8G8_UNORM;
+      case FormatX8B8G8R8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case FormatX1R5G5B5: return DXGI_FORMAT_B5G5R5A1_UNORM;
+      case FormatX4R4G4B4: return DXGI_FORMAT_B4G4R4A4_UNORM;
       case FormatV8U8:     return DXGI_FORMAT_R8G8_SNORM;
       case FormatDXT1:     return DXGI_FORMAT_BC1_UNORM;
       case FormatDXT2:
@@ -153,6 +160,13 @@ namespace dxup::legacy {
     }
   }
 
+  // Formats held as they are whose views have channels of their own making:
+  // drawn into, the memory would get what the view does not show.
+  inline bool convertedTarget(Format format) {
+    return format == FormatL8 || format == FormatA8L8 || format == FormatX8B8G8R8 || format == FormatX1R5G5B5
+        || format == FormatX4R4G4B4;
+  }
+
   // How a shader view reads the DXGI format to give what Direct3D 9 gives
   // (D3D12 shader component mapping; 0: as it is). Direct3D 9 reads missing
   // color channels as 1, Direct3D 10+ as 0; ATI2 is (green, red, 1, 1), L16
@@ -161,11 +175,19 @@ namespace dxup::legacy {
   // format against it.
   inline uint32_t shaderComponentMapping(Format format) {
     auto map = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return r | (g << 3) | (b << 6) | (a << 9) | (1u << 12); };
-    constexpr uint32_t R = 0, G = 1, One = 5;
+    constexpr uint32_t R = 0, G = 1, B = 2, A = 3, Zero = 4, One = 5;
     switch (format) {
       case FormatATI2:     return map(G, R, One, One);
+      case FormatL8:
       case FormatL16:      return map(R, R, R, One);
+      case FormatA8L8:     return map(R, R, R, G);
+      case FormatX8B8G8R8:
+      case FormatX1R5G5B5:
+      case FormatX4R4G4B4: return map(R, G, B, One);
+      case FormatA2R10G10B10: return map(B, G, R, A);   // (not swapped: swapsRedBlue)
       case FormatINTZ:     return map(R, R, R, R);   // depth in every channel (NVIDIA)
+      case FormatDF16:
+      case FormatDF24:     return map(R, Zero, Zero, One);   // (AMD)
       case FormatG16R16:
       case FormatV8U8:
       case FormatV16U16:
@@ -177,11 +199,33 @@ namespace dxup::legacy {
     }
   }
 
+  // The same for formats converted to B8G8R8A8: only the border color, which
+  // a luminance texture takes from red.
+  inline uint32_t convertedComponentMapping(Format format) {
+    return format == FormatA4L4 ? 0u | (0u << 3) | (0u << 6) | (3u << 9) | (1u << 12) : 0u;
+  }
+
+  // Functions with SSE loops, never inlined: in 32-bit code the callers,
+  // which every draw runs through, would align their stack for the registers.
+#if defined(_MSC_VER)
+  #define DXUP_ROW_SCAN __declspec(noinline)
+#else
+  #define DXUP_ROW_SCAN __attribute__((noinline))
+#endif
+
   // A2R10G10B10 keeps red in the high bits, DXGI's R10G10B10A2 in the low:
   // swapped when written to and read from the GPU (so shaders and render
   // targets see red as red).
-  inline void swapRedBlue1010102(uint8_t* data, size_t texels) {
-    for (size_t i = 0; i < texels; i++) {
+  DXUP_ROW_SCAN inline void swapRedBlue1010102(uint8_t* data, size_t texels) {
+    size_t i = 0;
+    const __m128i keep = _mm_set1_epi32(int(0xc00ffc00u)), low = _mm_set1_epi32(0x3ff);
+    for (; i + 4 <= texels; i += 4) {
+      __m128i* p = reinterpret_cast<__m128i*>(data + i * 4);
+      const __m128i v = _mm_loadu_si128(p);
+      _mm_storeu_si128(p, _mm_or_si128(_mm_and_si128(v, keep),
+        _mm_or_si128(_mm_slli_epi32(_mm_and_si128(v, low), 20), _mm_and_si128(_mm_srli_epi32(v, 20), low))));
+    }
+    for (; i < texels; i++) {
       uint32_t v;
       std::memcpy(&v, data + i * 4, 4);
       v = (v & 0xc00ffc00u) | ((v & 0x3ffu) << 20) | ((v >> 20) & 0x3ffu);
@@ -219,6 +263,17 @@ namespace dxup::legacy {
   inline bool shadowFormat(Format format) {
     return formatInfo(format).depth && format != FormatINTZ && format != FormatDF16 && format != FormatDF24
       && format != FormatRAWZ;
+  }
+
+  // Formats AMD's drivers fetch four texels of (sampler state 'GET4').
+  inline bool fetch4Format(Format format) {
+    switch (format) {
+      case FormatR32F: case FormatR16F: case FormatL8: case FormatL16: case FormatINTZ: case FormatDF16: case FormatDF24:
+      case FormatA8:   // (0: the red channel)
+        return true;
+      default:
+        return false;
+    }
   }
 
   inline uint32_t expand5(uint32_t v) { return (v << 3) | (v >> 2); }
@@ -277,6 +332,63 @@ namespace dxup::legacy {
     const uint32_t g = clamp((c - 88 * d - 183 * e + 128) >> 8);
     const uint32_t b = clamp((c + 454 * d + 128) >> 8);
     return 0xff000000u | (r << 16) | (g << 8) | b;
+  }
+
+  // Texels x to x + count of a YUY2 or UYVY row, as yuvToArgb converts them.
+  DXUP_ROW_SCAN inline void yuvRowToArgb(Format format, const uint8_t* row, uint32_t x, uint32_t count, uint32_t* dst) {
+    uint32_t i = 0;
+    if ((x & 1) && count)
+      dst[i++] = yuvToArgb(format, row, x);
+    const bool yuy2 = format == FormatYUY2;
+    const __m128i bytes = _mm_set1_epi16(0xff), center = _mm_set1_epi16(128), round = _mm_set1_epi32(128);
+    const __m128i one = _mm_set1_epi16(1), opaque = _mm_set1_epi8(-1);
+    const __m128i red = _mm_set1_epi32(256 | (359 << 16)), blue = _mm_set1_epi32(256 | (454 << 16));
+    const __m128i greenU = _mm_set1_epi32(int(256u | (uint32_t(-88) << 16)));
+    const __m128i greenV = _mm_set1_epi32(int((uint32_t(-183) & 0xffffu) | (128u << 16)));
+    for (; i + 8 <= count; i += 8) {
+      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t(x + i) * 2));
+      const __m128i luma = yuy2 ? _mm_and_si128(v, bytes) : _mm_srli_epi16(v, 8);
+      // u v u v ..., each for two texels.
+      const __m128i chroma = _mm_sub_epi16(yuy2 ? _mm_srli_epi16(v, 8) : _mm_and_si128(v, bytes), center);
+      const __m128i d = _mm_shufflehi_epi16(_mm_shufflelo_epi16(chroma, _MM_SHUFFLE(2, 2, 0, 0)), _MM_SHUFFLE(2, 2, 0, 0));
+      const __m128i e = _mm_shufflehi_epi16(_mm_shufflelo_epi16(chroma, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
+      auto channel = [&](__m128i other, __m128i factors) {
+        const __m128i a = _mm_madd_epi16(_mm_unpacklo_epi16(luma, other), factors);
+        const __m128i b = _mm_madd_epi16(_mm_unpackhi_epi16(luma, other), factors);
+        return _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(a, round), 8), _mm_srai_epi32(_mm_add_epi32(b, round), 8));
+      };
+      const __m128i r = channel(e, red), b = channel(d, blue);
+      const __m128i ga = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(luma, d), greenU), _mm_madd_epi16(_mm_unpacklo_epi16(e, one), greenV));
+      const __m128i gb = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(luma, d), greenU), _mm_madd_epi16(_mm_unpackhi_epi16(e, one), greenV));
+      const __m128i g = _mm_packs_epi32(_mm_srai_epi32(ga, 8), _mm_srai_epi32(gb, 8));
+      const __m128i bg = _mm_unpacklo_epi8(_mm_packus_epi16(b, b), _mm_packus_epi16(g, g));
+      const __m128i ra = _mm_unpacklo_epi8(_mm_packus_epi16(r, r), opaque);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_unpacklo_epi16(bg, ra));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 4), _mm_unpackhi_epi16(bg, ra));
+    }
+    for (; i < count; i++)
+      dst[i] = yuvToArgb(format, row, x + i);
+  }
+
+  // A row of A4L4 texels.
+  DXUP_ROW_SCAN inline void rowFromA4L4(const uint8_t* src, uint32_t count, const uint32_t* palette, uint32_t* dst) {
+    uint32_t i = 0;
+    const __m128i nibble = _mm_set1_epi8(15);
+    for (; i + 16 <= count; i += 16) {
+      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      __m128i l = _mm_and_si128(v, nibble), a = _mm_and_si128(_mm_srli_epi16(v, 4), nibble);
+      l = _mm_or_si128(l, _mm_slli_epi16(l, 4));
+      a = _mm_or_si128(a, _mm_slli_epi16(a, 4));
+      const __m128i ll0 = _mm_unpacklo_epi8(l, l), ll1 = _mm_unpackhi_epi8(l, l);
+      const __m128i la0 = _mm_unpacklo_epi8(l, a), la1 = _mm_unpackhi_epi8(l, a);
+      __m128i* out = reinterpret_cast<__m128i*>(dst + i);
+      _mm_storeu_si128(out, _mm_unpacklo_epi16(ll0, la0));
+      _mm_storeu_si128(out + 1, _mm_unpackhi_epi16(ll0, la0));
+      _mm_storeu_si128(out + 2, _mm_unpacklo_epi16(ll1, la1));
+      _mm_storeu_si128(out + 3, _mm_unpackhi_epi16(ll1, la1));
+    }
+    for (; i < count; i++)
+      dst[i] = toArgb(FormatA4L4, src + i, palette);
   }
 
   // Half floats of values 0 to 1 (colors), rounded to nearest.
@@ -352,6 +464,8 @@ namespace dxup::legacy {
   // A row of texels as toArgb converts them.
   inline void rowToArgb(Format format, const uint8_t* src, uint32_t count, const uint32_t* palette, uint32_t* dst) {
     const size_t bpp = formatInfo(format).bytesPerBlock;
+    if (format == FormatA4L4)
+      return rowFromA4L4(src, count, palette, dst);
     if (withFormat(format, [&](auto f) {
           constexpr Format kFormat = decltype(f)::value;
           constexpr size_t kBytes = kFormat == FormatR8G8B8 ? 3
@@ -377,30 +491,8 @@ namespace dxup::legacy {
       fromArgb(format, src[i], dst + size_t(i) * bpp);
   }
 
-  // X1R5G5B5 texels as A1R5G5B5 ones: the unused bit set.
-  inline void rowOpaque1555(const uint8_t* src, uint32_t count, uint8_t* dst) {
-    const __m128i alpha = _mm_set1_epi16(int16_t(-0x8000));
-    uint32_t i = 0;
-    for (; i + 8 <= count; i += 8)
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t(i) * 2),
-        _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t(i) * 2)), alpha));
-    for (; i < count; i++) {
-      uint16_t v;
-      std::memcpy(&v, src + size_t(i) * 2, 2);
-      v |= 0x8000;
-      std::memcpy(dst + size_t(i) * 2, &v, 2);
-    }
-  }
-
   // The smallest and largest of count indices (lo UINT32_MAX, hi 0 for none).
-  // Never inlined: in 32-bit code the callers, which every draw runs through,
-  // would align their stack for the SSE registers.
-#if defined(_MSC_VER)
-  #define DXUP_INDEX_SCAN __declspec(noinline)
-#else
-  #define DXUP_INDEX_SCAN __attribute__((noinline))
-#endif
-  DXUP_INDEX_SCAN inline void indexMinMax(const uint16_t* indices, uint32_t count, uint32_t& lo, uint32_t& hi) {
+  DXUP_ROW_SCAN inline void indexMinMax(const uint16_t* indices, uint32_t count, uint32_t& lo, uint32_t& hi) {
     lo = UINT32_MAX;
     hi = 0;
     uint32_t i = 0;
@@ -428,7 +520,7 @@ namespace dxup::legacy {
     }
   }
 
-  DXUP_INDEX_SCAN inline void indexMinMax(const uint32_t* indices, uint32_t count, uint32_t& lo, uint32_t& hi) {
+  DXUP_ROW_SCAN inline void indexMinMax(const uint32_t* indices, uint32_t count, uint32_t& lo, uint32_t& hi) {
     lo = UINT32_MAX;
     hi = 0;
     uint32_t i = 0;

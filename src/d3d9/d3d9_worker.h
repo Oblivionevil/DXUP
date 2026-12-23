@@ -69,8 +69,8 @@ namespace dxup::d3d9 {
         m_pos = at + size;
         return;
       }
-      // Larger: on the heap, with the command.
-      std::unique_ptr<uint8_t[]> data(new uint8_t[bytes]);
+      // Larger: in a block of its own, which the worker gives back.
+      DataBlock data(this, bytes);
       fill(data.get());
       emit([fn = std::forward<Fn>(fn), data = std::move(data)](legacy::Device& core) mutable {
         fn(core, static_cast<const uint8_t*>(data.get()));
@@ -86,6 +86,8 @@ namespace dxup::d3d9 {
     // (from any thread: applications release objects anywhere). Recorded
     // at the next synchronize or frame end.
     void retire(void (*destroy)(void*), void* object);
+    // The objects retired so far go after the commands recorded so far.
+    void recordRetired();
     // What is recorded is the worker's to make now (it sees the rest of a
     // chunk every kPublishBytes).
     void publish();
@@ -99,6 +101,38 @@ namespace dxup::d3d9 {
     void endFrame();
 
   private:
+    // Memory of a command's data above kMaxInlineData. Blocks come back to
+    // the worker: from the heap, taken on one thread and freed on the other,
+    // they cost several times the copy into them.
+    class DataBlock {
+    public:
+      DataBlock(Worker* worker, size_t bytes) : m_worker(worker), m_class(classOf(bytes)), m_data(worker->takeData(m_class, bytes)) {}
+      DataBlock(DataBlock&& other) noexcept : m_worker(other.m_worker), m_class(other.m_class), m_data(std::exchange(other.m_data, nullptr)) {}
+      DataBlock& operator=(DataBlock&&) = delete;
+      ~DataBlock() {
+        if (m_data)
+          m_worker->giveData(m_class, m_data);
+      }
+      uint8_t* get() const { return m_data; }
+    private:
+      Worker*  m_worker;
+      uint32_t m_class;
+      uint8_t* m_data;
+    };
+    // Powers of two from 32 KB to 2 MB; larger ones are not kept.
+    static constexpr uint32_t kDataClasses = 7;
+    static uint32_t classOf(size_t bytes) {
+      uint32_t c = 0;
+      while (c < kDataClasses && (size_t(32u << 10) << c) < bytes)
+        c++;
+      return c;
+    }
+    uint8_t* takeData(uint32_t dataClass, size_t bytes);
+    void giveData(uint32_t dataClass, uint8_t* data);
+    std::mutex            m_dataMutex;
+    std::vector<uint8_t*> m_freeData[kDataClasses];
+    size_t                m_freeDataBytes = 0;
+
     static constexpr size_t kAlign = 8;
     static constexpr size_t kChunkSize = 64u << 10;
     static constexpr size_t kMaxInlineData = 16u << 10;
@@ -164,7 +198,6 @@ namespace dxup::d3d9 {
     __declspec(noinline) uint8_t* reserve(uint32_t size);
     void nextChunk();
     void wakeWorker();
-    void recordRetired();
     // The worker made everything recorded.
     bool caughtUp() const;
     Chunk* popChunk();

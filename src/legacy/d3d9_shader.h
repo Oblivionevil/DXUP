@@ -73,6 +73,10 @@ namespace dxup::legacy {
     // Pixel shaders: samplers of depth textures compared with the third
     // coordinate (shadow maps), the result in all components.
     uint16_t shadowSamplers = 0;
+    // Pixel shaders: samplers whose texld fetches four texels (AMD's
+    // Fetch4): (x, y) of the texel at the coordinates, in the order of
+    // Direct3D 11's Gather.
+    uint16_t fetch4Samplers = 0;
     // Vertex shaders: user clip planes enabled (clip space, cbuffer b3).
     uint8_t clipPlanes = 0;
     // Pixel shaders 1.1 to 1.3: tex t# divides its coordinates by a component
@@ -96,6 +100,9 @@ namespace dxup::legacy {
     // writing depth before the pixel shader ran.
     bool alphaTest = true;
     bool fog = true;
+    // Pixel shaders: D3DSHADE_FLAT, the colors are the primitive's first
+    // vertex's.
+    bool flatColors = false;
   };
 
   constexpr uint32_t kVaryingSlots9 = 30;

@@ -278,66 +278,39 @@ namespace dxup::d3d9 {
     const D3DFORMAT f = format();
     if (f != D3DFMT_R5G6B5 && f != D3DFMT_X1R5G5B5 && f != D3DFMT_R8G8B8 && f != D3DFMT_X8R8G8B8 && f != D3DFMT_A8R8G8B8)
       return D3DERR_INVALIDCALL;
-    if (m_dc)
+    if (m_canvas)
       return D3DERR_INVALIDCALL;
-    const UINT w = width(), h = height();
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = LONG(w);
-    info.bmiHeader.biHeight = -LONG(h);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    m_bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &m_bits, nullptr, 0);
-    if (!m_bitmap)
+    m_canvas = legacy::GdiCanvas::take(width(), height());
+    if (!m_canvas)
       return D3DERR_INVALIDCALL;
-    m_dc = CreateCompatibleDC(nullptr);
-    m_oldBitmap = SelectObject(m_dc, m_bitmap);
     D3DLOCKED_RECT locked = {};
     if (SUCCEEDED(LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
-      for (UINT y = 0; y < h; y++)
-        legacy::rowToArgb(legacy::Format(f), static_cast<const uint8_t*>(locked.pBits) + size_t(y) * locked.Pitch, w, nullptr,
-                          static_cast<uint32_t*>(m_bits) + size_t(y) * w);
+      m_canvas->fill(legacy::Format(f), locked.pBits, uint32_t(locked.Pitch));
       UnlockRect();
+    } else {
+      m_canvas->fill(legacy::Format(f), nullptr, 0);
     }
-    m_dcOriginal.assign(static_cast<const uint32_t*>(m_bits), static_cast<const uint32_t*>(m_bits) + size_t(w) * h);
-    *dc = m_dc;
+    *dc = m_canvas->dc();
     return D3D_OK;
   }
 
   HRESULT Surface::ReleaseDC(HDC dc) {
-    if (!m_dc || dc != m_dc)
+    if (!m_canvas || dc != m_canvas->dc())
       return D3DERR_INVALIDCALL;
-    GdiFlush();
-    const D3DFORMAT f = format();
-    const UINT w = width(), h = height();
-    // Only the pixels GDI drew go back, as GDI left them (A8R8G8B8: alpha
-    // 0, as with Windows' D3D9, whose DC draws into the surface): the
-    // others keep their texels, alpha included.
-    const auto* bits = static_cast<const uint32_t*>(m_bits);
-    bool changed = false;
-    for (size_t i = 0; i < m_dcOriginal.size() && !changed; i++)
-      changed = bits[i] != m_dcOriginal[i];
-    D3DLOCKED_RECT locked = {};
-    if (changed && SUCCEEDED(LockRect(&locked, nullptr, 0))) {
-      const legacy::FormatInfo fi = legacy::formatInfo(legacy::Format(f));
-      for (UINT y = 0; y < h; y++)
-        for (UINT x = 0; x < w; x++) {
-          const size_t i = size_t(y) * w + x;
-          if (bits[i] != m_dcOriginal[i])
-            legacy::fromArgb(legacy::Format(f), bits[i],
-              static_cast<uint8_t*>(locked.pBits) + size_t(y) * locked.Pitch + size_t(x) * fi.bytesPerBlock);
-        }
-      UnlockRect();
+    RECT box;
+    if (m_canvas->changed(box)) {
+      const legacy::Format f = legacy::Format(format());
+      // System memory: all of it counts as changed for UpdateTexture, as
+      // with Windows' D3D9; nothing goes to the GPU for it.
+      const bool whole = m_texture->desc().systemMemory;
+      D3DLOCKED_RECT locked = {};
+      if (SUCCEEDED(LockRect(&locked, whole ? nullptr : &box, 0))) {
+        const size_t offset = whole ? size_t(box.top) * locked.Pitch + size_t(box.left) * legacy::formatInfo(f).bytesPerBlock : 0;
+        m_canvas->store(f, box, static_cast<uint8_t*>(locked.pBits) + offset, uint32_t(locked.Pitch));
+        UnlockRect();
+      }
     }
-    m_dcOriginal.clear();
-    m_dcOriginal.shrink_to_fit();
-    SelectObject(m_dc, m_oldBitmap);
-    DeleteDC(m_dc);
-    DeleteObject(m_bitmap);
-    m_dc = nullptr;
-    m_bitmap = nullptr;
-    m_bits = nullptr;
+    legacy::GdiCanvas::give(std::move(m_canvas));
     return D3D_OK;
   }
 

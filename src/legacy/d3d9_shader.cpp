@@ -509,6 +509,8 @@ namespace dxup::legacy {
           sample = tex + ".SampleBias(" + smp + ", " + c + ", clamp(" + extra + ", -15.99f, 15.99f))";
         else if (std::strcmp(mode, "grad") == 0)
           sample = tex + ".SampleGrad(" + smp + ", " + c + ", " + extra + ")";
+        else if (!vertex && type == Sampler2D && ((options.fetch4Samplers >> sampler) & 1))
+          sample = "dxup_fetch4(" + tex + ", " + smp + ", " + c + ")";
         else
           sample = tex + ".Sample(" + smp + ", " + c + ")";
         return sample;
@@ -1003,6 +1005,9 @@ namespace dxup::legacy {
       s += "float4 dxup_mul(float4 a, float4 b) { return a == 0.0f || b == 0.0f ? 0.0f.xxxx : a * b; }\n";
       s += "float dxup_dot4(float4 a, float4 b) { float4 m = dxup_mul(a, b); return (m.x + m.y) + (m.z + m.w); }\n";
     }
+    if (options.fetch4Samplers)
+      s += "float4 dxup_fetch4(Texture2D<float4> t, SamplerState s, float2 uv) {\n"
+           "  float2 size;\n  t.GetDimensions(size.x, size.y);\n  return t.GatherRed(s, uv + 0.5f / size);\n}\n";
     // Per-component selects: faster to compile than four scalar ones.
     s += "float4 dxup_cmp(float4 a, float4 b, float4 c) { return a >= 0.0f ? b : c; }\n";
     s += "float4 dxup_cnd(float4 a, float4 b, float4 c) { return a > 0.5f ? b : c; }\n";
@@ -1168,7 +1173,8 @@ namespace dxup::legacy {
         }
       }
       for (uint32_t i = 0; i < count; i++)
-        inputStruct += "  float4 s" + std::to_string(i) + " : " + slotSemantic(i) + ";\n";
+        inputStruct += std::string(options.flatColors && (i == kSlotColor || i == kSlotColor + 1) ? "  nointerpolation" : " ")
+          + " float4 s" + std::to_string(i) + " : " + slotSemantic(i) + ";\n";
       if (w.usesVFace)
         inputStruct += "  bool frontFace : SV_IsFrontFace;\n";
       info.varyingCount = count;

@@ -27,11 +27,11 @@ namespace dxup::legacy {
       DxDp3 = 16, DxDp4 = 17, DxElse = 18, DxEndIf = 21, DxEndLoop = 22, DxEq = 24, DxExp = 25, DxFrc = 26, DxFtoI = 27,
       DxGe = 29, DxIAdd = 30, DxIf = 31, DxIEq = 32, DxIGe = 33, DxILt = 34, DxINe = 39, DxItoF = 43, DxLabel = 44,
       DxLog = 47, DxLoop = 48, DxLt = 49, DxMad = 50, DxMin = 51, DxMax = 52, DxMov = 54, DxMovC = 55, DxMul = 56,
-      DxNe = 57, DxOr = 60, DxRet = 62, DxRoundNe = 64, DxRoundNi = 65, DxRsq = 68, DxSample = 69, DxSampleCLz = 71,
+      DxNe = 57, DxOr = 60, DxResInfo = 61, DxRet = 62, DxRoundNe = 64, DxRoundNi = 65, DxRsq = 68, DxSample = 69, DxSampleCLz = 71,
       DxSampleL = 72, DxSampleD = 73, DxSampleB = 74, DxSqrt = 75, DxSinCos = 77, DxULt = 79, DxUMin = 84, DxUShr = 85, DxUtoF = 86,
       DxDclResource = 88, DxDclConstantBuffer = 89, DxDclSampler = 90, DxDclInput = 95, DxDclInputPs = 98,
       DxDclInputPsSgv = 99, DxDclInputPsSiv = 100, DxDclOutput = 101, DxDclOutputSiv = 103, DxDclTemps = 104,
-      DxDclIndexableTemp = 105, DxDclGlobalFlags = 106, DxDerivRtxCoarse = 122, DxDerivRtyCoarse = 124, DxUBfe = 138,
+      DxDclIndexableTemp = 105, DxDclGlobalFlags = 106, DxGather4 = 109, DxDerivRtxCoarse = 122, DxDerivRtyCoarse = 124, DxUBfe = 138,
       DxIBfe = 139,
     };
 
@@ -42,6 +42,7 @@ namespace dxup::legacy {
 
     constexpr uint32_t kTestNonzero = 1u << 18;
     constexpr uint32_t kSaturate = 1u << 13;
+    constexpr uint32_t kReciprocalSize = 1u << 11;   // of DxResInfo
     constexpr uint32_t kFltMax = 0x7f7fffffu;   // 3.402823466e38f
     constexpr uint32_t kOne = 0x3f800000u;
     constexpr uint32_t kSwizzleXyzw = 0xe4;
@@ -685,6 +686,10 @@ namespace dxup::legacy {
         return !vertex && samplerType(sampler) == Sampler2D && ((options.shadowSamplers >> (sampler & 15)) & 1);
       }
 
+      bool fetch4(uint32_t sampler) const {
+        return !vertex && samplerType(sampler) == Sampler2D && ((options.fetch4Samplers >> (sampler & 15)) & 1);
+      }
+
       enum class Mode { Plain, Bias, Level, Grad };
 
       Op sample(uint32_t sampler, Op coord, Mode mode = Mode::Plain, Op extra = immF(0.0f), Op extra2 = immF(0.0f)) {
@@ -713,6 +718,13 @@ namespace dxup::legacy {
           emit(DxSampleB, { tempDst(s), coord, resource, samplerOp, scalar(temp(b)) });
         } else if (mode == Mode::Grad) {
           emit(DxSampleD, { tempDst(s), coord, resource, samplerOp, extra, extra2 });
+        } else if (fetch4(sampler)) {
+          // Gather takes the texels around the coordinates, Fetch4 the one
+          // at them and those right of and below it: half a texel on.
+          const uint32_t c = scratch();
+          emit(DxResInfo, { tempDst(c, 3), scalar(immU(0)), resource }, kReciprocalSize);
+          emit(DxMad, { tempDst(c, 3), temp(c), immF(0.5f), coord });
+          emit(DxGather4, { tempDst(s), temp(c), resource, scalar(reg(OtSampler, sampler)) });
         } else {
           emit(DxSample, { tempDst(s), coord, resource, samplerOp });
         }
@@ -1607,7 +1619,8 @@ namespace dxup::legacy {
             add(DxDclInputPsSiv, { dstOf(reg(OtInput, 0), inputRead[0]) }, { 1 }, 4u << 11);   // linear noperspective
           for (uint32_t r = 1; r <= info.varyingCount; r++)
             if (inputRead[r])
-              add(DxDclInputPs, { dstOf(reg(OtInput, r), inputRead[r]) }, {}, 2u << 11);   // linear
+              add(DxDclInputPs, { dstOf(reg(OtInput, r), inputRead[r]) }, {}, options.flatColors
+                && (r == slotRegister(kSlotColor) || r == slotRegister(kSlotColor + 1)) ? 1u << 11 : 2u << 11);   // constant or linear
           if (L.usesVFace)
             add(DxDclInputPsSgv, { dstOf(reg(OtInput, frontFaceRegister), 1) }, { 9 }, 1u << 11);   // constant
           for (uint32_t i = 0; i < 4; i++)

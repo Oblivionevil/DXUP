@@ -66,6 +66,7 @@ namespace dxup::legacy {
     bool     depthStencil = false;
     bool     systemMemory = false;  // application memory only, no GPU copy
     bool     sampledDepth = false;  // depth textures shaders read
+    bool     resolvedDepth = false; // multisampled depth Device::resolveDepth reads
     bool     srgb = false;          // sRGB views as well as linear ones
     bool     autoMips = false;      // mips generated from level 0
     uint32_t samples = 1;           // multisampled targets
@@ -105,6 +106,14 @@ namespace dxup::legacy {
     bool lockBox(uint32_t subresource, const Box* box, bool readOnly, void** data, uint32_t* rowPitch, uint32_t* slicePitch,
                  bool discard = false, bool dirtyRegion = true);
     void unlock(uint32_t subresource);
+    // Texels of a box (its first at data) straight to the GPU, for textures
+    // the application cannot lock: no copy of theirs is kept beside. False
+    // where it takes a lock after all.
+    bool update(uint32_t subresource, const Box& box, const void* data, uint32_t rowPitch, uint32_t slicePitch);
+    // What the GPU drew into the application's memory; false: a lock.
+    bool readTo(uint32_t subresource, void* data, uint32_t rowPitch);
+    bool gpuWritten() const { return m_gpuWritten; }
+    bool locked(uint32_t subresource) const { return m_levels[subresource].locked; }
     // Direct3D 9's dirty region of a face (what UpdateTexture copies), in
     // level 0's texels: the boxes of writing locks of level 0, and
     // AddDirtyRect/AddDirtyBox (null box: all of it). A new texture is
@@ -118,6 +127,9 @@ namespace dxup::legacy {
     void flush(bool mips = true);
 
     void setPalette(const uint32_t* entries);
+    // For texels written from now on: those before are not converted again.
+    void setNextPalette(const uint32_t* entries) { std::memcpy(m_palette.data(), entries, sizeof(uint32_t) * 256); }
+    const uint32_t* palette() const { return m_palette.data(); }
     // Texels of the key color become transparent (color-keyed textures):
     // the fixed-function pixel shader drops them.
     void setColorKey(bool enabled, uint32_t key);
@@ -139,7 +151,17 @@ namespace dxup::legacy {
     ID3D11DepthStencilView*   dsv() const { return m_dsv.get(); }
     // Depth and stencil read-only (depth textures shaders read), or null.
     ID3D11DepthStencilView*   readOnlyDsv() const { return m_dsvReadOnly.get(); }
+    ID3D11ShaderResourceView* depthSamples() const { return m_depthSamples.get(); }
     DXGI_FORMAT dxgiFormat() const { return m_dxgiFormat; }
+    // What the samples of a pixel are averaged in: Windows' Direct3D 9
+    // drivers take 8-bit colors as sRGB (an edge half covered by white is
+    // 188, not 128), all other formats as they are.
+    DXGI_FORMAT resolveFormat() const { return hasSrgbViews() ? m_srgbFormat : m_dxgiFormat; }
+    bool hasSrgbViews() const { return m_srgbFormat != DXGI_FORMAT_UNKNOWN; }
+    // Whether the GPU can copy texels between the two as they are.
+    bool sameTexels(const Texture& other) const {
+      return m_dxgiFormat == other.m_dxgiFormat && m_swapRedBlue == other.m_swapRedBlue;
+    }
     bool nullTarget() const { return m_desc.format == FormatNULL; }
     // Depth textures sampled with a comparison.
     bool shadow() const { return m_shadow; }
@@ -167,6 +189,9 @@ namespace dxup::legacy {
       bool kept = false;           // locked again after a drop: the data stays
     };
     void upload(uint32_t subresource);
+    void uploadConverted(uint32_t subresource, const D3D11_BOX& box);
+    bool sameTexelsAsGiven(uint32_t subresource) const;
+    bool readTexels(uint32_t subresource, uint8_t* data, uint32_t dstPitch);
     Box wholeBox(uint32_t subresource) const { return { 0, 0, 0, width(subresource), height(subresource), depth(subresource) }; }
     // The level changed in box (null: all of it) for the next upload.
     void markChanged(uint32_t subresource, const Box* box);
@@ -200,6 +225,10 @@ namespace dxup::legacy {
     bool                   m_valid = false;
     DXGI_FORMAT            m_dxgiFormat = DXGI_FORMAT_UNKNOWN;   // views
     bool                   m_convert = false;
+    // A2R10G10B10 in R10G10B10A2 with red and blue swapped as they come and
+    // go: targets, which the GPU writes in its own order. The views of other
+    // textures swap them (shaderComponentMapping).
+    bool                   m_swapRedBlue = false;
     Ref<ID3D11Texture2D>   m_texture;
     Ref<ID3D11Texture3D>   m_volume;
     std::unique_ptr<Ref<ID3D11ShaderResourceView>[]> m_lodViews;   // from level 1, 2, ... on; then the sRGB ones
@@ -209,6 +238,7 @@ namespace dxup::legacy {
     bool                   m_copyFailed = false;
     Ref<ID3D11DepthStencilView>   m_dsv;
     Ref<ID3D11DepthStencilView>   m_dsvReadOnly;
+    Ref<ID3D11ShaderResourceView> m_depthSamples;
     std::vector<ID3D11RenderTargetView*> m_rtvs;
     std::vector<ID3D11RenderTargetView*> m_rtvsSrgb;
     std::vector<ID3D11Texture2D*> m_staging;
@@ -625,6 +655,19 @@ namespace dxup::legacy {
     uint32_t uploadVertices(const void* data, uint32_t size);
     uint32_t streamVertices(Buffer& buffer, uint64_t begin, uint32_t size);
     void changeRenderState(uint32_t state, uint32_t value);
+    // The drivers' alpha to coverage, which Direct3D 9 has no state for:
+    // AMD's point size 'A2M1' (off with 'A2M0'), NVIDIA's adaptive
+    // tessellation 'ATOC' (while the alpha test is on). On multisampled
+    // targets it takes the alpha test's place.
+    void updateAlphaToCoverage();
+    // AMD's Fetch4 (sampler state D3DSAMP_MIPMAPLODBIAS 'GET4', off with
+    // 'GET1'): texld takes four texels of formats with one channel.
+    void updateFetch4(uint32_t sampler);
+    // AMD's depth resolve (point size 0x7fa05000, format 'RESZ'): the depth
+    // buffer into the depth texture of sampler 0.
+    void resolveDepth();
+    void updatePixelStates();
+    bool alphaTestActive() const;
     void changeSamplerState(uint32_t sampler, uint32_t type, uint32_t value);
     uint32_t uploadIndices(const void* data, uint32_t size);
     // What the callers of drawQuad bound for it themselves (drawQuad marks
@@ -662,6 +705,11 @@ namespace dxup::legacy {
     bool fixedPointSizes() const;
     ID3D11GeometryShader* pointShader(uint32_t slots, bool clip);
     void updatePointConstants();
+    // D3DRS_WRAPn: texture coordinates interpolated the short way around the
+    // texture (cylindrical wrapping), which Direct3D 10 and newer lack. Four
+    // bits per coordinate set; a geometry shader moves the vertices' values.
+    uint64_t textureWraps() const;
+    ID3D11GeometryShader* wrapShader(uint32_t slots, bool clip, bool lines, uint64_t wraps);
 
     // ---- D3D11 objects ----
     bool                            m_direct = false;   // on the D3D12 backend itself (legacy_direct.h)
@@ -708,9 +756,14 @@ namespace dxup::legacy {
     };
     int m_tearing = -1;   // whether presents without VSync may tear (unknown: -1)
     std::vector<uint32_t> m_fanIndices;   // triangle fans drawn as lists, 16-bit strips widened
+    // The indices of fans drawn vertex by vertex: the same for all of them.
+    static constexpr uint32_t kFanPatternVertices = 4096;
+    Ref<ID3D11Buffer> m_fanPattern;
+    ID3D11Buffer* fanPattern();
     std::vector<std::unique_ptr<SwapChain>> m_swapChains;
     Ref<ID3D11VertexShader>         m_ffpVs;
     Ref<ID3D11PixelShader>          m_ffpPs;
+    Ref<ID3D11PixelShader>          m_ffpFlatPs;   // D3DSHADE_FLAT
     // The fixed-function pixel shader compiled for one setup of stages, fog
     // and alpha test, by the setup's hash. m_ffpPs draws until it is done.
     struct FfpPixelVariant;
@@ -719,9 +772,12 @@ namespace dxup::legacy {
     uint64_t                        m_ffpPixelSetup = 0;
     Ref<ID3D11VertexShader>         m_quadVs;
     Ref<ID3D11PixelShader>          m_clearPs;
+    Ref<ID3D11PixelShader> m_depthResolvePs;
+    Ref<ID3D11DepthStencilState> m_depthResolveState;
     Ref<ID3D11PixelShader>          m_blitPs;
     // Application memory blitted onto GPU targets goes through this one.
     std::shared_ptr<Texture>        m_blitSource;
+    std::shared_ptr<Texture>        m_blitCopy;    // of the texture a blit draws into
     Ref<ID3D11PixelShader>          m_gammaPs;
     Ref<ID3D11Texture2D>            m_gammaTexture;
     Ref<ID3D11ShaderResourceView>   m_gammaView;
@@ -745,6 +801,11 @@ namespace dxup::legacy {
     Ref<ID3D11Buffer>               m_clipPlaneConstants;   // shader vertex stage, b3
     Ref<ID3D11Buffer>               m_pointConstants;
     std::unordered_map<uint32_t, ID3D11GeometryShader*> m_pointShaders;
+    std::unordered_map<std::string, ID3D11GeometryShader*> m_wrapShaders;
+    uint64_t                        m_wraps = 0;   // textureWraps()
+    uint32_t                        m_pointSize = 0x3f800000u;   // RsPointSize without the driver's codes in it
+    bool                            m_coverageAsked = false;     // 'A2M1' or 'ATOC' set
+    bool                            m_alphaToCoverage = false;   // and in effect
     ID3D11GeometryShader*           m_boundGs = nullptr;
     Ref<ID3D11Buffer>               m_defaultVertex;   // missing vertex elements, stride 0
     Ref<ID3D11Buffer>               m_vertexRing;
@@ -856,6 +917,7 @@ namespace dxup::legacy {
       const Shader::Variant* vsVariant = nullptr;
       const Shader::Variant* psVariant = nullptr;
       uint32_t inputModes = 0, inputWOne = 0;
+      uint32_t fetch4 = 0;           // m_fetch4Mask
       bool valid = false;
     };
     ShaderSelection m_selections[256];
@@ -952,6 +1014,8 @@ namespace dxup::legacy {
     uint32_t m_ffpFvf = 0;                  // what the fixed function sees
     uint32_t m_psTextureTypes = 0;          // 2 bits per sampler: the bound textures' types
     uint32_t m_shadowMask = 0;              // samplers with depth textures compared
+    uint32_t m_fetch4Asked = 0;             // samplers with 'GET4' set (updateFetch4)
+    uint32_t m_fetch4Mask = 0;              // and those of them fetching four texels
 
     // What changed since the last draw: draws set only that on D3D11.
     enum Dirty : uint32_t {
@@ -1005,7 +1069,7 @@ namespace dxup::legacy {
     bool                      m_texturesPending = true;
     // The alpha test and fog a pixel shader may meet, as bits of the shader
     // selection's states (selectShaders); off by default, as the states are.
-    static constexpr uint32_t kStateAlphaTest = 1u << 27, kStateFog = 1u << 28;
+    static constexpr uint32_t kStateAlphaTest = 1u << 27, kStateFog = 1u << 28, kStateFlat = 1u << 29;
     uint32_t m_pixelStates = 0;
   };
 

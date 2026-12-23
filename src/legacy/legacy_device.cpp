@@ -7,10 +7,13 @@
 #include "../util/util_thread.h"
 #include "../util/util_paths.h"
 #include "../util/util_topmost.h"
+#include "../util/util_upload_copy.h"
 #include "../d3d12/d3d12_dxbc.h"
 
 #include "ffp_vs.h"
 #include "ffp_ps.h"
+#include "ffp_flat_ps.h"
+#include "depth_resolve_ps.h"
 #include "ffp_source.h"
 #include "quad_vs.h"
 #include "clear_ps.h"
@@ -49,6 +52,10 @@ namespace dxup::legacy {
   namespace {
     // Whether the alpha test can reject pixels (functions NEVER, 1, to
     // GREATEREQUAL, 7; ALWAYS, 8, and invalid values do not).
+    constexpr uint32_t kFourCcA2M1 = 0x314d3241u, kFourCcA2M0 = 0x304d3241u, kFourCcAtoc = 0x434f5441u;
+    constexpr uint32_t kFourCcGet4 = 0x34544547u, kFourCcGet1 = 0x31544547u;
+    constexpr uint32_t kResolveDepth = 0x7fa05000u;
+
     bool alphaTestOn(const uint32_t* renderStates) {
       const uint32_t function = renderStates[RsAlphaFunc];
       return renderStates[RsAlphaTestEnable] && function >= 1 && function <= 7;
@@ -308,6 +315,8 @@ namespace dxup::legacy {
       support |= D3D11_FORMAT_SUPPORT_RENDER_TARGET;
     if (info.depth)
       support = D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
+    if ((m_desc.renderTarget || m_desc.autoMips || m_desc.colorKeyed) && convertedTarget(m_desc.format))
+      format = DXGI_FORMAT_UNKNOWN;
     if (format == DXGI_FORMAT_UNKNOWN || !m_device->supports(format, support)) {
       if (info.depth || info.block)
         return;
@@ -324,6 +333,7 @@ namespace dxup::legacy {
       m_convert = true;
     }
     m_dxgiFormat = format;
+    m_swapRedBlue = m_desc.format == FormatA2R10G10B10 && (m_desc.renderTarget || m_desc.autoMips);
     DXGI_FORMAT resourceFormat = format;
     DXGI_FORMAT dsvFormat = format;
     SrgbFormats srgb = {};
@@ -334,7 +344,10 @@ namespace dxup::legacy {
       dsvFormat = depthFormat.dsv;
       m_dxgiFormat = depthFormat.srv;
       m_shadow = shadowFormat(m_desc.format);
-    } else if (m_desc.srgb && srgbFormats(format, srgb)) {
+    } else if (info.depth && m_desc.resolvedDepth && m_desc.samples > 1 && depthFormats(format, depthFormat)) {
+      resourceFormat = depthFormat.typeless;
+    } else if (m_desc.srgb && !m_convert && srgbFormats(format, srgb)) {
+      // (Not converted ones: Direct3D 9's drivers read them as they are.)
       resourceFormat = srgb.typeless;
       m_srgbFormat = srgb.srgb;
     }
@@ -342,6 +355,7 @@ namespace dxup::legacy {
     UINT bind = info.depth ? D3D11_BIND_DEPTH_STENCIL : 0;
     if (!info.depth || sampledDepth)
       bind |= m_desc.samples > 1 ? 0 : D3D11_BIND_SHADER_RESOURCE;
+    const bool readSamples = info.depth && !sampledDepth && depthFormat.srv != DXGI_FORMAT_UNKNOWN;
     if (m_desc.renderTarget || m_desc.autoMips)
       bind |= D3D11_BIND_RENDER_TARGET;
     const UINT misc = (m_desc.cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0)
@@ -376,7 +390,7 @@ namespace dxup::legacy {
       td.Format = resourceFormat;
       td.SampleDesc.Count = m_desc.samples;
       td.Usage = D3D11_USAGE_DEFAULT;
-      td.BindFlags = bind;
+      td.BindFlags = bind | (readSamples ? D3D11_BIND_SHADER_RESOURCE : 0);
       td.MiscFlags = misc;
       if (m_desc.backBuffer)
         m_device->noteBackBufferSize(m_desc.width, m_desc.height);
@@ -407,6 +421,12 @@ namespace dxup::legacy {
     if (bind & D3D11_BIND_SHADER_RESOURCE) {
       if (!srv(false))
         return;
+    }
+    if (readSamples) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+      sd.Format = depthFormat.srv;
+      sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+      m_device->d3d11()->CreateShaderResourceView(resource, &sd, m_depthSamples.put());
     }
     m_rtvs.resize(subresourceCount(), nullptr);
     m_rtvsSrgb.resize(subresourceCount(), nullptr);
@@ -456,7 +476,7 @@ namespace dxup::legacy {
       sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
       sd.Texture2D = { lod, m_desc.levels - lod };
     }
-    m_device->createShaderResourceView(d3dResource(), &sd, shaderComponentMapping(m_desc.format), view.put());
+    m_device->createShaderResourceView(d3dResource(), &sd, m_convert ? convertedComponentMapping(m_desc.format) : m_swapRedBlue ? 0u : shaderComponentMapping(m_desc.format), view.put());
     return view.get();
   }
 
@@ -515,24 +535,24 @@ namespace dxup::legacy {
   }
 
   void Texture::write(uint32_t subresource, const D3D11_BOX& box, const void* data, uint32_t pitch, uint32_t depthPitch) {
-    const FormatInfo info = formatInfo(m_dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM && m_convert ? FormatA8R8G8B8 : m_desc.format);
-    const size_t bytes = size_t(pitch) * (box.bottom - box.top);
-    const uint32_t mip = subresource % m_desc.levels;
-    const bool again = m_levels[subresource].uploaded || (mip < m_staging.size() && m_staging[mip]);
     m_levels[subresource].uploaded = true;
-    ID3D11Texture2D* copy = again && !info.block && !m_volume && m_desc.samples == 1 && bytes >= (1u << 20)
-                          ? staging(subresource) : nullptr;
-    D3D11_MAPPED_SUBRESOURCE mapped = {};
-    if (!copy || FAILED(m_device->context()->Map(copy, 0, D3D11_MAP_WRITE, 0, &mapped))) {
-      m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, data, pitch, depthPitch);
+    // 32-bit programs: in parts whose upload memory is kept for the next
+    // (the backend keeps little there and none above 16 MB; new memory
+    // comes from Windows page by page).
+    constexpr size_t kPart = 4u << 20;
+    const uint32_t rowHeight = formatInfo(m_desc.format).block ? 4 : 1;
+    const uint32_t rows = (box.bottom - box.top + rowHeight - 1) / rowHeight;
+    if (sizeof(void*) == 4 && box.back - box.front == 1 && size_t(pitch) * rows > 2 * kPart) {
+      const uint32_t partRows = uint32_t(kPart / pitch);
+      for (uint32_t row = 0; row < rows; row += partRows) {
+        const D3D11_BOX part = { box.left, box.top + row * rowHeight, box.front, box.right,
+                                 (std::min)(box.top + (row + partRows) * rowHeight, box.bottom), box.back };
+        m_device->context()->UpdateSubresource(d3dResource(), subresource, &part,
+          static_cast<const uint8_t*>(data) + size_t(row) * pitch, pitch, depthPitch);
+      }
       return;
     }
-    const uint32_t rowBytes = (box.right - box.left) * info.bytesPerBlock;
-    for (uint32_t y = box.top; y < box.bottom; y++)
-      std::memcpy(static_cast<uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch + size_t(box.left) * info.bytesPerBlock,
-        static_cast<const uint8_t*>(data) + size_t(y - box.top) * pitch, rowBytes);
-    m_device->context()->Unmap(copy, 0);
-    m_device->context()->CopySubresourceRegion(m_texture.get(), subresource, box.left, box.top, 0, copy, 0, &box);
+    m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, data, pitch, depthPitch);
   }
 
   uint32_t Texture::width(uint32_t subresource) const {
@@ -831,17 +851,7 @@ namespace dxup::legacy {
     const uint8_t* src = level.data.data() + srcOffset;
     const uint32_t bw = box.right - box.left, bh = box.bottom - box.top, bd = box.back - box.front;
     const bool keyed = m_colorKeyEnabled;
-    if (m_desc.format == FormatA2R10G10B10) {
-      std::vector<uint8_t> swapped(size_t(bw) * bh * bd * 4);
-      for (uint32_t z = 0; z < bd; z++)
-        for (uint32_t y = 0; y < bh; y++)
-          std::memcpy(swapped.data() + (size_t(z) * bh + y) * bw * 4, src + size_t(z) * srcSlice + size_t(y) * srcPitch,
-                      size_t(bw) * 4);
-      swapRedBlue1010102(swapped.data(), size_t(bw) * bh * bd);
-      write(subresource, box, swapped.data(), bw * 4, bw * bh * 4);
-      return;
-    }
-    if (!m_convert && !keyed && m_desc.format != FormatX1R5G5B5) {
+    if (!m_convert && !keyed && !m_swapRedBlue) {
       write(subresource, box, src, srcPitch, srcSlice);
       if (canDropCopy(subresource)) {
         CopyBytes().swap(level.data);
@@ -849,58 +859,92 @@ namespace dxup::legacy {
       }
       return;
     }
-    const uint32_t bpp = info.bytesPerBlock;
-    if (m_desc.format == FormatX1R5G5B5 && !m_convert && !keyed) {
-      // Held in B5G5R5A1: only the alpha bit is missing.
-      std::vector<uint8_t> opaque(size_t(bw) * bh * bd * 2);
-      for (uint32_t z = 0; z < bd; z++)
-        for (uint32_t y = 0; y < bh; y++)
-          rowOpaque1555(src + size_t(z) * srcSlice + size_t(y) * srcPitch, bw, opaque.data() + (size_t(z) * bh + y) * bw * 2);
-      m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, opaque.data(), bw * 2, bw * bh * 2);
-      level.uploaded = true;
+    // Converted in parts the processor's cache holds: a large texture whole
+    // went through the memory three times (and in 32-bit programs through
+    // fresh pages each time).
+    constexpr size_t kPart = 512u << 10;
+    const uint32_t rowBytes = bw * 4;
+    if (size_t(rowBytes) * bh * bd <= kPart) {
+      uploadConverted(subresource, box);
       return;
     }
-    std::vector<uint32_t> converted(size_t(bw) * bh * bd);
+    const uint32_t rows = (std::max)(1u, uint32_t(kPart / rowBytes));
+    for (uint32_t z = box.front; z < box.back; z++)
+      for (uint32_t y = box.top; y < box.bottom; y += rows)
+        uploadConverted(subresource, { box.left, y, z, box.right, (std::min)(y + rows, box.bottom), z + 1 });
+  }
+
+  void Texture::uploadConverted(uint32_t subresource, const D3D11_BOX& box) {
+    const Level& level = m_levels[subresource];
+    const uint32_t bpp = formatInfo(m_desc.format).bytesPerBlock;
+    const uint32_t srcPitch = pitch(subresource), srcSlice = slicePitch(subresource);
+    const uint32_t bw = box.right - box.left, bh = box.bottom - box.top, bd = box.back - box.front;
+    const bool keyed = m_colorKeyEnabled;
     const bool yuv = m_desc.format == FormatYUY2 || m_desc.format == FormatUYVY;
+    Scratch<uint32_t> converted(size_t(bw) * bh * bd);
     for (uint32_t z = 0; z < bd; z++) {
       for (uint32_t y = 0; y < bh; y++) {
         // Rows from the level's start: YUY2 and UYVY pairs share their chroma
         // with the texel beside them.
         const uint8_t* row = level.data.data() + size_t(box.front + z) * srcSlice + size_t(box.top + y) * srcPitch;
-        uint32_t* argb = converted.data() + (size_t(z) * bh + y) * bw;
-        if (yuv) {
-          for (uint32_t x = 0; x < bw; x++)
-            argb[x] = yuvToArgb(m_desc.format, row, box.left + x);
-        } else {
-          rowToArgb(m_desc.format, row + size_t(box.left) * bpp, bw, m_palette.data(), argb);
+        uint32_t* texels = converted.data() + (size_t(z) * bh + y) * bw;
+        if (m_swapRedBlue) {
+          std::memcpy(texels, row + size_t(box.left) * 4, size_t(bw) * 4);
+          swapRedBlue1010102(reinterpret_cast<uint8_t*>(texels), bw);
+          continue;
         }
+        if (yuv)
+          yuvRowToArgb(m_desc.format, row, box.left, bw, texels);
+        else
+          rowToArgb(m_desc.format, row + size_t(box.left) * bpp, bw, m_palette.data(), texels);
         if (keyed) {
           const uint32_t key = m_colorKey & 0x00ffffffu;
           for (uint32_t x = 0; x < bw; x++)
-            argb[x] = (argb[x] & 0x00ffffffu) == key ? 0 : argb[x];
+            texels[x] = (texels[x] & 0x00ffffffu) == key ? 0 : texels[x];
         }
       }
     }
-    if (m_dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM || m_dxgiFormat == DXGI_FORMAT_B8G8R8X8_UNORM) {
+    if (m_swapRedBlue || m_dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM || m_dxgiFormat == DXGI_FORMAT_B8G8R8X8_UNORM) {
       write(subresource, box, converted.data(), bw * 4, bw * bh * 4);
       return;
     }
-    // A direct format with a color key or alpha bit to fix: back to the format.
-    std::vector<uint8_t> packed(converted.size() * bpp);
+    // A direct format with a color key: back to the format.
+    Scratch<uint8_t> packed(converted.size() * bpp);
     rowFromArgb(m_desc.format == FormatX1R5G5B5 ? FormatA1R5G5B5 : m_desc.format, converted.data(),
                 uint32_t(converted.size()), packed.data());
-    m_device->context()->UpdateSubresource(d3dResource(), subresource, &box, packed.data(), bw * bpp, bw * bh * bpp);
-    level.uploaded = true;
+    write(subresource, box, packed.data(), bw * bpp, bw * bh * bpp);
+  }
+
+  bool Texture::update(uint32_t subresource, const Box& box, const void* data, uint32_t rowPitch, uint32_t slicePitchIn) {
+    if (subresource >= m_levels.size())
+      return false;
+    Level& level = m_levels[subresource];
+    if (m_desc.systemMemory || level.locked || level.kept || !sameTexelsAsGiven(subresource))
+      return false;
+    // The application's copy, where there is one, stays the newest.
+    if (!level.data.empty() && !(m_desc.renderTarget && m_gpuWritten && !level.dirty))
+      return false;
+    write(subresource, { box.left, box.top, box.front, box.right, box.bottom, box.back }, data, rowPitch, slicePitchIn);
+    if (m_desc.renderTarget)
+      markGpuWritten();
+    else
+      level.dropped = true;
+    if (m_desc.autoMips && subresource % m_desc.levels == 0) {
+      m_mipsDirty = true;
+      markPending();
+    }
+    return true;
   }
 
   bool Texture::canDropCopy(uint32_t subresource) const {
     const Level& level = m_levels[subresource];
-    if (!m_desc.dropCopies || !m_texture || m_convert || m_colorKeyEnabled || m_desc.samples != 1
-     || m_desc.renderTarget || m_desc.depthStencil || level.kept || level.locked)
+    return m_desc.dropCopies && !m_desc.renderTarget && !level.kept && !level.locked && sameTexelsAsGiven(subresource);
+  }
+
+  bool Texture::sameTexelsAsGiven(uint32_t subresource) const {
+    if (!m_texture || m_convert || m_colorKeyEnabled || m_swapRedBlue || m_desc.samples != 1 || m_desc.depthStencil)
       return false;
     switch (m_desc.format) {
-      case FormatX1R5G5B5:      // uploaded with the alpha bit set
-      case FormatA2R10G10B10:   // red and blue swapped
       case FormatATI1:          // locked with another pitch than its blocks
       case FormatATI2:
         return false;
@@ -955,11 +999,28 @@ namespace dxup::legacy {
   void Texture::readBack(uint32_t subresource) {
     // Render targets: what the GPU drew, into the application's format.
     m_gpuWritten = false;
-    if (!m_texture || formatInfo(m_desc.format).depth)
+    for (uint32_t i = 0; i < m_levels.size(); i++)
+      if (m_levels[i].data.empty())
+        m_levels[i].data.resize(levelSize(i));
+    if (!readTexels(subresource, m_levels[subresource].data.data(), pitch(subresource)))
       return;
+    // Other subresources stay as they were; they are read back when locked.
+    m_gpuWritten = m_levels.size() > 1;
+  }
+
+  bool Texture::readTo(uint32_t subresource, void* data, uint32_t rowPitch) {
+    if (!m_gpuWritten || subresource >= m_levels.size() || formatInfo(m_desc.format).block || m_levels[subresource].locked)
+      return false;
+    flush();
+    return readTexels(subresource, static_cast<uint8_t*>(data), rowPitch);
+  }
+
+  bool Texture::readTexels(uint32_t subresource, uint8_t* data, uint32_t dstPitch) {
+    if (!m_texture || formatInfo(m_desc.format).depth)
+      return false;
     ID3D11Texture2D* copy = staging(subresource);
     if (!copy)
-      return;
+      return false;
     ID3D11Texture2D* source = m_texture.get();
     uint32_t sourceSubresource = subresource;
     if (m_desc.samples > 1) {
@@ -973,39 +1034,37 @@ namespace dxup::legacy {
         td.MipLevels = 1;
         td.ArraySize = 1;
         if (FAILED(m_device->d3d11()->CreateTexture2D(&td, nullptr, m_resolved.put())))
-          return;
+          return false;
       }
-      m_device->context()->ResolveSubresource(m_resolved.get(), 0, m_texture.get(), 0, m_dxgiFormat);
+      m_device->context()->ResolveSubresource(m_resolved.get(), 0, m_texture.get(), 0, resolveFormat());
       source = m_resolved.get();
       sourceSubresource = 0;
     }
-    for (uint32_t i = 0; i < m_levels.size(); i++) {
-      Level& level = m_levels[i];
-      if (level.data.empty())
-        level.data.resize(levelSize(i));
-      if (i != subresource)
-        continue;
-      m_device->context()->CopySubresourceRegion(copy, 0, 0, 0, 0, source, sourceSubresource, nullptr);
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(m_device->context()->Map(copy, 0, D3D11_MAP_READ, 0, &mapped)))
-        return;
-      const uint32_t w = width(i), h = height(i), dstPitch = pitch(i);
-      const uint32_t bpp = formatInfo(m_desc.format).bytesPerBlock;
-      for (uint32_t y = 0; y < h; y++) {
-        const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
-        uint8_t* dst = level.data.data() + size_t(y) * dstPitch;
-        if (!m_convert) {
-          std::memcpy(dst, src, size_t(w) * bpp);
-          if (m_desc.format == FormatA2R10G10B10)
-            swapRedBlue1010102(dst, w);
-        } else {
-          rowFromArgb(m_desc.format, reinterpret_cast<const uint32_t*>(src), w, dst);
-        }
-      }
+    m_device->context()->CopySubresourceRegion(copy, 0, 0, 0, 0, source, sourceSubresource, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(m_device->context()->Map(copy, 0, D3D11_MAP_READ, 0, &mapped)))
+      return false;
+    const uint32_t w = width(subresource), h = height(subresource);
+    const uint32_t bpp = formatInfo(m_desc.format).bytesPerBlock;
+    // Large ones in one go, past the caches (they would not hold it).
+    if (!m_convert && !m_swapRedBlue && dstPitch == mapped.RowPitch && w * bpp == dstPitch && size_t(dstPitch) * h >= (4u << 20)) {
+      copyToUpload(data, mapped.pData, size_t(dstPitch) * h);
       m_device->context()->Unmap(copy, 0);
+      return true;
     }
-    // Other subresources stay as they were; they are read back when locked.
-    m_gpuWritten = m_levels.size() > 1;
+    for (uint32_t y = 0; y < h; y++) {
+      const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+      uint8_t* dst = data + size_t(y) * dstPitch;
+      if (!m_convert) {
+        std::memcpy(dst, src, size_t(w) * bpp);
+        if (m_swapRedBlue)
+          swapRedBlue1010102(dst, w);
+      } else {
+        rowFromArgb(m_desc.format, reinterpret_cast<const uint32_t*>(src), w, dst);
+      }
+    }
+    m_device->context()->Unmap(copy, 0);
+    return true;
   }
 
   void Texture::setPalette(const uint32_t* entries) {
@@ -1549,7 +1608,7 @@ namespace dxup::legacy {
       struct Record {
         uint64_t shader;
         uint32_t minVaryings;
-        uint16_t projected, reserved1, shadowSamplers, reserved2;
+        uint16_t projected, reserved1, shadowSamplers, fetch4Samplers;
         // flags: 1 finite inputs, 2 alpha test, 4 fog, 8 the last two are
         // known (not in the entries of earlier versions, nor of vertex shaders).
         uint8_t  clipPlanes, typed, flags, reserved;
@@ -1568,6 +1627,7 @@ namespace dxup::legacy {
         record.shader = shader;
         record.minVaryings = options.minVaryings;
         record.shadowSamplers = options.shadowSamplers;
+        record.fetch4Samplers = options.fetch4Samplers;
         record.projected = options.projected;
         record.clipPlanes = options.clipPlanes;
         record.flags = options.finiteInputs ? 1 : 0;
@@ -1616,6 +1676,7 @@ namespace dxup::legacy {
       static void apply(const Record& record, TranslateOptions9& options) {
         options.minVaryings = record.minVaryings;
         options.shadowSamplers = record.shadowSamplers;
+        options.fetch4Samplers = record.fetch4Samplers;
         options.projected = record.projected;
         options.clipPlanes = record.clipPlanes;
         options.finiteInputs = (record.flags & 1) != 0;
@@ -2071,11 +2132,13 @@ namespace dxup::legacy {
     options.boundSamplerTypes = in.boundSamplerTypes;
     options.minVaryings = in.minVaryings;
     options.shadowSamplers = in.shadowSamplers;
+    options.fetch4Samplers = vertex() ? uint16_t(0) : in.fetch4Samplers;
     options.clipPlanes = in.clipPlanes;
     options.projected = in.projected;
     // Where the states make no variants of their own, the constants decide.
     options.alphaTest = in.alphaTest || !alphaTestVariants();
     options.fog = in.fog || !fogVariants();
+    options.flatColors = in.flatColors && !vertex();
     driverBehavior(options);
     // d3d9.floatEmulation auto: a pixel shader whose constants are finite
     // gets plain dot products (the emulation costs heavy shaders about a
@@ -2093,6 +2156,7 @@ namespace dxup::legacy {
     // are what it assumes without bound types (the variant compiled ahead).
     const uint16_t usedSamplers = m_usedSamplers;
     options.shadowSamplers &= usedSamplers;
+    options.fetch4Samplers &= usedSamplers;
     uint8_t usedTypes[16] = {};
     if (options.boundSamplerTypes) {
       bool other = false;
@@ -2106,11 +2170,12 @@ namespace dxup::legacy {
     key = fnv64Multiply(key ^ options.minVaryings);
     if (vertex() || m_info.major != 1 || m_info.minor >= 4)
       options.projected = 0;
-    key = fnv64Multiply(key ^ options.shadowSamplers);
+    key = fnv64Multiply(key ^ (options.shadowSamplers | uint32_t(options.fetch4Samplers) << 16));
     key = fnv64Multiply(key ^ (uint32_t(options.clipPlanes) << 16));
     key = fnv64Multiply(key ^ (uint64_t(options.projected) << 40));
     key = fnv64Multiply(key ^ ((options.floatEmulation ? 0x1000000u : 0u) | (options.dotEmulation ? 0x2000000u : 0u)
-      | (options.nanDepthZero ? 0x4000000u : 0u) | (options.alphaTest ? 0u : 0x8000000u) | (options.fog ? 0u : 0x10000000u)));
+      | (options.nanDepthZero ? 0x4000000u : 0u) | (options.alphaTest ? 0u : 0x8000000u) | (options.fog ? 0u : 0x10000000u)
+      | (options.flatColors ? 0x20000000u : 0u)));
     if (options.boundSamplerTypes)
       for (int i = 0; i < 16; i++)
         key = fnv64Multiply(key ^ (options.boundSamplerTypes[i] + 0x100u * uint32_t(i)));
@@ -2127,7 +2192,8 @@ namespace dxup::legacy {
       if (draw && !slot->drawn)
         slot->drawn = firstDraw = true;
     }
-    if (firstDraw)
+    // (The records of variants have no flat ones: few games, few shaders.)
+    if (firstDraw && !options.flatColors)
       if (!g_selfTesting.load(std::memory_order_relaxed))
         VariantRecords::instance().note(m_hash, !vertex(), m_tokens, options);
     // Draws that compile or wait log it (info log): the stutter of shaders.
@@ -2280,6 +2346,7 @@ namespace dxup::legacy {
     for (auto& entry : m_rasterStates) if (entry.second) entry.second->Release();
     for (auto& entry : m_samplerStates) if (entry.second) entry.second->Release();
     for (auto& entry : m_pointShaders) if (entry.second) entry.second->Release();
+    for (auto& entry : m_wrapShaders) if (entry.second) entry.second->Release();
   }
 
   bool glitchReportsEnabled();
@@ -2406,6 +2473,7 @@ namespace dxup::legacy {
 
     hr = m_device->CreateVertexShader(g_ffp_vs, sizeof(g_ffp_vs), nullptr, m_ffpVs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_ffp_ps, sizeof(g_ffp_ps), nullptr, m_ffpPs.put());
+    if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_ffp_flat_ps, sizeof(g_ffp_flat_ps), nullptr, m_ffpFlatPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreateVertexShader(g_quad_vs, sizeof(g_quad_vs), nullptr, m_quadVs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_clear_ps, sizeof(g_clear_ps), nullptr, m_clearPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_blit_ps, sizeof(g_blit_ps), nullptr, m_blitPs.put());
@@ -2527,6 +2595,7 @@ namespace dxup::legacy {
     m_depthStencil = nullptr;
     m_psTextureTypes = 0;
     m_shadowMask = 0;
+    m_fetch4Asked = m_fetch4Mask = 0;
     m_ffpFvf = 0;
     // Direct3D 9's default states.
     auto& rs = m_renderStates;
@@ -2560,11 +2629,14 @@ namespace dxup::legacy {
     rs[RsSrcBlendAlpha] = 2;
     rs[RsDestBlendAlpha] = 1;
     rs[RsBlendOpAlpha] = 1;
-    rs[RsPointSize] = asUint(1.0f);
+    rs[RsPointSize] = m_pointSize = asUint(1.0f);
+    m_coverageAsked = m_alphaToCoverage = false;
+    m_wraps = 0;
     rs[RsPointSizeMin] = asUint(1.0f);
     rs[RsPointSizeMax] = asUint(64.0f);
     rs[158] = asUint(1.0f);   // D3DRS_POINTSCALE_A
     rs[RsMultisampleAntialias] = 1;
+    rs[RsMultisampleMask] = 0xffffffffu;
     for (uint32_t stage = 0; stage < kFixedStages; stage++) {
       auto& tss = m_stageStates[stage];
       tss[TssColorOp] = stage ? 1 : 4;
@@ -2607,7 +2679,7 @@ namespace dxup::legacy {
     struct StateGroups {
       uint8_t groups[RsCount] = {};
       StateGroups() {
-        for (uint32_t s : { 19u, 20u, 27u, 168u, 171u, 190u, 191u, 192u, 193u, 206u, 207u, 208u, 209u }) groups[s] |= GroupBlend;
+        for (uint32_t s : { 19u, 20u, 27u, 162u, 168u, 171u, 190u, 191u, 192u, 193u, 206u, 207u, 208u, 209u }) groups[s] |= GroupBlend;
         for (uint32_t s : { 7u, 14u, 23u, 52u, 53u, 54u, 55u, 56u, 58u, 59u, 185u, 186u, 187u, 188u, 189u }) groups[s] |= GroupDepth;
         groups[57] |= GroupStencilRef;
         for (uint32_t s : { 8u, 22u, 47u, 161u, 174u, 175u, 195u }) groups[s] |= GroupRaster;
@@ -2643,6 +2715,7 @@ namespace dxup::legacy {
     if (groups & GroupDepth) m_dirty |= DirtyDepth;
     if (groups & GroupRaster) m_dirty |= DirtyRaster;
     if (groups & GroupStencilRef) m_dirty |= DirtyStencilRef;
+    if ((state >= RsWrap0 && state < RsWrap0 + 8) || (state >= RsWrap8 && state < RsWrap8 + 8)) m_wraps = textureWraps();
     if (groups & GroupVertex) m_vertexConstantsDirty = true;
     if (state == RsVertexBlend || state == RsIndexedVertexBlendEnable || state == RsLighting)
       m_transformConstantsDirty = true;
@@ -2650,16 +2723,53 @@ namespace dxup::legacy {
     if (groups & GroupShaderFixed) m_shaderFixedDirty = true;
     if (groups & GroupTargets) m_targetsDirty = true;
     // Shader vertex stages write the clip distances of enabled planes;
-    // pixel shaders have variants without the alpha test and fog.
+    // pixel shaders have variants without the alpha test and fog, and for
+    // flat shading.
     if (state == RsClipPlaneEnable && m_vertexShader)
       m_dirty |= DirtyShaders;
-    if (state == RsAlphaTestEnable || state == RsAlphaFunc || state == RsFogEnable) {
-      const uint32_t states = (alphaTestOn(m_renderStates.data()) ? kStateAlphaTest : 0u)
-                            | (m_renderStates[RsFogEnable] ? kStateFog : 0u);
-      if (states != m_pixelStates && m_pixelShader)
-        m_dirty |= DirtyShaders;
-      m_pixelStates = states;
+    if (state == RsAlphaTestEnable || state == RsAlphaFunc || state == RsFogEnable || state == RsShadeMode)
+      updatePixelStates();
+    if (state == RsPointSize) {
+      if (value == kFourCcA2M1 || value == kFourCcA2M0) {
+        if (vendorId() == 0x1002)
+          m_coverageAsked = value == kFourCcA2M1;
+      } else if (value == kResolveDepth && vendorId() == 0x1002) {
+        resolveDepth();
+      } else {
+        m_pointSize = value;
+      }
+    } else if (state == RsAdaptiveTessY && vendorId() == 0x10de) {
+      m_coverageAsked = value == kFourCcAtoc;
     }
+    if (state == RsPointSize || state == RsAdaptiveTessY || state == RsAlphaTestEnable)
+      updateAlphaToCoverage();
+  }
+
+  bool Device::alphaTestActive() const {
+    return !m_alphaToCoverage && alphaTestOn(m_renderStates.data());
+  }
+
+  void Device::updatePixelStates() {
+    const uint32_t states = (alphaTestActive() ? kStateAlphaTest : 0u)
+                          | (m_renderStates[RsFogEnable] ? kStateFog : 0u)
+                          | (m_renderStates[RsShadeMode] == 1 ? kStateFlat : 0u);
+    if (states != m_pixelStates && m_pixelShader)
+      m_dirty |= DirtyShaders;
+    if ((states ^ m_pixelStates) & kStateFlat)
+      m_pixelConstantsDirty = true;   // (the fixed function's variant)
+    m_pixelStates = states;
+  }
+
+  void Device::updateAlphaToCoverage() {
+    const Texture* target = m_renderTargets[0];
+    const bool active = m_coverageAsked && target && target->desc().samples > 1
+      && (vendorId() == 0x1002 || m_renderStates[RsAlphaTestEnable]);
+    if (active == m_alphaToCoverage)
+      return;
+    m_alphaToCoverage = active;
+    m_dirty |= DirtyBlend;
+    m_pixelConstantsDirty = m_shaderFixedDirty = true;
+    updatePixelStates();
   }
 
   void Device::setTextureStageState(uint32_t stage, uint32_t type, uint32_t value) {
@@ -2710,6 +2820,21 @@ namespace dxup::legacy {
     m_samplerDirtyMask |= 1u << sampler;
     if (type == SampSrgbTexture)
       m_textureDirtyMask |= 1u << sampler;
+    if (type == SampMipMapLodBias && sampler < 16 && (value == kFourCcGet4 || value == kFourCcGet1) && vendorId() == 0x1002) {
+      m_fetch4Asked = value == kFourCcGet4 ? m_fetch4Asked | (1u << sampler) : m_fetch4Asked & ~(1u << sampler);
+      updateFetch4(sampler);
+    }
+  }
+
+  void Device::updateFetch4(uint32_t sampler) {
+    const Texture* texture = m_textures[sampler];
+    const bool on = ((m_fetch4Asked >> sampler) & 1) && texture && fetch4Format(texture->desc().format);
+    const uint32_t mask = on ? m_fetch4Mask | (1u << sampler) : m_fetch4Mask & ~(1u << sampler);
+    if (mask == m_fetch4Mask)
+      return;
+    m_fetch4Mask = mask;
+    if (m_pixelShader)
+      m_dirty |= DirtyShaders;
   }
 
   uint32_t Device::samplerState(uint32_t sampler, uint32_t type) const {
@@ -2737,6 +2862,8 @@ namespace dxup::legacy {
       if (m_pixelShader && m_pixelShader->info().major == 1)
         m_dirty |= DirtyShaders;
     }
+    if (m_fetch4Asked && stage < 16)
+      updateFetch4(stage);
     const bool oldShadow = (m_shadowMask >> stage) & 1;
     const bool newShadow = texture && texture->shadow();
     if (oldShadow != newShadow) {
@@ -2876,6 +3003,8 @@ namespace dxup::legacy {
     // A texture bound as the new target is unbound from its stage.
     m_textureDirtyMask = (1u << kSamplerCount) - 1;
     m_dirty |= DirtyBlend;
+    if (m_coverageAsked && index == 0)
+      updateAlphaToCoverage();
   }
 
   void Device::resetViewport() {
@@ -3185,6 +3314,8 @@ namespace dxup::legacy {
         key |= 1ull << 35 | field(rs[RsSrcBlendAlpha]) << 36 | field(rs[RsDestBlendAlpha]) << 41
              | field(rs[RsBlendOpAlpha]) << 46;
     }
+    if (m_alphaToCoverage)
+      key |= 1ull << 51;
     if (auto* cached = m_blendCache.find(key))
       return cached;
     auto& state = m_blendStates[key];
@@ -3199,6 +3330,7 @@ namespace dxup::legacy {
   D3D11_BLEND_DESC Device::blendDesc() const {
     const auto& rs = m_renderStates;
     D3D11_BLEND_DESC desc = {};
+    desc.AlphaToCoverageEnable = m_alphaToCoverage;
     auto& target = desc.RenderTarget[0];
     target.BlendEnable = rs[RsAlphaBlendEnable] != 0;
     uint32_t src = rs[RsSrcBlend], dst = rs[RsDestBlend];
@@ -3790,7 +3922,8 @@ namespace dxup::legacy {
       uint32_t type = textureTypeOf(m_textures[stage]);
       // A colour operation taking the texture of a stage without one ends
       // the stages there, as D3DTOP_DISABLE does (Windows' Direct3D 9);
-      // alpha operations read a missing texture as white.
+      // alpha operations read a missing texture as white with NVIDIA's
+      // driver, as 0 with AMD's.
       if (!type && colorOpReadsTexture(tss[TssColorOp], tss[TssColorArg1], tss[TssColorArg2], tss[TssColorArg0]))
         break;
       stageCount = stage + 1;
@@ -3802,7 +3935,8 @@ namespace dxup::legacy {
       c->stageOps[stage][1] = tss[TssAlphaOp];
       c->stageOps[stage][2] = tss[TssResultArg] == 5 ? 1u : 0u;
       const uint32_t keyed = m_textures[stage] && m_textures[stage]->colorKeyed() ? 1u : 0u;
-      c->stageOps[stage][3] = type | (projected << 4) | ((flags & 0xf) << 8) | (keyed << 12);
+      c->stageOps[stage][3] = type | (projected << 4) | ((flags & 0xf) << 8) | (keyed << 12)
+        | (!type && vendorId() == 0x1002 ? 1u << 13 : 0u);
       c->stageArgs[stage][0] = tss[TssColorArg1];
       c->stageArgs[stage][1] = tss[TssColorArg2];
       c->stageArgs[stage][2] = tss[TssColorArg0];
@@ -3829,7 +3963,7 @@ namespace dxup::legacy {
     c->fogTable[3] = float(tableMode ? tableMode : vertexMode);
     c->alphaTest[0] = float(rs[RsAlphaRef] & 0xff) / 255.0f;
     c->alphaTest[1] = float(rs[RsAlphaFunc]);
-    c->alphaTest[2] = rs[RsAlphaTestEnable] ? 1.0f : 0.0f;
+    c->alphaTest[2] = rs[RsAlphaTestEnable] && !m_alphaToCoverage ? 1.0f : 0.0f;
     c->alphaTest[3] = rs[RsSpecularEnable] ? 1.0f : 0.0f;
     c->pixelFlags[0] = rs[RsFogEnable] ? 1 : 0;
     c->pixelFlags[1] = stageCount;
@@ -3851,7 +3985,7 @@ namespace dxup::legacy {
   void Device::bindFfpPixelShader() {
     ID3D11PixelShader* shader = m_ffpPixelVariant ? m_ffpPixelVariant->ready.load(std::memory_order_acquire) : nullptr;
     if (!shader)
-      shader = m_ffpPs.get();
+      shader = (m_pixelStates & kStateFlat) ? m_ffpFlatPs.get() : m_ffpPs.get();
     if (shader != m_boundPs) {
       m_context->PSSetShader(shader, nullptr, 0);
       m_boundPs = shader;
@@ -3860,8 +3994,9 @@ namespace dxup::legacy {
 
   namespace {
     // What the macros of ffp.hlsl take: the stages' operations and arguments,
-    // then specular, fog, range fog, fog mode, alpha test and its function.
-    constexpr uint32_t kFfpSetupWords = 8 * 8 + 6;
+    // then specular, fog, range fog, fog mode, alpha test, its function and
+    // flat shading.
+    constexpr uint32_t kFfpSetupWords = 8 * 8 + 7;
     // More setups than any game has: what goes on past it is not worth
     // compiling for.
     constexpr size_t kMaxFfpPixelVariants = 1024;
@@ -3911,7 +4046,8 @@ namespace dxup::legacy {
       const D3D_SHADER_MACRO macros[] = {
         { "FFP_STAGE_COUNT", count }, { "FFP_STAGE_OPS", ops.c_str() }, { "FFP_STAGE_ARGS", args.c_str() },
         { "FFP_SPECULAR", specular }, { "FFP_FOG", fog }, { "FFP_RANGE_FOG", rangeFog }, { "FFP_FOG_MODE", fogMode },
-        { "FFP_ALPHA_TEST", alphaTest }, { "FFP_ALPHA_FUNCTION", alphaFunction }, { nullptr, nullptr },
+        { "FFP_ALPHA_TEST", alphaTest }, { "FFP_ALPHA_FUNCTION", alphaFunction },
+        { flags[6] ? "FFP_FLAT" : nullptr, flags[6] ? "1" : nullptr }, { nullptr, nullptr },
       };
       ID3DBlob* blob = nullptr;
       ID3DBlob* errors = nullptr;
@@ -3948,6 +4084,7 @@ namespace dxup::legacy {
     flags[4] = c.alphaTest[2] != 0.0f;
     if (flags[4])
       flags[5] = uint32_t(c.alphaTest[1]);
+    flags[6] = (m_pixelStates & kStateFlat) != 0;
     uint64_t hash = fnv64Multiply(14695981039346656037ull ^ stageCount);
     for (uint32_t stage = 0; stage < stageCount; stage++) {
       for (uint32_t i = 0; i < 4; i++)
@@ -4699,7 +4836,7 @@ namespace dxup::legacy {
     std::memset(&c, 0, sizeof(c));
     c.alphaTest[0] = float(rs[RsAlphaRef] & 0xff) / 255.0f;
     c.alphaTest[1] = float(rs[RsAlphaFunc]);
-    c.alphaTest[2] = rs[RsAlphaTestEnable] ? 1.0f : 0.0f;
+    c.alphaTest[2] = rs[RsAlphaTestEnable] && !m_alphaToCoverage ? 1.0f : 0.0f;
     colorToFloats(rs[RsFogColor], c.fogColor);
     c.fogParams[0] = asFloat(rs[RsFogStart]);
     c.fogParams[1] = asFloat(rs[RsFogEnd]);
@@ -4712,7 +4849,7 @@ namespace dxup::legacy {
     // D3DCMP_NEVER (1) to ALWAYS (8) minus one: less, equal, greater bits;
     // not equal and always pass unordered (NaN) values too.
     const uint32_t func = rs[RsAlphaFunc];
-    if (alphaTestOn(rs.data()))
+    if (alphaTestActive())
       c.flags[2] = 0x10u | ((func - 1) & 7) | (func == 6 ? 8u : 0u);
     for (uint32_t stage = 0; stage < kFixedStages; stage++) {
       const auto& tss = m_stageStates[stage];
@@ -4872,7 +5009,7 @@ namespace dxup::legacy {
                                  ^ m_pixelStates;
     ShaderSelection& selection = m_selections[(selectionHash * 0x9e3779b9u) >> 24];
     if (selection.valid && selection.vs == m_vertexShader && selection.ps == m_pixelShader && selection.decl == m_decl
-     && (states & selection.stateMask) == selection.states
+     && (states & selection.stateMask) == selection.states && selection.fetch4 == m_fetch4Mask
      && (!selection.psTypesCompared || selection.psTextureTypes == m_psTextureTypes)) {
       m_psVariant = selection.psVariant;
       m_vsVariant = selection.vsVariant;
@@ -4912,9 +5049,11 @@ namespace dxup::legacy {
           shadow |= uint16_t(1u << i);
       }
       options.shadowSamplers = shadow;
+      options.fetch4Samplers = uint16_t(m_fetch4Mask);
       options.finiteInputs = finite;
       options.alphaTest = (m_pixelStates & kStateAlphaTest) != 0;
       options.fog = (m_pixelStates & kStateFog) != 0;
+      options.flatColors = (m_pixelStates & kStateFlat) != 0;
       // Pixel shaders 1.1 to 1.3 project t# as the stage's D3DTTFF_PROJECTED
       // says, by w whatever D3DTTFF_COUNTn says (Windows' NVIDIA Direct3D 9;
       // w is 1 for fewer coordinates).
@@ -4973,7 +5112,7 @@ namespace dxup::legacy {
       const bool ps1 = m_pixelShader && m_pixelShader->info().major == 1;
       if (m_pixelShader) {
         stateMask |= ps1 ? 0xffffu : uint32_t(m_pixelShader->m_usedSamplers);
-        stateMask |= 1u << 26;
+        stateMask |= 1u << 26 | kStateFlat;
         if (m_pixelShader->alphaTestVariants())
           stateMask |= kStateAlphaTest;
         if (m_pixelShader->fogVariants())
@@ -4984,7 +5123,7 @@ namespace dxup::legacy {
       if (m_vertexShader)
         stateMask |= 0x3fu << 16;
       selection = { m_vertexShader, m_pixelShader, m_decl, ps1 ? m_psTextureTypes : 0u, ps1, states & stateMask, stateMask,
-                    m_vsVariant, m_psVariant, m_constants[0].limits[1], m_constants[0].limits[2], true };
+                    m_vsVariant, m_psVariant, m_constants[0].limits[1], m_constants[0].limits[2], m_fetch4Mask, true };
     }
     // The fixed-function pixel stage binds textures by type.
     const bool ffpPixel = !m_psVariant;
@@ -5228,7 +5367,10 @@ namespace dxup::legacy {
     if (m_dirty & DirtyBlend) {
       float factor[4];
       colorToFloats(m_renderStates[RsBlendFactor], factor);
-      m_context->OMSetBlendState(blendState(), factor, 0xffffffffu);
+      // The samples drawn: targets with one take all of them.
+      const Texture* target = m_renderTargets[0];
+      m_context->OMSetBlendState(blendState(), factor,
+        target && target->desc().samples > 1 ? m_renderStates[RsMultisampleMask] : 0xffffffffu);
     }
     if (m_dirty & (DirtyDepth | DirtyStencilRef))
       m_context->OMSetDepthStencilState(depthStencilState(), m_renderStates[RsStencilRef] & 0xff);
@@ -5353,15 +5495,20 @@ namespace dxup::legacy {
 
     // Triangle fans as lists: (0, i, i + 1), into list (its memory reused).
     template<typename T>
-    void fanToList(const T* indices, uint32_t count, std::vector<uint32_t>& list) {
+    void fanToList(const T* indices, uint32_t count, std::vector<uint32_t>& list, bool flat) {
       list.clear();
       if (count < 3)
         return;
       list.reserve(size_t(count - 2) * 3);
+      const uint32_t center = indices ? uint32_t(indices[0]) : 0u;
       for (uint32_t i = 1; i + 1 < count; i++) {
-        list.push_back(indices ? uint32_t(indices[0]) : 0u);
+        if (!flat)
+          list.push_back(center);
         list.push_back(indices ? uint32_t(indices[i]) : i);
         list.push_back(indices ? uint32_t(indices[i + 1]) : i + 1);
+        // Flat shading takes a fan triangle's color from its second vertex.
+        if (flat)
+          list.push_back(center);
       }
     }
   }
@@ -5562,6 +5709,9 @@ namespace dxup::legacy {
     if (a.type == PrimitivePointList && expandPoints()) {
       gs = pointShader(m_vsVariant ? m_vsVariant->info.varyingCount : 11u, m_vsVariant ? m_vsVariant->clipPlanes != 0 : true);
       updatePointConstants();
+    } else if (m_wraps && a.type != PrimitivePointList) {
+      gs = wrapShader(m_vsVariant ? m_vsVariant->info.varyingCount : 11u, m_vsVariant ? m_vsVariant->clipPlanes != 0 : true,
+                      a.type == PrimitiveLineList || a.type == PrimitiveLineStrip, m_wraps);
     }
     if (gs != m_boundGs) {
       m_context->GSSetShader(gs, nullptr, 0);
@@ -5574,7 +5724,24 @@ namespace dxup::legacy {
 
     if (a.type == PrimitiveTriangleFan) {
       std::vector<uint32_t>& list = m_fanIndices;
+      const bool flat = (m_pixelStates & kStateFlat) != 0;
       int32_t base = 0;
+      if (!a.indexed && !flat && a.vertexCount <= kFanPatternVertices) {
+        if (a.vertexCount < 3)
+          return;
+        if (ID3D11Buffer* pattern = fanPattern()) {
+          base = rebase ? 0 : int32_t(a.startVertex);
+          const UINT count = (a.vertexCount - 2) * 3;
+          bindIndexBuffer(pattern, DXGI_FORMAT_R16_UINT, 0);
+          bindTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          if (instances > 1)
+            m_context->DrawIndexedInstanced(count, instances, 0, base, 0);
+          else
+            m_context->DrawIndexed(count, 0, base);
+          return;
+        }
+        base = 0;
+      }
       if (a.indexed) {
         const void* source = a.userIndices;
         bool index32 = a.userIndex32;
@@ -5586,12 +5753,12 @@ namespace dxup::legacy {
         if (!source)
           return dropDraw(DropIndices);
         if (index32)
-          fanToList(static_cast<const uint32_t*>(source), a.indexCount, list);
+          fanToList(static_cast<const uint32_t*>(source), a.indexCount, list, flat);
         else
-          fanToList(static_cast<const uint16_t*>(source), a.indexCount, list);
+          fanToList(static_cast<const uint16_t*>(source), a.indexCount, list, flat);
         base = rebase ? int32_t(int64_t(a.baseVertex) - firstVertex) : a.baseVertex;
       } else {
-        fanToList(static_cast<const uint32_t*>(nullptr), a.vertexCount, list);
+        fanToList(static_cast<const uint32_t*>(nullptr), a.vertexCount, list, flat);
         base = rebase ? 0 : int32_t(a.startVertex);
       }
       if (list.empty())
@@ -5690,9 +5857,24 @@ namespace dxup::legacy {
       m_context->DrawIndexed(a.indexCount, startIndex, baseVertex);
   }
 
+  ID3D11Buffer* Device::fanPattern() {
+    if (!m_fanPattern) {
+      std::vector<uint32_t> list;
+      fanToList(static_cast<const uint32_t*>(nullptr), kFanPatternVertices, list, false);
+      const std::vector<uint16_t> narrow(list.begin(), list.end());
+      D3D11_BUFFER_DESC bd = {};
+      bd.ByteWidth = UINT(narrow.size() * sizeof(uint16_t));
+      bd.Usage = D3D11_USAGE_IMMUTABLE;
+      bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+      const D3D11_SUBRESOURCE_DATA data = { narrow.data(), 0, 0 };
+      m_device->CreateBuffer(&bd, &data, m_fanPattern.put());
+    }
+    return m_fanPattern.get();
+  }
+
   bool Device::expandPoints() const {
     const auto& rs = m_renderStates;
-    return rs[RsPointSpriteEnable] || rs[RsPointScaleEnable] || asFloat(rs[RsPointSize]) != 1.0f
+    return rs[RsPointSpriteEnable] || rs[RsPointScaleEnable] || asFloat(m_pointSize) != 1.0f
         || (m_vsVariant && m_vsVariant->info.writesPointSize) || (!m_vertexShader && fixedPointSizes());
   }
 
@@ -5770,12 +5952,65 @@ namespace dxup::legacy {
     return shader;
   }
 
+  uint64_t Device::textureWraps() const {
+    uint64_t wraps = 0;
+    for (uint32_t i = 0; i < 16; i++)
+      wraps |= uint64_t(m_renderStates[i < 8 ? RsWrap0 + i : RsWrap8 + i - 8] & 0xf) << (i * 4);
+    return wraps;
+  }
+
+  ID3D11GeometryShader* Device::wrapShader(uint32_t slots, bool clip, bool lines, uint64_t wraps) {
+    const std::string key = std::to_string(slots) + (clip ? "c" : "-") + (lines ? "l" : "t") + std::to_string(wraps);
+    const auto found = m_wrapShaders.find(key);
+    if (found != m_wrapShaders.end())
+      return found->second;
+    ID3D11GeometryShader*& shader = m_wrapShaders[key];
+    const char* const count = lines ? "2" : "3";
+    std::string s = "struct V {\n  float4 position : SV_Position;\n";
+    for (uint32_t i = 0; i < slots; i++)
+      s += "  float4 s" + std::to_string(i) + " : " + varyingSemantic9(i) + ";\n";
+    if (clip)
+      s += "  float4 clip0 : SV_ClipDistance0;\n  float2 clip1 : SV_ClipDistance1;\n";
+    s += "};\n[maxvertexcount(";
+    s += count;
+    s += ")]\nvoid main(";
+    s += lines ? "line V input[2], inout LineStream<V> stream) {\n" : "triangle V input[3], inout TriangleStream<V> stream) {\n";
+    s += "  [unroll] for (uint i = 0; i < ";
+    s += count;
+    // From the first vertex on: more than half a texture away is nearer
+    // the other way around.
+    s += "; i++) {\n    V o = input[i];\n    float4 d;\n";
+    for (uint32_t i = 0; i < 16 && i + 3 < slots; i++) {
+      const uint32_t mask = uint32_t(wraps >> (i * 4)) & 0xf;
+      if (!mask)
+        continue;
+      const std::string slot = std::to_string(i + 3);
+      s += "    d = input[i].s" + slot + " - input[0].s" + slot + ";\n"
+           "    o.s" + slot + " += ((d < -0.5f) - (d > 0.5f)) * float4(" + (mask & 1 ? "1, " : "0, ") + (mask & 2 ? "1, " : "0, ")
+         + (mask & 4 ? "1, " : "0, ") + (mask & 8 ? "1);\n" : "0);\n");
+    }
+    s += "    stream.Append(o);\n  }\n}\n";
+    CompileFunction compile = compiler();
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    if (!compile || FAILED(compile(s.data(), s.size(), "wraps", nullptr, nullptr, "main", "gs_5_0",
+                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors))) {
+      logMessage(LogLevel::Warn, "texture wrap shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no compiler");
+      if (errors) errors->Release();
+      return nullptr;
+    }
+    m_device->CreateGeometryShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader);
+    code->Release();
+    if (errors) errors->Release();
+    return shader;
+  }
+
   void Device::updatePointConstants() {
     const auto& rs = m_renderStates;
     const float w = float((std::max)(1u, m_viewport.width)), h = float((std::max)(1u, m_viewport.height));
     const float c[16] = {
       w, h, 1.0f / w, 1.0f / h,
-      asFloat(rs[RsPointSize]), asFloat(rs[RsPointSizeMin]), (std::min)(asFloat(rs[RsPointSizeMax]), 256.0f),
+      asFloat(m_pointSize), asFloat(rs[RsPointSizeMin]), (std::min)(asFloat(rs[RsPointSizeMax]), 256.0f),
       rs[RsPointSpriteEnable] ? 1.0f : 0.0f,
       asFloat(rs[158]), asFloat(rs[159]), asFloat(rs[160]), rs[RsPointScaleEnable] ? 1.0f : 0.0f,
       0.0f, 0.0f, 0.0f, 0.0f,
@@ -5944,6 +6179,48 @@ namespace dxup::legacy {
     }
   }
 
+  void Device::resolveDepth() {
+    Texture* source = m_depthStencil;
+    Texture* target = m_textures[0];
+    if (!source || !target || source == target || !target->dsv() || !formatInfo(target->desc().format).depth
+     || target->desc().samples > 1 || target->desc().width != source->desc().width || target->desc().height != source->desc().height)
+      return;
+    if (source->desc().samples <= 1) {
+      m_context->CopyResource(target->d3dResource(), source->d3dResource());
+      target->markGpuWritten();
+      return;
+    }
+    ID3D11ShaderResourceView* samples = source->depthSamples();
+    if (!samples)
+      return;
+    if (!m_depthResolvePs
+     && FAILED(m_device->CreatePixelShader(g_depth_resolve_ps, sizeof(g_depth_resolve_ps), nullptr, m_depthResolvePs.put())))
+      return;
+    if (!m_depthResolveState) {
+      D3D11_DEPTH_STENCIL_DESC dd = {};
+      dd.DepthEnable = TRUE;
+      dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+      dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+      m_device->CreateDepthStencilState(&dd, m_depthResolveState.put());
+    }
+    ID3D11ShaderResourceView* nulls[24] = {};
+    m_context->PSSetShaderResources(0, 24, nulls);
+    m_context->OMSetRenderTargets(0, nullptr, target->dsv());
+    forgetBoundViews(target);
+    const float w = float(target->desc().width), h = float(target->desc().height);
+    const D3D11_VIEWPORT vp = { 0.0f, 0.0f, w, h, 0.0f, 1.0f };
+    const D3D11_RECT scissor = { 0, 0, LONG(target->desc().width), LONG(target->desc().height) };
+    m_context->RSSetViewports(1, &vp);
+    m_context->RSSetScissorRects(1, &scissor);
+    m_context->OMSetBlendState(m_opaqueBlend.get(), nullptr, 0xffffffffu);
+    m_context->OMSetDepthStencilState(m_depthResolveState.get(), 0);
+    m_context->PSSetShaderResources(0, 1, &samples);
+    const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
+    drawQuad(m_depthResolvePs.get(), clip, nullptr, nullptr, 0.0f, 0.0f, QuadTargets | QuadViewport | QuadStates | QuadViews);
+    m_context->PSSetShaderResources(0, 1, nulls);
+    target->markGpuWritten();
+  }
+
   void Device::forgetBoundViews(Texture* texture) {
     if (!texture)
       return;
@@ -6069,6 +6346,31 @@ namespace dxup::legacy {
     }
   }
 
+  namespace {
+    // A row of texels, all but those of the color key.
+    template<typename T>
+    void copyKeyed(void* to, const void* from, uint32_t count, uint32_t key) {
+      auto* dst = static_cast<uint8_t*>(to);
+      auto* src = static_cast<const uint8_t*>(from);
+      uint32_t x = 0;
+      const __m128i keys = sizeof(T) == 4 ? _mm_set1_epi32(int(key)) : sizeof(T) == 2 ? _mm_set1_epi16(short(key)) : _mm_set1_epi8(char(key));
+      constexpr uint32_t kStep = 16 / sizeof(T);
+      for (; x + kStep <= count; x += kStep) {
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t(x) * sizeof(T)));
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + size_t(x) * sizeof(T)));
+        const __m128i skip = sizeof(T) == 4 ? _mm_cmpeq_epi32(s, keys) : sizeof(T) == 2 ? _mm_cmpeq_epi16(s, keys) : _mm_cmpeq_epi8(s, keys);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t(x) * sizeof(T)),
+          _mm_or_si128(_mm_andnot_si128(skip, s), _mm_and_si128(skip, d)));
+      }
+      for (; x < count; x++) {
+        T texel;
+        std::memcpy(&texel, src + size_t(x) * sizeof(T), sizeof(T));
+        if (texel != T(key))
+          std::memcpy(dst + size_t(x) * sizeof(T), &texel, sizeof(T));
+      }
+    }
+  }
+
   void Device::blit(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, Texture* src, uint32_t srcSubresource,
                     const Rect* srcRect, bool linear, bool colorKey, uint32_t keyColor) {
     if (!dst || !src)
@@ -6099,11 +6401,32 @@ namespace dxup::legacy {
       void* to = nullptr;
       uint32_t fromPitch = 0, toPitch = 0;
       if (m_blitSource && src->lock(srcSubresource, nullptr, true, &from, &fromPitch)) {
-        if (m_blitSource->lock(0, nullptr, false, &to, &toPitch, true)) {
-          const size_t rowBytes = size_t(w) * formatInfo(sd.format).bytesPerBlock;
-          for (uint32_t y = 0; y < h; y++)
-            std::memcpy(static_cast<uint8_t*>(to) + size_t(y) * toPitch, static_cast<const uint8_t*>(from) + size_t(y) * fromPitch, rowBytes);
-          m_blitSource->unlock(0);
+        // The part drawn (a filter reads a texel more around it): 2D games
+        // blit hundreds of sprites a frame out of large sheets. Each time
+        // anew: some write their surfaces through a pointer of a lock long
+        // over, so nothing tells whether it changed.
+        const int32_t around = linear ? 1 : 0;
+        const Box part = { uint32_t((std::max)(0, sr.left - around)), uint32_t((std::max)(0, sr.top - around)), 0,
+                           uint32_t((std::max)(0, (std::min)(sr.right + around, int32_t(w)))),
+                           uint32_t((std::max)(0, (std::min)(sr.bottom + around, int32_t(h)))), 1 };
+        if (part.left >= part.right || part.top >= part.bottom) {
+          src->unlock(srcSubresource);
+          return;
+        }
+        const uint32_t bpp = formatInfo(sd.format).bytesPerBlock;
+        const uint8_t* texels = static_cast<const uint8_t*>(from) + size_t(part.top) * fromPitch + size_t(part.left) * bpp;
+        bool there = m_blitSource->update(0, part, texels, fromPitch, fromPitch * (part.bottom - part.top));
+        if (!there) {
+          const Rect rect = { int32_t(part.left), int32_t(part.top), int32_t(part.right), int32_t(part.bottom) };
+          there = m_blitSource->lock(0, &rect, false, &to, &toPitch, true);
+          if (there) {
+            for (uint32_t y = 0; y < part.bottom - part.top; y++)
+              std::memcpy(static_cast<uint8_t*>(to) + size_t(y) * toPitch, texels + size_t(y) * fromPitch,
+                size_t(part.right - part.left) * bpp);
+            m_blitSource->unlock(0);
+          }
+        }
+        if (there) {
           src->unlock(srcSubresource);
           blit(dst, dstSubresource, &dr, m_blitSource.get(), 0, &sr, linear, colorKey, keyColor);
           return;
@@ -6112,8 +6435,40 @@ namespace dxup::legacy {
       }
     }
 
+    const bool onCpu = dst->desc().systemMemory || src->desc().systemMemory || !dst->rtv(dstSubresource) || !src->srv();
+    // From the texture drawn into (2D games scroll their maps so), or from
+    // a sublevel: out of a copy of the part. The GPU cannot read what it
+    // draws into, and what is written must not be read again.
+    if (!onCpu && (src == dst || srcSubresource) && src->desc().samples <= 1 && !src->desc().volume) {
+      const uint32_t w = src->width(srcSubresource), h = src->height(srcSubresource);
+      if (!m_blitCopy || m_blitCopy->desc().width != w || m_blitCopy->desc().height != h || !m_blitCopy->sameTexels(*src)
+       || m_blitCopy->desc().format != src->desc().format) {
+        TextureDesc td = src->desc();
+        td.width = w;
+        td.height = h;
+        td.levels = 1;
+        td.cube = td.backBuffer = td.dropCopies = td.autoMips = td.colorKeyed = false;
+        m_blitCopy = std::make_shared<Texture>(this, td);
+        if (!m_blitCopy->valid() || !m_blitCopy->srv() || !m_blitCopy->sameTexels(*src))
+          m_blitCopy.reset();
+      }
+      const int32_t around = linear ? 1 : 0;
+      const D3D11_BOX part = { UINT((std::max)(0, sr.left - around)), UINT((std::max)(0, sr.top - around)), 0,
+                               UINT((std::max)(0, (std::min)(sr.right + around, int32_t(w)))),
+                               UINT((std::max)(0, (std::min)(sr.bottom + around, int32_t(h)))), 1 };
+      if (part.left >= part.right || part.top >= part.bottom)
+        return;
+      if (m_blitCopy) {
+        src->flush();
+        m_context->CopySubresourceRegion(m_blitCopy->d3dResource(), 0, part.left, part.top, 0, src->d3dResource(), srcSubresource, &part);
+        m_blitCopy->markGpuWritten();
+        blit(dst, dstSubresource, &dr, m_blitCopy.get(), 0, &sr, linear, colorKey, keyColor);
+        return;
+      }
+    }
+
     // Application memory on either side: copied on the CPU.
-    if (dst->desc().systemMemory || src->desc().systemMemory || !dst->rtv(dstSubresource) || !src->srv()) {
+    if (onCpu) {
       void* srcData = nullptr;
       void* dstData = nullptr;
       uint32_t srcPitch = 0, dstPitch = 0;
@@ -6141,6 +6496,21 @@ namespace dxup::legacy {
       } else {
         const int32_t dstWidth = int32_t(dst->width(dstSubresource)), dstHeight = int32_t(dst->height(dstSubresource));
         const int32_t srcWidth = int32_t(src->width(srcSubresource)), srcHeight = int32_t(src->height(srcSubresource));
+        // Within one surface: out of a copy of the rows read, which the rows
+        // written may cover.
+        Scratch<uint8_t> copy(src == dst && srcSubresource == dstSubresource && dr.top < sr.bottom && sr.top < dr.bottom
+          ? size_t(srcPitch) * srcHeight : 0);
+        if (copy.size()) {
+          const int32_t from = (std::max)(0, sr.top), to = (std::min)(srcHeight, sr.bottom);
+          if (to > from)
+            std::memcpy(copy.data() + size_t(from) * srcPitch, static_cast<const uint8_t*>(srcData) + size_t(from) * srcPitch,
+              size_t(to - from) * srcPitch);
+          srcData = copy.data();
+        }
+        // A key no texel can have: none is left out.
+        if (colorKey && si.bytesPerBlock < 4 && (keyColor >> (si.bytesPerBlock * 8)))
+          colorKey = false;
+        const bool wideKey = si.bytesPerBlock != 1 && si.bytesPerBlock != 2 && si.bytesPerBlock != 4;
         for (int32_t y = 0; y < h; y++) {
           const int32_t dy = dr.top + y;
           const int32_t sy = sr.top + (y * sh) / h;
@@ -6148,12 +6518,22 @@ namespace dxup::legacy {
             continue;
           const uint8_t* srow = static_cast<const uint8_t*>(srcData) + size_t(sy) * srcPitch;
           uint8_t* drow = static_cast<uint8_t*>(dstData) + size_t(dy) * dstPitch;
-          if (sf == df && w == sw && !colorKey) {
-            const int32_t x0 = (std::max)(0, -dr.left);
-            const int32_t x1 = (std::min)(w, dstWidth - dr.left);
-            if (x1 > x0 && sr.left + x1 <= srcWidth)
-              std::memcpy(drow + size_t(dr.left + x0) * di.bytesPerBlock, srow + size_t(sr.left + x0) * si.bytesPerBlock,
-                size_t(x1 - x0) * di.bytesPerBlock);
+          if (sf == df && w == sw && (!colorKey || !wideKey)) {
+            const int32_t x0 = (std::max)({ 0, -dr.left, -sr.left });
+            const int32_t x1 = (std::min)({ w, dstWidth - dr.left, srcWidth - sr.left });
+            if (x1 <= x0)
+              continue;
+            uint8_t* to = drow + size_t(dr.left + x0) * di.bytesPerBlock;
+            const uint8_t* from = srow + size_t(sr.left + x0) * si.bytesPerBlock;
+            const uint32_t count = uint32_t(x1 - x0);
+            if (!colorKey)
+              std::memcpy(to, from, size_t(count) * di.bytesPerBlock);
+            else if (si.bytesPerBlock == 4)
+              copyKeyed<uint32_t>(to, from, count, keyColor);
+            else if (si.bytesPerBlock == 2)
+              copyKeyed<uint16_t>(to, from, count, keyColor);
+            else
+              copyKeyed<uint8_t>(to, from, count, keyColor);
             continue;
           }
           for (int32_t x = 0; x < w; x++) {
@@ -6209,7 +6589,7 @@ namespace dxup::legacy {
       // The key in the source's format, as a color.
       uint8_t raw[4] = {};
       std::memcpy(raw, &keyColor, 4);
-      colorToFloats(toArgb(src->desc().format, raw, nullptr), key);
+      colorToFloats(toArgb(src->desc().format, raw, src->palette()), key);
     }
     drawQuad(m_blitPs.get(), clip, tex, key, 0.0f, colorKey ? 1.0f : 0.0f,
              QuadTargets | QuadViewport | QuadStates | QuadViews | QuadSampler0);
@@ -6237,10 +6617,18 @@ namespace dxup::legacy {
       if (info.block || info.bytesPerBlock > 16 || !dst->lock(dstSubresource, nullptr, false, &data, &pitch))
         return;
       const uint32_t bpp = info.bytesPerBlock;
-      const int32_t w = int32_t(dst->width(dstSubresource)), h = int32_t(dst->height(dstSubresource));
-      for (int32_t y = (std::max)(0, r.top); y < (std::min)(h, r.bottom); y++)
-        for (int32_t x = (std::max)(0, r.left); x < (std::min)(w, r.right); x++)
-          std::memcpy(static_cast<uint8_t*>(data) + size_t(y) * pitch + size_t(x) * bpp, texel, bpp);
+      const int32_t left = (std::max)(0, r.left), right = (std::min)(int32_t(dst->width(dstSubresource)), r.right);
+      const int32_t top = (std::max)(0, r.top), bottom = (std::min)(int32_t(dst->height(dstSubresource)), r.bottom);
+      if (left < right && top < bottom) {
+        // The first row, doubling what is there, then copies of it.
+        uint8_t* first = static_cast<uint8_t*>(data) + size_t(top) * pitch + size_t(left) * bpp;
+        const size_t bytes = size_t(right - left) * bpp;
+        std::memcpy(first, texel, bpp);
+        for (size_t done = bpp; done < bytes; done *= 2)
+          std::memcpy(first + done, first, (std::min)(done, bytes - done));
+        for (int32_t y = top + 1; y < bottom; y++)
+          std::memcpy(first + size_t(y - top) * pitch, first, bytes);
+      }
       dst->unlock(dstSubresource);
       return;
     }

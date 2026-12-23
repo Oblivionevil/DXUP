@@ -70,6 +70,9 @@ namespace dxup::d3d9 {
       delete m_chunk;
     for (Chunk* chunk : m_queue)
       delete chunk;
+    for (auto& free : m_freeData)
+      for (uint8_t* data : free)
+        ::operator delete(data);
     if (m_doneEvent)
       CloseHandle(m_doneEvent);
     if (m_wakeEvent)
@@ -127,6 +130,36 @@ namespace dxup::d3d9 {
     m_chunk = next;
     m_begin = m_pos = next->data;
     m_end = m_begin + kPublishBytes;
+  }
+
+  uint8_t* Worker::takeData(uint32_t dataClass, size_t bytes) {
+    if (dataClass >= kDataClasses)
+      return static_cast<uint8_t*>(::operator new(bytes));
+    {
+      std::lock_guard<std::mutex> lock(m_dataMutex);
+      auto& free = m_freeData[dataClass];
+      if (!free.empty()) {
+        uint8_t* data = free.back();
+        free.pop_back();
+        m_freeDataBytes -= size_t(32u << 10) << dataClass;
+        return data;
+      }
+    }
+    return static_cast<uint8_t*>(::operator new(size_t(32u << 10) << dataClass));
+  }
+
+  void Worker::giveData(uint32_t dataClass, uint8_t* data) {
+    constexpr size_t kKept = sizeof(void*) == 4 ? 4u << 20 : 32u << 20;
+    if (dataClass < kDataClasses) {
+      const size_t size = size_t(32u << 10) << dataClass;
+      std::lock_guard<std::mutex> lock(m_dataMutex);
+      if (m_freeDataBytes + size <= kKept) {
+        m_freeData[dataClass].push_back(data);
+        m_freeDataBytes += size;
+        return;
+      }
+    }
+    ::operator delete(data);
   }
 
   void Worker::retire(void (*destroy)(void*), void* object) {
