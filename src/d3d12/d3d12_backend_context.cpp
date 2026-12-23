@@ -4352,10 +4352,13 @@ namespace dxup::d3d12 {
     if (!image || image->isStaging())
       return;
     // A depth buffer read by shaders takes the depth read state too: binding
-    // it read-only for depth tests next (or again) needs no transition.
-    const D3D12_RESOURCE_STATES target = needed == kShaderReadState
-      && (image->getDesc().bindFlags & BindFlags::DepthStencil) != BindFlags::None
-      ? needed | D3D12_RESOURCE_STATE_DEPTH_READ : needed;
+    // it read-only for depth tests next (or again) needs no transition. A
+    // plain texture that of copies out of it: games that stream mip levels
+    // copy them from the texture before, and between shader reads and copies
+    // the GPU waited for all copies on their way.
+    const D3D12_RESOURCE_STATES target = needed != kShaderReadState ? needed
+      : (image->getDesc().bindFlags & BindFlags::DepthStencil) != BindFlags::None ? needed | D3D12_RESOURCE_STATE_DEPTH_READ
+      : image->isPlainTexture() ? needed | D3D12_RESOURCE_STATE_COPY_SOURCE : needed;
     // Transitions into the state a shader binding needs leave the other
     // bound views as they are: the subresources of this view are not bound
     // for another kind of access at the same time (Direct3D 11 unbinds
@@ -4365,6 +4368,10 @@ namespace dxup::d3d12 {
     // still mark them.
     ShaderAccessTransitionScope shaderAccess(m_shaderAccessTransition,
       !image->isRetargetable() && !image->isLazyUncommitted());
+    if (needed == kShaderReadState && !m_copyOnly && image->hasUniformState()
+     && (image->getCurrentState() == D3D12_RESOURCE_STATE_COPY_DEST || image->getCurrentState() == D3D12_RESOURCE_STATE_COMMON)
+     && image->isPlainTexture())
+      settleFilledImages();
     // A state that includes the needed one also serves, such as a depth
     // buffer bound read-only for depth tests and for shaders at once.
     if (image->hasUniformState()) {
@@ -4911,6 +4918,42 @@ namespace dxup::d3d12 {
 #endif
   }
 
+#ifdef _WIN32
+  // A whole subresource of a texture the frames' queue has not used yet,
+  // from upload memory: copied on the copy queue, beside the frames.
+  bool D3D12BackendContext::fillOnCopyQueue(D3D12BackendImage* image, const ImageSubresource& subresource, D3D12BackendBuffer* upload,
+                                            uint64_t offset, const ImageCopyRegion& region, bool regionLayout) {
+    const auto& desc = image->getDesc();
+    const uint32_t width = getMipExtent(desc.width, subresource.mipLevel), height = getMipExtent(desc.height, subresource.mipLevel);
+    const uint32_t depth = desc.type == ImageType::Tex3D ? getMipExtent(desc.depth, subresource.mipLevel) : 1u;
+    if (region.x || region.y || region.z || region.width < width || region.height < height || (std::max)(region.depth, 1u) < depth)
+      return false;
+    const BufferDesc& uploadDesc = upload->getDesc();
+    if (uploadDesc.usage != ResourceUsage::Dynamic || !upload->hasFixedState() || !upload->getPersistentMappedData())
+      return false;
+
+    const UINT index = calcImageSubresourceIndex(image, subresource);
+    const D3D12_RESOURCE_DESC layout = regionLayout ? getCopyableRegionDesc(image, region) : image->getTextureDesc();
+    D3D12InitialCopyQueue::Copy copy = { nullptr, upload->getResource(), index, {}, upload->retireOwner() };
+    if (!copy.owner)
+      return false;
+    UINT64 bytes = 0;
+    m_device->getDevice()->GetCopyableFootprints(&layout, regionLayout ? 0u : index, 1, upload->getOffset() + offset,
+      &copy.footprint, nullptr, nullptr, &bytes);
+    if (bytes == UINT64_MAX)
+      return false;
+    const uint64_t value = m_device->initialCopies()->record(image->getResource(), &copy, 1, bytes);
+    if (!value)
+      return false;
+    image->setCopyFence(value);
+    noteFilledImage(image);
+    noteImageWrite(image);
+    if (memstats::enabled())
+      memstats::noteWritten(image->getResource());
+    return true;
+  }
+#endif
+
   void D3D12BackendContext::copyBufferToImage(IBackendImage* dst, const ImageSubresource& dstSubres,
                                                IBackendBuffer* src, uint64_t srcOffset,
                                                const ImageCopyRegion* region) { 
@@ -4965,6 +5008,9 @@ namespace dxup::d3d12 {
         callId, dstRes, srcRes);
       return;
     }
+
+    if (!m_copyOnly && !m_predicate && m_device->fillsOnCopyQueue(d3d12Dst) && fillOnCopyQueue(d3d12Dst, dstSubres, d3d12Src, srcOffset, copyRegion, region != nullptr))
+      return;
 
     const auto restoreSource = restoreAfterCopy(d3d12Src, false);
     transitionResource(d3d12Dst, dstSubres, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -5419,6 +5465,57 @@ namespace dxup::d3d12 {
     restoreBoundBufferState(buffer);
   }
 
+  void D3D12BackendContext::noteFilledImage(D3D12BackendImage* image) {
+    if (m_copyOnly || image->filledNoted() || !image->isPlainTexture())
+      return;
+    image->setFilledNoted(true);
+    m_filledImages.push_back(image->weak_from_this());
+  }
+
+  void D3D12BackendContext::settleFilledImages() {
+    if (m_copyOnly)
+      return;
+    m_device->takeLoadedImages(m_filledImages);
+    if (m_filledImages.empty())
+      return;
+    m_filledTaken.clear();
+    m_filledTaken.swap(m_filledImages);
+    ShaderAccessTransitionScope shaderAccess(m_shaderAccessTransition, true);
+    for (const auto& weak : m_filledTaken) {
+      const std::shared_ptr<D3D12BackendImage> image = weak.lock();
+      if (!image || !image->getResource() || image->isLazyUncommitted())
+        continue;
+      // Contents on their way on the copy queue: later, no list waits for
+      // them before one uses them.
+      if (image->copyFence() && !(m_device->initialCopies() && m_device->initialCopies()->completed(image->copyFence()))) {
+        image->setFilledNoted(true);
+        m_filledImages.push_back(weak);
+        continue;
+      }
+      image->setFilledNoted(false);
+      transitionResource(image.get(), kShaderReadState | D3D12_RESOURCE_STATE_COPY_SOURCE);
+      // The application may have dropped it: nothing but this keeps it for
+      // the barrier.
+      m_pendingRetired.push_back(image);
+    }
+    m_filledTaken.clear();
+  }
+
+  void D3D12BackendContext::waitForInitialCopies() {
+    const uint64_t value = m_copyWait;
+    m_copyWait = 0;
+    D3D12InitialCopyQueue* copies = m_device->initialCopies();
+    if (!copies)
+      return;
+    copies->submit();
+    // Loaded ahead, as streaming games do: nothing to wait for.
+    if (copies->completed(value))
+      return;
+    m_device->submitQueue().enqueue([fence = ComPtr<ID3D12Fence>(copies->fence()), value](ID3D12CommandQueue* queue) {
+      queue->Wait(fence.Get(), value);
+    });
+  }
+
   bool D3D12BackendContext::releaseInitialUploads() {
     ContextLock ctxLock(*this);
     releaseCompletedUploads();
@@ -5558,6 +5655,9 @@ namespace dxup::d3d12 {
       QueryPerformanceCounter(&timingStart);
     }
 
+    // (First: it lets go of upload memory that is recycled here.)
+    if (!m_copyOnly && m_device->initialCopies())
+      m_device->initialCopies()->release();
     const bool hasInFlightObjects = !m_inFlightUploads.empty()
       || !m_inFlightResourceBatches.empty()
       || !m_inFlightRetired.empty()
@@ -7451,6 +7551,7 @@ namespace dxup::d3d12 {
 
     if (collectTiming)
       QueryPerformanceCounter(&timingStart);
+    settleFilledImages();
     flushBarriers();
     if (collectTiming) {
       QueryPerformanceCounter(&timingEnd);
@@ -7463,6 +7564,8 @@ namespace dxup::d3d12 {
     steps.mark(5);
     if (collectTiming)
       QueryPerformanceCounter(&timingStart);
+    if (m_copyWait)
+      waitForInitialCopies();
     SubmitQueue& submit = m_device->submitQueue();
     const bool threaded = submit.threaded();
     bool closeOk = threaded
@@ -7954,6 +8057,8 @@ namespace dxup::d3d12 {
       closeForSubmission();
     }
 
+    if (m_copyWait)
+      waitForInitialCopies();
     // Submit the closed command list, signal and wait for completion
     m_fenceValue++;
     {
@@ -9539,6 +9644,7 @@ namespace dxup::d3d12 {
     D3D12_RESOURCE_STATES targetState = mergeBufferReadStates(currentState, newState);
     if (currentState == targetState)
       return;
+    noteCopyUse(buffer);
 
     static int mergedBufferStateLogCount = 0;
     if (targetState != newState && mergedBufferStateLogCount < 64) {
@@ -9627,6 +9733,7 @@ namespace dxup::d3d12 {
     const D3D12_RESOURCE_STATES currentState = image->getCurrentState();
     if (currentState == newState)
       return true;
+    noteCopyUse(image);
     if (currentState == D3D12_RESOURCE_STATE_COMMON && isImageCommonPromotableState(image, newState))
       return false;
 
@@ -9718,8 +9825,11 @@ namespace dxup::d3d12 {
       noteImageWrite(image);
     noteSharedUse(image);
     noteLearnedImage(image);
-    if (image->hasUniformState() && image->getCurrentState() == newState)
+    if (image->hasUniformState() && (image->getCurrentState() == newState
+     || (newState == D3D12_RESOURCE_STATE_COPY_SOURCE && (image->getCurrentState() & newState))))
       return;
+    if (newState == D3D12_RESOURCE_STATE_COPY_DEST)
+      noteFilledImage(image);
     if (transitionWholeImage(image, newState))
       return;
 
@@ -9775,8 +9885,16 @@ namespace dxup::d3d12 {
     }
 
     D3D12_RESOURCE_STATES currentState = image->getSubresourceState(subresource);
-    if (currentState == newState)
+    if (currentState == newState || (newState == D3D12_RESOURCE_STATE_COPY_SOURCE && (currentState & newState)))
       return;
+    if (newState == D3D12_RESOURCE_STATE_COPY_DEST)
+      noteFilledImage(image);
+    // The first copy into a new image takes all of it to that state: the
+    // copies into its other levels follow, without barriers between them.
+    if (currentState == D3D12_RESOURCE_STATE_COMMON && newState == D3D12_RESOURCE_STATE_COPY_DEST
+     && image->getSubresourceCount() > 1 && image->hasUniformState() && transitionWholeImage(image, newState))
+      return;
+    noteCopyUse(image);
 
     markOutputMergerRebindRequired(image->getResource());
     holdBatchResource(image->getResource());

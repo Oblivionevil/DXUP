@@ -1366,6 +1366,21 @@ namespace dxup::d3d12 {
     }
     void prepareSharedSubmit();
     void publishSharedSubmit();
+    // The first use of an image or buffer whose contents come on the copy
+    // queue: the list being recorded waits for them (waitForInitialCopies,
+    // before it is submitted).
+    template<typename T>
+    void noteCopyUse(T* resource) { m_copyWait = (std::max)(m_copyWait, resource->takeCopyFence()); }
+    void waitForInitialCopies();
+    bool fillOnCopyQueue(D3D12BackendImage* image, const ImageSubresource& subresource, D3D12BackendBuffer* upload,
+                         uint64_t offset, const ImageCopyRegion& region, bool regionLayout);
+    uint64_t m_copyWait = 0;
+    // Plain textures copies wrote: they become readable all at once, when a
+    // shader reads the first of them or the list ends. One by one, each
+    // made the GPU wait for the draws before its first use.
+    void noteFilledImage(D3D12BackendImage* image);
+    void settleFilledImages();
+    std::vector<std::weak_ptr<D3D12BackendImage>> m_filledImages, m_filledTaken;
     std::vector<D3D12BackendImage*>  m_sharedImagesInBatch;
     std::vector<D3D12BackendBuffer*> m_sharedBuffersInBatch;
     void markOutputMergerRebindRequired(ID3D12Resource* resource);

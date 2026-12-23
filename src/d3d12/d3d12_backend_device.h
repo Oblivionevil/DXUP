@@ -24,6 +24,7 @@
 #include "../util/com_ptr.h"
 #include "d3d12_placed_allocator.h"
 #include "d3d12_image_recycler.h"
+#include "d3d12_initial_copy.h"
 #include "d3d12_submit_queue.h"
 #include "d3d12_shared_sync.h"
 
@@ -368,6 +369,9 @@ namespace dxup::d3d12 {
     bool hasSharedState() const { return m_sharedState != nullptr; }
     // Upload heap buffers stay in GENERIC_READ; others are tracked.
     bool hasFixedState() const { return m_fixedState; }
+    // Contents on their way on the copy queue, as D3D12BackendImage's.
+    void setCopyFence(uint64_t value) { m_copyFence = value; }
+    uint64_t takeCopyFence() { const uint64_t value = m_copyFence; m_copyFence = 0; return value; }
     void setFixedState(bool fixed) { m_fixedState = fixed; }
 
     // Buffers shared with other devices.
@@ -408,6 +412,7 @@ namespace dxup::d3d12 {
     void*                     m_persistentMappedData = nullptr;
     D3D12_RESOURCE_STATES     m_currentState = D3D12_RESOURCE_STATE_COMMON;
     bool                      m_fixedState = false;
+    uint64_t                  m_copyFence = 0;
     uint64_t                  m_offset = 0;
     D3D12UploadSuballocator::Slice m_slice;
     D3D12_RESOURCE_STATES*    m_sharedState = nullptr;
@@ -507,12 +512,19 @@ namespace dxup::d3d12 {
     // description createImage asked for.
     ~D3D12BackendImage() override {
       if (auto recycler = m_recycler.lock()) {
-        if (m_resource && !m_sharedSync && !m_retargetable && !m_stagingBuffer && hasUniformState())
-          recycler->put(m_recycleDesc, std::move(m_resource), m_currentState, m_lazyTiles.load(std::memory_order_acquire));
+        if (m_resource && !m_sharedSync && !m_retargetable && !m_stagingBuffer) {
+          D3D12ImageRecycler::States states;
+          states.all = m_currentState;
+          states.rounds = m_recycleRounds;
+          if (!hasUniformState())
+            states.each = m_subresourceStates;
+          recycler->put(m_recycleDesc, std::move(m_resource), std::move(states), m_lazyTiles.load(std::memory_order_acquire));
+        }
       }
     }
-    void setRecycler(const std::shared_ptr<D3D12ImageRecycler>& recycler, const D3D12_RESOURCE_DESC& desc) {
+    void setRecycler(const std::shared_ptr<D3D12ImageRecycler>& recycler, const D3D12_RESOURCE_DESC& desc, uint32_t rounds) {
       m_recycler = recycler;
+      m_recycleRounds = rounds;
       m_recycleDesc = desc;
     }
     // A render target whose memory comes with its first write (a reserved
@@ -570,6 +582,13 @@ namespace dxup::d3d12 {
     D3D12_RESOURCE_DESC getTextureDesc() const {
       return m_stagingBuffer ? m_staging.textureDesc : m_resource->GetDesc();
     }
+    // Written by copies only: no compression of its own, all reads want the
+    // same layout.
+    bool isPlainTexture() const {
+      constexpr uint32_t kWritten = uint32_t(BindFlags::RenderTarget) | uint32_t(BindFlags::DepthStencil)
+        | uint32_t(BindFlags::UnorderedAccess);
+      return !m_stagingBuffer && !m_sharedSync && !m_retargetable && !(static_cast<uint32_t>(getDesc().bindFlags) & kWritten);
+    }
 
     // What the last clear of a view left in the image while nothing wrote it
     // since: the context leaves out a clear that would write the same again,
@@ -585,6 +604,27 @@ namespace dxup::d3d12 {
       uint8_t  planes = 0;      // which of them hold
     };
     ClearRecord& clearRecord() { return m_clearRecord; }
+
+    // Contents on their way on the copy queue (D3D12InitialCopyQueue): the
+    // first list that uses the image waits for this value of its fence, and
+    // everything after that list has waited with it.
+    void setCopyFence(uint64_t value) { m_copyFence = value; }
+    uint64_t takeCopyFence() {
+      const uint64_t value = m_copyFence;
+      m_copyFence = 0;
+      m_fill = Fill::OnFrames;
+      return value;
+    }
+    // Where whole subresources written by the CPU are copied: on the copy
+    // queue until the first use on the frames' (D3D12BackendDevice::
+    // fillsOnCopyQueue).
+    enum class Fill : uint8_t { Unknown, OnCopyQueue, OnFrames };
+    Fill fill() const { return m_fill; }
+    void setFill(Fill fill) { m_fill = fill; }
+    uint64_t copyFence() const { return m_copyFence; }
+    // Waits in a context's list of written textures (settleFilledImages).
+    bool filledNoted() const { return m_filledNoted; }
+    void setFilledNoted(bool noted) { m_filledNoted = noted; }
 
     bool isCpuAccessible() const override { return m_stagingBuffer != nullptr; }
     uint8_t* mapStaging(uint32_t subresource, MapMode mode, ImageSubresourceLayout& layout) override;
@@ -692,6 +732,10 @@ namespace dxup::d3d12 {
     bool                      m_retargetable = false;
     std::shared_ptr<D3D12SharedSync> m_sharedSync;
     ClearRecord               m_clearRecord;
+    uint64_t                  m_copyFence = 0;
+    Fill                      m_fill = Fill::Unknown;
+    bool                      m_filledNoted = false;
+    uint32_t                  m_recycleRounds = 0;
     std::weak_ptr<D3D12ImageRecycler> m_recycler;
     D3D12_RESOURCE_DESC       m_recycleDesc = {};
 #endif
@@ -1239,6 +1283,18 @@ namespace dxup::d3d12 {
     // Submits the recorded initial data; immediate contexts call it before
     // they submit.
     void submitInitialData();
+#ifdef _WIN32
+    // The copy queue of new textures' contents, null without one.
+    D3D12InitialCopyQueue* initialCopies() const { return m_initialCopies.get(); }
+    // A texture nothing on the frames' queue used yet, large enough for its
+    // contents to go over the copy queue: many games make textures empty and
+    // fill them afterwards.
+    bool fillsOnCopyQueue(D3D12BackendImage* image) const;
+    // Textures made with contents, for the frames' context to take
+    // (D3D12BackendContext::settleFilledImages).
+    void noteLoadedImage(D3D12BackendImage* image);
+    void takeLoadedImages(std::vector<std::weak_ptr<D3D12BackendImage>>& images);
+#endif
 
     bool checkFeatureSupport(BackendFeature feature) override;
     BackendLimits getLimits() override;
@@ -1404,6 +1460,8 @@ namespace dxup::d3d12 {
 #ifdef _WIN32
     // Render targets and depth buffers dropped a moment ago (D3D12ImageRecycler).
     std::shared_ptr<D3D12ImageRecycler> m_imageRecycler = std::make_shared<D3D12ImageRecycler>();
+    ComPtr<IDXGIAdapter3> m_memoryAdapter;    // trimImageRecycler's
+    uint64_t              m_lastMemoryQuery = 0;
 #endif
     // Streamed vertex and index buffers reach tens of megabytes; a committed
     // resource that size takes a millisecond or more to create.
@@ -1416,13 +1474,16 @@ namespace dxup::d3d12 {
       std::make_shared<D3D12PlacedAllocator>(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, kSmallAddressSpace ? 8ull << 20 : 32ull << 20,
         D3D12_HEAP_TYPE_UPLOAD, kSmallAddressSpace ? 16ull << 20 : D3D12PlacedAllocator::kDefaultHeapSize);
   public:
+#ifdef _WIN32
+    void trimImageRecycler();
+#endif
     // Memory no longer needed goes back (upload blocks, empty placed heaps);
     // at present, each at most every 10 seconds.
     void trimIdleMemory() {
 #ifdef _WIN32
       trimRecycledBuffers();
       trimStagingSpares();
-      m_imageRecycler->trim();
+      trimImageRecycler();
 #endif
       m_uploadSuballocator.trim();
       m_textureAllocator->trim();
@@ -1447,6 +1508,12 @@ namespace dxup::d3d12 {
     // the application's data of any size (uploadInitialImage, -Buffer).
     std::mutex                m_initDataMutex;
     Rc<IBackendContext>       m_initDataContext;
+#ifdef _WIN32
+    std::unique_ptr<D3D12InitialCopyQueue> m_initialCopies;
+    std::mutex                       m_loadedImagesMutex;
+    std::vector<std::weak_ptr<D3D12BackendImage>> m_loadedImages;
+    std::atomic<bool>                m_anyLoadedImages{false};
+#endif
     std::atomic<bool>         m_initDataPending{false};
     uint32_t                  m_initDataRecorded = 0;
     uint64_t                  m_initDataRecordedBytes = 0;
@@ -1467,6 +1534,8 @@ namespace dxup::d3d12 {
     static constexpr uint64_t kInitialUploadChunk = kSmallAddressSpace ? 2ull << 20 : 8ull << 20;
     static constexpr uint64_t kInitialUploadsInFlight = kSmallAddressSpace ? 16ull << 20 : 64ull << 20;
     static constexpr uint64_t kInitialUploadsPerRecord = kInitialUploadsInFlight / 2;
+    // Textures and buffers from this size on take the copy queue.
+    static constexpr uint64_t kCopyQueueBytes = 256ull << 10;
     // Under m_initDataMutex.
     void flushInitialData();
     void noteInitialData(uint64_t bytes);

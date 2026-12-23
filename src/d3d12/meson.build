@@ -6,6 +6,7 @@ d3d12_backend_src = files([
   'd3d12_backend_screenshot.cpp',
   'd3d12_backend_scale.cpp',
   'd3d12_command_recorder.cpp',
+  'd3d12_initial_copy.cpp',
   'd3d12_submit_queue.cpp',
   'd3d12_pipeline_cache.cpp',
 ])

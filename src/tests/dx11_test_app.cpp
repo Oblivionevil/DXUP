@@ -404,6 +404,9 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"texture_update_throughput", &Dx11TestApp::testTextureUpdateThroughput},
         {"resource_creation_throughput", &Dx11TestApp::testResourceCreationThroughput},
         {"concurrent_initial_data", &Dx11TestApp::testConcurrentInitialData},
+        {"transient_targets", &Dx11TestApp::testTransientTargets},
+        {"initial_buffer_first_use", &Dx11TestApp::testInitialBufferFirstUse},
+        {"filled_after_creation", &Dx11TestApp::testFilledAfterCreation},
         {"streaming_frame_times", &Dx11TestApp::testStreamingFrameTimes},
         {"streaming_deferred_frames", &Dx11TestApp::testStreamingDeferredFrames},
         {"append_buffer_and_structure_count", &Dx11TestApp::testAppendBufferAndStructureCount},
@@ -4431,6 +4434,14 @@ float4 main(float4 position : SV_Position) : SV_Target {
             Load& load = loads[size_t(t) * kLoads + i];
             load.seed = uint32_t(t * kLoads + i + 1);
             load.kind = (i + t) % int(std::size(kKinds));
+            // One of the same kind let go of at once, its copies still on
+            // their way: they must not land in memory the next one gets.
+            if (i % 3 == 2) {
+              Load dropped;
+              dropped.seed = load.seed + 1000;
+              dropped.kind = load.kind;
+              create(dropped);
+            }
             create(load);
             done[t].store(i + 1, std::memory_order_release);
           }
@@ -4452,6 +4463,402 @@ float4 main(float4 position : SV_Position) : SV_Target {
       for (auto& thread : threads)
         thread.join();
       return ok;
+    }
+
+    // Large buffers made with contents and read by the very next draw, as
+    // vertices, indices and shader resource: their contents (on a queue of
+    // their own in DXUP) are there. Only the ends of the buffers are used,
+    // what arrives last.
+    bool testInitialBufferFirstUse(std::string& error) {
+      static const char* kVs = "float4 main(float4 position : POSITION) : SV_Position { return position; }";
+      static const char* kPs = "StructuredBuffer<float4> colors : register(t0);\n"
+        "float4 main(float4 position : SV_Position) : SV_Target { uint count, stride; colors.GetDimensions(count, stride); "
+        "return colors[count - 1]; }";
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3DBlob> vsBytecode;
+      ComPtr<ID3D11PixelShader> ps;
+      TextureTarget target;
+      if (!createVertexShader(kVs, "main", vs, vsBytecode, error) || !createPixelShader(kPs, "main", ps, error)
+       || !createColorTarget(16, 16, D3D11_BIND_RENDER_TARGET, target, error))
+        return false;
+      const D3D11_INPUT_ELEMENT_DESC element = { "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+      ComPtr<ID3D11InputLayout> layout;
+      HRESULT hr = m_device->CreateInputLayout(&element, 1, vsBytecode->GetBufferPointer(), vsBytecode->GetBufferSize(), layout.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateInputLayout failed: " + formatHResult(hr);
+        return false;
+      }
+      constexpr UINT kVertices = 400000, kIndices = 900000, kColors = 200000;   // 6.4, 3.6 and 3.2 MB
+      std::vector<float> vertices(size_t(kVertices) * 4, 0.0f), colors(size_t(kColors) * 4, 0.0f);
+      const float triangle[12] = { -1.0f, 1.0f, 0.5f, 1.0f, 3.0f, 1.0f, 0.5f, 1.0f, -1.0f, -3.0f, 0.5f, 1.0f };
+      std::copy(std::begin(triangle), std::end(triangle), vertices.end() - 12);
+      std::vector<uint32_t> indices(kIndices, 0);
+      for (UINT i = 0; i < 3; i++)
+        indices[kIndices - 3 + i] = kVertices - 3 + i;
+      for (UINT round = 0; round < 24; round++) {
+        const float green = float(round * 10) / 255.0f;
+        colors[size_t(kColors) * 4 - 3] = green;
+        colors[size_t(kColors) * 4 - 1] = 1.0f;
+        ComPtr<ID3D11Buffer> buffers[3];
+        const D3D11_BUFFER_DESC descs[3] = {
+          { kVertices * 16, D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 },
+          { kIndices * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 },
+          { kColors * 16, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 16 },
+        };
+        const void* contents[3] = { vertices.data(), indices.data(), colors.data() };
+        for (int i = 0; i < 3; i++) {
+          const D3D11_SUBRESOURCE_DATA data = { contents[i], 0, 0 };
+          hr = m_device->CreateBuffer(&descs[i], &data, buffers[i].GetAddressOf());
+          if (FAILED(hr)) {
+            error = "CreateBuffer failed: " + formatHResult(hr);
+            return false;
+          }
+        }
+        ComPtr<ID3D11ShaderResourceView> srv;
+        hr = m_device->CreateShaderResourceView(buffers[2].Get(), nullptr, srv.GetAddressOf());
+        if (FAILED(hr)) {
+          error = "CreateShaderResourceView failed: " + formatHResult(hr);
+          return false;
+        }
+        const float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+        m_context->ClearState();
+        m_context->ClearRenderTargetView(target.rtv.Get(), red);
+        ID3D11RenderTargetView* rtv = target.rtv.Get();
+        ID3D11Buffer* vb = buffers[0].Get();
+        ID3D11ShaderResourceView* view = srv.Get();
+        const UINT stride = 16, offset = 0;
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        setViewport(16, 16);
+        m_context->IASetInputLayout(layout.Get());
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        m_context->IASetIndexBuffer(buffers[1].Get(), DXGI_FORMAT_R32_UINT, 0);
+        m_context->VSSetShader(vs.Get(), nullptr, 0);
+        m_context->PSSetShader(ps.Get(), nullptr, 0);
+        m_context->PSSetShaderResources(0, 1, &view);
+        m_context->DrawIndexed(3, kIndices - 3, 0);
+        m_context->ClearState();
+        Rgba8 pixel = {};
+        if (!readBackPixel(target.texture.Get(), 8, 8, pixel, error))
+          return false;
+        if (pixel.r != 0 || std::abs(int(pixel.g) - int(round * 10)) > 1) {
+          error = formatString("round %u: %u, %u, %u instead of 0, %u, 0", round, pixel.r, pixel.g, pixel.b, round * 10);
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Textures made empty and filled by UpdateSubresource afterwards, as many
+    // games do (DXUP copies those on a queue of their own until the first
+    // use): written again before and after that use, in parts, from command
+    // lists, by a copy, dropped unused, first used in the same frame. Every
+    // byte of every level is what was written last.
+    bool testFilledAfterCreation(std::string& error) {
+      struct Kind {
+        const char* name;
+        DXGI_FORMAT format;
+        UINT width, height, depth, mips, layers, block, blockBytes;
+      };
+      static const Kind kinds[] = {
+        { "RGBA8", DXGI_FORMAT_R8G8B8A8_UNORM, 512, 384, 1, 10, 1, 1, 4 },
+        { "BC1", DXGI_FORMAT_BC1_UNORM, 1024, 1024, 1, 11, 1, 4, 8 },
+        { "array", DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, 3, 5, 1, 4 },
+        { "volume", DXGI_FORMAT_R8G8B8A8_UNORM, 128, 64, 32, 4, 1, 1, 4 },
+        { "small", DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 7, 1, 1, 4 },
+      };
+      ComPtr<ID3D11DeviceContext> deferred;
+      HRESULT hr = m_device->CreateDeferredContext(0, deferred.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "CreateDeferredContext failed: " + formatHResult(hr);
+        return false;
+      }
+      auto extent = [](UINT size, UINT mip) { return (std::max)(size >> mip, 1u); };
+      uint32_t seed = 1;
+      for (const Kind& kind : kinds) {
+        const UINT subresources = kind.mips * kind.layers;
+        auto columns = [&](UINT mip) { return (extent(kind.width, mip) + kind.block - 1) / kind.block; };
+        auto rows = [&](UINT mip) { return (extent(kind.height, mip) + kind.block - 1) / kind.block; };
+        auto create = [&](D3D11_USAGE usage, UINT bind, UINT cpu, const D3D11_SUBRESOURCE_DATA* data, ComPtr<ID3D11Resource>& out) {
+          if (kind.depth > 1) {
+            const D3D11_TEXTURE3D_DESC desc = { kind.width, kind.height, kind.depth, kind.mips, kind.format, usage, bind, cpu, 0 };
+            ID3D11Texture3D* texture = nullptr;
+            const HRESULT result = m_device->CreateTexture3D(&desc, data, &texture);
+            out.Reset();
+            *out.GetAddressOf() = texture;
+            return result;
+          }
+          const D3D11_TEXTURE2D_DESC desc = { kind.width, kind.height, kind.mips, kind.layers, kind.format, { 1, 0 }, usage, bind, cpu, 0 };
+          ID3D11Texture2D* texture = nullptr;
+          const HRESULT result = m_device->CreateTexture2D(&desc, data, &texture);
+          out.Reset();
+          *out.GetAddressOf() = texture;
+          return result;
+        };
+        // What each subresource must hold, tightly packed.
+        std::vector<std::vector<uint8_t>> expected(subresources);
+        auto pattern = [&](UINT sub) {
+          const UINT mip = sub % kind.mips;
+          std::vector<uint8_t> bytes(size_t(columns(mip)) * rows(mip) * extent(kind.depth, mip) * kind.blockBytes);
+          uint32_t value = seed++ * 2654435761u;
+          for (uint8_t& byte : bytes) {
+            value = value * 1664525u + 1013904223u;
+            byte = uint8_t(value >> 24);
+          }
+          return bytes;
+        };
+        auto write = [&](ID3D11DeviceContext* context, ID3D11Resource* texture, UINT sub, bool asBox = false) {
+          const UINT mip = sub % kind.mips;
+          expected[sub] = pattern(sub);
+          // (Whole blocks, also for a level smaller than one.)
+          const D3D11_BOX box = { 0, 0, 0, columns(mip) * kind.block, rows(mip) * kind.block, extent(kind.depth, mip) };
+          context->UpdateSubresource(texture, sub, asBox ? &box : nullptr, expected[sub].data(), columns(mip) * kind.blockBytes,
+            columns(mip) * kind.blockBytes * rows(mip));
+        };
+        auto writeAll = [&](ID3D11DeviceContext* context, ID3D11Resource* texture, bool asBox = false) {
+          for (UINT sub = 0; sub < subresources; sub++)
+            write(context, texture, sub, asBox);
+        };
+        // The left half of the first subresource.
+        auto writeHalf = [&](ID3D11Resource* texture) {
+          const std::vector<uint8_t> bytes = pattern(0);
+          const D3D11_BOX box = { 0, 0, 0, kind.width / 2, kind.height, kind.depth };
+          const size_t pitch = size_t(columns(0)) * kind.blockBytes;
+          m_context->UpdateSubresource(texture, 0, &box, bytes.data(), UINT(pitch), UINT(pitch * rows(0)));
+          for (size_t row = 0; row < size_t(rows(0)) * kind.depth; row++)
+            std::memcpy(expected[0].data() + row * pitch, bytes.data() + row * pitch, pitch / 2);
+        };
+        auto check = [&](ID3D11Resource* texture, const char* what) {
+          ComPtr<ID3D11Resource> staging;
+          HRESULT result = create(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, nullptr, staging);
+          if (FAILED(result)) {
+            error = "staging texture failed: " + formatHResult(result);
+            return false;
+          }
+          m_context->CopyResource(staging.Get(), texture);
+          for (UINT sub = 0; sub < subresources; sub++) {
+            const UINT mip = sub % kind.mips;
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            result = m_context->Map(staging.Get(), sub, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(result)) {
+              error = "Map failed: " + formatHResult(result);
+              return false;
+            }
+            const size_t pitch = size_t(columns(mip)) * kind.blockBytes;
+            size_t wrong = 0;
+            for (UINT z = 0; z < extent(kind.depth, mip); z++)
+              for (UINT row = 0; row < rows(mip); row++)
+                wrong += std::memcmp(static_cast<const uint8_t*>(mapped.pData) + size_t(z) * mapped.DepthPitch + size_t(row) * mapped.RowPitch,
+                  expected[sub].data() + (size_t(z) * rows(mip) + row) * pitch, pitch) != 0;
+            m_context->Unmap(staging.Get(), sub);
+            if (wrong) {
+              error = formatString("%s, %s: %zu rows of subresource %u differ", kind.name, what, wrong, sub);
+              return false;
+            }
+          }
+          return true;
+        };
+        auto fresh = [&](ComPtr<ID3D11Resource>& texture) {
+          const HRESULT result = create(D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, nullptr, texture);
+          if (FAILED(result))
+            error = "texture failed: " + formatHResult(result);
+          return SUCCEEDED(result);
+        };
+        for (int round = 0; round < 3; round++) {
+          ComPtr<ID3D11Resource> texture, other;
+          if (!fresh(texture))
+            return false;
+          writeAll(m_context.Get(), texture.Get());
+          if (!check(texture.Get(), "filled once"))
+            return false;
+          // Used by now.
+          write(m_context.Get(), texture.Get(), 0);
+          write(m_context.Get(), texture.Get(), subresources - 1);
+          if (!check(texture.Get(), "written after its use"))
+            return false;
+
+          if (!fresh(texture))
+            return false;
+          writeAll(m_context.Get(), texture.Get());
+          writeAll(m_context.Get(), texture.Get(), true);
+          write(m_context.Get(), texture.Get(), 0);
+          if (!check(texture.Get(), "filled twice"))
+            return false;
+
+          // A frame and more between filling and use; others are dropped
+          // unused meanwhile, whose memory the next ones get.
+          if (!fresh(texture))
+            return false;
+          writeAll(m_context.Get(), texture.Get());
+          for (int i = 0; i < 6; i++) {
+            const auto kept = expected;
+            if (!fresh(other))
+              return false;
+            writeAll(m_context.Get(), other.Get());
+            other.Reset();
+            m_context->Flush();
+            expected = kept;
+          }
+          if (!check(texture.Get(), "used frames later"))
+            return false;
+
+          if (!fresh(texture))
+            return false;
+          writeAll(m_context.Get(), texture.Get());
+          writeHalf(texture.Get());
+          if (!check(texture.Get(), "whole, then a part"))
+            return false;
+          writeHalf(texture.Get());
+          write(m_context.Get(), texture.Get(), subresources / 2);
+          if (!check(texture.Get(), "a part, then another level"))
+            return false;
+
+          // Made with contents, written over before the first use.
+          std::vector<D3D11_SUBRESOURCE_DATA> initial(subresources);
+          for (UINT sub = 0; sub < subresources; sub++) {
+            const UINT mip = sub % kind.mips;
+            expected[sub] = pattern(sub);
+            initial[sub] = { expected[sub].data(), columns(mip) * kind.blockBytes, columns(mip) * kind.blockBytes * rows(mip) };
+          }
+          hr = create(D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, initial.data(), texture);
+          if (FAILED(hr)) {
+            error = "texture with contents failed: " + formatHResult(hr);
+            return false;
+          }
+          write(m_context.Get(), texture.Get(), 0);
+          if (!check(texture.Get(), "contents, then written"))
+            return false;
+
+          // From a command list, run twice around another write.
+          if (!fresh(texture))
+            return false;
+          writeAll(m_context.Get(), texture.Get());
+          write(deferred.Get(), texture.Get(), 0);
+          ComPtr<ID3D11CommandList> list;
+          hr = deferred->FinishCommandList(FALSE, list.GetAddressOf());
+          if (FAILED(hr)) {
+            error = "FinishCommandList failed: " + formatHResult(hr);
+            return false;
+          }
+          const std::vector<uint8_t> listed = expected[0];
+          m_context->ExecuteCommandList(list.Get(), FALSE);
+          write(m_context.Get(), texture.Get(), 0);
+          m_context->ExecuteCommandList(list.Get(), FALSE);
+          expected[0] = listed;
+          if (!check(texture.Get(), "command list run twice"))
+            return false;
+
+          // Copied from another filled one, then written.
+          if (!fresh(texture) || !fresh(other))
+            return false;
+          writeAll(m_context.Get(), other.Get());
+          m_context->CopyResource(texture.Get(), other.Get());
+          write(m_context.Get(), texture.Get(), subresources - 1);
+          if (!check(texture.Get(), "a copy, then written"))
+            return false;
+        }
+      }
+      return true;
+    }
+
+    // Targets made and dropped every frame (What Remains of Edith Finch): a
+    // mip chain drawn level by level, dropped with its levels in different
+    // states, and one made again of the same description, which may get the
+    // memory back. Every level holds what this round drew.
+    bool testTransientTargets(std::string& error) {
+      constexpr UINT kSize = 128, kMips = 6;
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3DBlob> vsBytecode;
+      ComPtr<ID3D11PixelShader> ps;
+      if (!createVertexShader(kFullscreenTriangleVs, "main", vs, vsBytecode, error)
+       || !createPixelShader("Texture2D t : register(t0);\n"
+            "float4 main(float4 p : SV_Position) : SV_Target { return t.Load(int3(p.xy * 2.0f, 0)) + float4(0, 8.0f / 255.0f, 0, 0); }",
+            "main", ps, error))
+        return false;
+      D3D11_TEXTURE2D_DESC desc = { kSize, kSize, kMips, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+      D3D11_TEXTURE2D_DESC stagingDesc = desc;
+      stagingDesc.Usage = D3D11_USAGE_STAGING;
+      stagingDesc.BindFlags = 0;
+      stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Texture2D> staging;
+      HRESULT hr = m_device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf());
+      if (FAILED(hr)) {
+        error = "staging texture failed: " + formatHResult(hr);
+        return false;
+      }
+      for (UINT frame = 0; frame < 60; frame++) {
+        // Several alive at once, dropped after different numbers of levels.
+        ComPtr<ID3D11Texture2D> textures[3];
+        for (UINT n = 0; n < 3; n++) {
+          hr = m_device->CreateTexture2D(&desc, nullptr, textures[n].GetAddressOf());
+          if (FAILED(hr)) {
+            error = "CreateTexture2D failed: " + formatHResult(hr);
+            return false;
+          }
+          const UINT levels = n == 0 ? kMips : 1 + (frame + n) % kMips;
+          const float red = float((frame * 3 + n * 40) % 200) / 255.0f;
+          for (UINT mip = 0; mip < levels; mip++) {
+            D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+            rtvDesc.Format = desc.Format;
+            rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            rtvDesc.Texture2D.MipSlice = mip;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            if (FAILED(m_device->CreateRenderTargetView(textures[n].Get(), &rtvDesc, rtv.GetAddressOf()))) {
+              error = "CreateRenderTargetView failed";
+              return false;
+            }
+            m_context->ClearState();
+            if (!mip) {
+              const float color[4] = { red, 0.0f, 1.0f, 1.0f };
+              m_context->ClearRenderTargetView(rtv.Get(), color);
+              continue;
+            }
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = desc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MostDetailedMip = mip - 1;
+            srvDesc.Texture2D.MipLevels = 1;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (FAILED(m_device->CreateShaderResourceView(textures[n].Get(), &srvDesc, srv.GetAddressOf()))) {
+              error = "CreateShaderResourceView failed";
+              return false;
+            }
+            ID3D11RenderTargetView* targets[1] = { rtv.Get() };
+            ID3D11ShaderResourceView* views[1] = { srv.Get() };
+            m_context->OMSetRenderTargets(1, targets, nullptr);
+            setViewport(kSize >> mip, kSize >> mip);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->VSSetShader(vs.Get(), nullptr, 0);
+            m_context->PSSetShader(ps.Get(), nullptr, 0);
+            m_context->PSSetShaderResources(0, 1, views);
+            m_context->Draw(3, 0);
+          }
+        }
+        m_context->ClearState();
+        if (frame % 4 != 3) {
+          m_context->Flush();
+          continue;
+        }
+        m_context->CopyResource(staging.Get(), textures[0].Get());
+        for (UINT mip = 0; mip < kMips; mip++) {
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          hr = m_context->Map(staging.Get(), mip, D3D11_MAP_READ, 0, &mapped);
+          if (FAILED(hr)) {
+            error = "Map failed: " + formatHResult(hr);
+            return false;
+          }
+          const auto* texel = static_cast<const uint8_t*>(mapped.pData) + ((kSize >> mip) / 2) * mapped.RowPitch + ((kSize >> mip) / 2) * 4;
+          const int red = texel[0], green = texel[1], blue = texel[2];
+          m_context->Unmap(staging.Get(), mip);
+          if (std::abs(red - int((frame * 3) % 200)) > 1 || std::abs(green - int(mip * 8)) > 1 || blue != 255) {
+            error = formatString("frame %u, level %u: %d, %d, %d instead of %u, %u, 255", frame, mip, red, green, blue,
+              (frame * 3) % 200, mip * 8);
+            return false;
+          }
+        }
+      }
+      return true;
     }
 
     // Texture streaming: UpdateSubresource of mip chains above the size of

@@ -511,6 +511,42 @@ namespace dxup {
       for (const auto& k : midKinds)
         fprintf(out, "%8.1f %s\n", k.second / n, k.first.c_str());
 
+      // What the slowest twentieth of the frames spend more than the others.
+      const size_t slowCount = totals.size() / 20;
+      if (slowCount) {
+        std::unordered_set<uint32_t> slow;
+        for (size_t i = totals.size() - slowCount; i < totals.size(); i++)
+          slow.insert(totals[i].second);
+        struct Two { double slow = 0.0, other = 0.0; uint32_t slowPasses = 0, otherPasses = 0; };
+        std::map<std::string, Two> both;
+        for (size_t i = 0; i < m_passes.size(); i++) {
+          Two& two = both[describe(m_passes[i])];
+          const bool isSlow = slow.count(m_passes[i].frame) != 0;
+          (isSlow ? two.slow : two.other) += duration(i);
+          (isSlow ? two.slowPasses : two.otherPasses)++;
+        }
+        const double ns = double(slowCount), no = double(totals.size() - slowCount);
+        std::vector<std::pair<double, std::string>> more;
+        for (const auto& [name, two] : both) {
+          char line[320];
+          snprintf(line, sizeof(line), "%7.3f %7.3f %6.1f %6.1f | %s", two.slow / ns, two.other / no, two.slowPasses / ns,
+            two.otherPasses / no, name.c_str());
+          more.push_back({ two.slow / ns - two.other / no, line });
+        }
+        std::sort(more.rbegin(), more.rend());
+        fprintf(out, "\nthe slowest %zu frames against the others: more ms | ms slow, ms others, passes slow, passes others | pass\n", slowCount);
+        for (size_t i = 0; i < more.size() && i < 15; i++)
+          fprintf(out, "%+7.3f | %s\n", more[i].first, more[i].second.c_str());
+        fprintf(out, "GPU ms of the frames in order:");
+        for (const auto& frame : frames) {
+          double sum = 0.0;
+          for (size_t i = frame.second.first; i < frame.second.second; i++)
+            sum += duration(i);
+          fprintf(out, " %.2f", sum);
+        }
+        fprintf(out, "\n");
+      }
+
       if (!totals.empty()) {
         const uint32_t median = totals[totals.size() / 2].second;
         const auto range = frames[median];

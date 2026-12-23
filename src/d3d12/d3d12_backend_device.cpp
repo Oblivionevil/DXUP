@@ -1988,6 +1988,7 @@ namespace dxup::d3d12 {
     stopCompileThreads();
     // Its destructor waits for its uploads.
     m_initDataContext = nullptr;
+    m_initialCopies = nullptr;
     m_initChunk = nullptr;
     waitForGpu();
     // With the debug layer, report every error it recorded.
@@ -2359,6 +2360,11 @@ namespace dxup::d3d12 {
     if (FAILED(hr))
       throw std::runtime_error("Failed to create command queue");
     m_submitQueue.init(m_device.Get(), m_commandQueue.Get());
+    if (!dxupSiblingExists("dxup_no_copy_queue.txt")) {
+      auto copies = std::make_unique<D3D12InitialCopyQueue>();
+      if (copies->init(m_device.Get(), [this](Rc<IBackendBuffer> buffer) { recycleTemporaryBuffer(std::move(buffer)); }))
+        m_initialCopies = std::move(copies);
+    }
   }
 
   void D3D12BackendDevice::createFence() {
@@ -3007,6 +3013,25 @@ namespace dxup::d3d12 {
       [](const auto& a, const auto& b) { return a.first < b.first; });
   }
 
+  void D3D12BackendDevice::trimImageRecycler() {
+    // Half the video memory Windows leaves the process may wait for the next
+    // images; asked for twice a second at most, and only while much waits.
+    const uint64_t waiting = m_imageRecycler->bytes();
+    const uint64_t now = GetTickCount64();
+    if (waiting > D3D12ImageRecycler::kMinLimit && now - m_lastMemoryQuery >= 500) {
+      m_lastMemoryQuery = now;
+      DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+      if (!m_memoryAdapter && m_adapter)
+        m_adapter->QueryInterface(IID_PPV_ARGS(&m_memoryAdapter));
+      if (m_memoryAdapter && SUCCEEDED(m_memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))
+       && info.Budget) {
+        const uint64_t left = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
+        m_imageRecycler->setLimit((left + waiting) / 2);
+      }
+    }
+    m_imageRecycler->trim();
+  }
+
   void D3D12BackendDevice::trimRecycledBuffers() {
     // At present: what a load (texture uploads) recycled between two
     // presents comes down to kMaxRecycledBytes, the buffers waiting longest
@@ -3014,6 +3039,8 @@ namespace dxup::d3d12 {
     // the last one go.
     // Upload memory of the last loads: the context that recorded them only
     // looks when it submits more.
+    if (m_initialCopies)
+      m_initialCopies->release();
     if (m_initUploadsHeld.load(std::memory_order_relaxed)) {
       std::unique_lock<std::mutex> lock(m_initDataMutex, std::try_to_lock);
       if (lock && (!m_initDataContext
@@ -3253,7 +3280,7 @@ namespace dxup::d3d12 {
   // With dxup_create_stats.txt next to the DLL: the images made, by
   // description, once a second in the log (games that make and drop images
   // every frame).
-  static void noteCreateStats(const ImageDesc& desc) {
+  static void noteCreateStats(const ImageDesc& desc, const D3D12ImageRecycler& recycler) {
     static const bool enabled = dxupSiblingExists("dxup_create_stats.txt");
     if (!enabled)
       return;
@@ -3278,7 +3305,14 @@ namespace dxup::d3d12 {
     std::string line;
     for (size_t i = 0; i < sorted.size() && i < 6; i++)
       line += " | " + std::to_string(sorted[i].first) + "x " + sorted[i].second;
-    logMessage(LogLevel::Warn, "create stats: %u images in %.1f s%s", total, double(now - last) / 1000.0, line.c_str());
+    static uint64_t asked = 0, hits = 0, evicted = 0;
+    logMessage(LogLevel::Warn, "create stats: %u images in %.1f s; targets %llu, reused %llu, dropped %llu, waiting %llu MB%s", total,
+      double(now - last) / 1000.0, static_cast<unsigned long long>(recycler.asked() - asked),
+      static_cast<unsigned long long>(recycler.hits() - hits), static_cast<unsigned long long>(recycler.evicted() - evicted),
+      static_cast<unsigned long long>(recycler.bytes() >> 20), line.c_str());
+    asked = recycler.asked();
+    hits = recycler.hits();
+    evicted = recycler.evicted();
     counts.clear();
     total = 0;
     last = now;
@@ -3286,7 +3320,7 @@ namespace dxup::d3d12 {
 
   Rc<IBackendImage> D3D12BackendDevice::createImage(const ImageDesc& desc) {
     HitchScope hitch("createImage", uint64_t(desc.width) * desc.height);
-    noteCreateStats(desc);
+    noteCreateStats(desc, *m_imageRecycler);
 #ifdef _WIN32
     D3D12_HEAP_PROPERTIES heapProps = {};
     heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3469,9 +3503,9 @@ namespace dxup::d3d12 {
     const bool recyclable = !(desc.miscFlags & (kResourceMiscTiled | kSharedMiscRecycle)) && !shared
       && (resourceDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
       && !m_gpuSyncValidationEnabled;
-    D3D12_RESOURCE_STATES recycledState = initialState;
+    D3D12ImageRecycler::States recycledStates;
     bool recycled = false;
-    if (recyclable && m_imageRecycler->take(resourceDesc, resource, recycledState, lazyTiles)) {
+    if (recyclable && m_imageRecycler->take(resourceDesc, resource, recycledStates, lazyTiles)) {
       hr = S_OK;
       recycled = true;
     } else if (desc.miscFlags & kResourceMiscTiled) {
@@ -3516,10 +3550,12 @@ namespace dxup::d3d12 {
       std::move(resource),
       desc,
       (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0);
-    image->setCurrentState(recycled ? recycledState : initialState);
+    image->setCurrentState(recycled ? recycledStates.all : initialState);
+    for (uint32_t i = 0; i < recycledStates.each.size() && i < image->getSubresourceCount(); i++)
+      image->setSubresourceState(i, recycledStates.each[i]);
     image->m_lazyTiles.store(lazyTiles, std::memory_order_release);
     if (recyclable)
-      image->setRecycler(m_imageRecycler, resourceDesc);
+      image->setRecycler(m_imageRecycler, resourceDesc, recycledStates.rounds);
     if (shared)
       image->setSharedSync(std::make_shared<D3D12SharedSync>());
 
@@ -5945,6 +5981,10 @@ namespace dxup::d3d12 {
   }
 
   void D3D12BackendDevice::submitInitialData() {
+#ifdef _WIN32
+    if (m_initialCopies)
+      m_initialCopies->submit();
+#endif
     if (!m_initDataPending.load(std::memory_order_acquire))
       return;
     std::lock_guard<std::mutex> lock(m_initDataMutex);
@@ -6072,6 +6112,44 @@ namespace dxup::d3d12 {
     }
   }
 
+  bool D3D12BackendDevice::fillsOnCopyQueue(D3D12BackendImage* image) const {
+    if (image->fill() == D3D12BackendImage::Fill::Unknown) {
+      uint64_t total = 0;
+      if (m_initialCopies && !image->isStaging() && image->getResource() && image->getPlaneCount() == 1
+       && !image->getSharedSync() && !image->isLazyUncommitted() && !image->isRetargetable()
+       && !(image->getDesc().miscFlags & kResourceMiscTiled)
+       && image->hasUniformState() && image->getCurrentState() == D3D12_RESOURCE_STATE_COMMON) {
+        const D3D12_RESOURCE_DESC desc = image->getTextureDesc();
+        if (desc.Flags == D3D12_RESOURCE_FLAG_NONE && desc.SampleDesc.Count == 1)
+          m_device->GetCopyableFootprints(&desc, 0, image->getSubresourceCount(), 0, nullptr, nullptr, nullptr, &total);
+      }
+      image->setFill(total >= kCopyQueueBytes && total != UINT64_MAX
+        ? D3D12BackendImage::Fill::OnCopyQueue : D3D12BackendImage::Fill::OnFrames);
+    }
+    return image->fill() == D3D12BackendImage::Fill::OnCopyQueue;
+  }
+
+  void D3D12BackendDevice::noteLoadedImage(D3D12BackendImage* image) {
+    if (!image->isPlainTexture())
+      return;
+    std::lock_guard<std::mutex> lock(m_loadedImagesMutex);
+    // (No frames, only loading: the oldest are dropped, each then changes
+    // its state at its first use.)
+    if (m_loadedImages.size() >= 4096)
+      m_loadedImages.clear();
+    m_loadedImages.push_back(image->weak_from_this());
+    m_anyLoadedImages.store(true, std::memory_order_release);
+  }
+
+  void D3D12BackendDevice::takeLoadedImages(std::vector<std::weak_ptr<D3D12BackendImage>>& images) {
+    if (!m_anyLoadedImages.load(std::memory_order_acquire))
+      return;
+    std::lock_guard<std::mutex> lock(m_loadedImagesMutex);
+    images.insert(images.end(), m_loadedImages.begin(), m_loadedImages.end());
+    m_loadedImages.clear();
+    m_anyLoadedImages.store(false, std::memory_order_relaxed);
+  }
+
   bool D3D12BackendDevice::uploadInitialImage(IBackendImage* target, const InitialSubresource* data, uint32_t count) {
     auto* image = static_cast<D3D12BackendImage*>(target);
     if (!image || !data || !count || image->isStaging() || !image->getResource() || image->getPlaneCount() != 1
@@ -6091,10 +6169,30 @@ namespace dxup::d3d12 {
         return false;
     }
 
+    // Plain textures no frame waits for go over the copy queue; small ones
+    // are likely drawn at once and cost the frames next to nothing.
+    const bool copyQueue = m_initialCopies && total >= kCopyQueueBytes && desc.Flags == D3D12_RESOURCE_FLAG_NONE
+      && !image->getSharedSync() && !image->isLazyUncommitted() && !image->isRetargetable()
+      && image->hasUniformState() && image->getCurrentState() == D3D12_RESOURCE_STATE_COMMON;
+
     std::vector<D3D12BackendContext::InitialImageCopy> copies;
     copies.reserve(count);
     uint64_t copied = 0;
     auto record = [&] {
+      if (copyQueue) {
+        std::vector<D3D12InitialCopyQueue::Copy> list;
+        list.reserve(copies.size());
+        for (auto& copy : copies) {
+          ID3D12Resource* source = static_cast<D3D12BackendBuffer*>(copy.upload.get())->getResource();
+          list.push_back({ std::move(copy.upload), source, copy.subresource, copy.footprint, nullptr });
+        }
+        const uint64_t value = m_initialCopies->record(image->getResource(), list.data(), list.size(), copied);
+        copies.clear();
+        copied = 0;
+        if (value)
+          image->setCopyFence(value);
+        return value != 0;
+      }
       std::lock_guard<std::mutex> lock(m_initDataMutex);
       if (!m_initDataContext)
         m_initDataContext = createCopyContext();
@@ -6114,7 +6212,10 @@ namespace dxup::d3d12 {
       while (last + 1 < count && endOf(last + 1) - start <= kInitialUploadChunk / 2)
         last++;
       const uint64_t bytes = endOf(last) - start;
-      waitForInitialUploads(bytes);
+      if (copyQueue)
+        m_initialCopies->waitForRoom(bytes, kInitialUploadsInFlight);
+      else
+        waitForInitialUploads(bytes);
       InitialUpload upload;
       if (!allocateInitialUpload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, upload))
         return false;
@@ -6140,6 +6241,7 @@ namespace dxup::d3d12 {
       if ((first == count || copied >= kInitialUploadsPerRecord) && !record())
         return false;
     }
+    noteLoadedImage(image);
     return true;
   }
 
@@ -6156,6 +6258,29 @@ namespace dxup::d3d12 {
     // Small ones are recorded as fast as copied.
     if (size < 65536 || buffer->getDesc().usage == ResourceUsage::Dynamic || buffer->getDesc().usage == ResourceUsage::Staging)
       return false;
+    // Large ones of a resource of their own: over the copy queue, as
+    // textures.
+    if (m_initialCopies && size >= kCopyQueueBytes && !buffer->hasFixedState() && !buffer->hasSharedState()
+     && !buffer->isSuballocated() && !buffer->getSharedSync() && buffer->getResource()
+     && buffer->getCurrentState() == D3D12_RESOURCE_STATE_COMMON) {
+      for (uint64_t done = 0; done < size;) {
+        const uint64_t bytes = (std::min)(size - done, kInitialUploadChunk / 2);
+        m_initialCopies->waitForRoom(bytes, kInitialUploadsInFlight);
+        InitialUpload upload;
+        if (!allocateInitialUpload(bytes, 256, upload))
+          return false;
+        std::memcpy(upload.data, static_cast<const uint8_t*>(data) + done, size_t(bytes));
+        ID3D12Resource* source = static_cast<D3D12BackendBuffer*>(upload.buffer.get())->getResource();
+        const D3D12InitialCopyQueue::BufferCopy copy = { std::move(upload.buffer), source, upload.offset,
+          buffer->getOffset() + done, bytes };
+        const uint64_t value = m_initialCopies->record(buffer->getResource(), &copy, 1, bytes);
+        if (!value)
+          return false;
+        buffer->setCopyFence(value);
+        done += bytes;
+      }
+      return true;
+    }
     std::vector<D3D12BackendContext::InitialBufferCopy> copies;
     uint64_t copied = 0;
     for (uint64_t done = 0; done < size;) {
