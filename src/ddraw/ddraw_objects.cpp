@@ -4,6 +4,7 @@
 #include "../util/com_ptr.h"
 #include "../util/util_gpu_spoof.h"
 #include "../util/util_types.h"
+#include "../util/util_vblank.h"
 
 #include <dxgi.h>
 #include <float.h>
@@ -315,11 +316,7 @@ namespace dxup::ddraw {
 
   Surface::~Surface() {
     stopPresentTimer();
-    if (m_dc) {
-      SelectObject(m_dc, m_oldBitmap);
-      DeleteDC(m_dc);
-      DeleteObject(m_bitmap);
-    }
+    legacy::GdiCanvas::give(std::move(m_canvas));
     for (Surface* child : m_attached)
       delete child;
     for (Surface* attached : m_attachedRefs)
@@ -687,64 +684,34 @@ namespace dxup::ddraw {
 
   HRESULT Surface::GetDC(HDC* dc) {
     if (!dc || !m_texture) return DDERR_INVALIDPARAMS;
-    if (m_dc) return DDERR_DCALREADYCREATED;
-    const uint32_t w = m_texture->width(m_subresource), h = m_texture->height(m_subresource);
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = LONG(w);
-    info.bmiHeader.biHeight = -LONG(h);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    m_bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &m_dcBits, nullptr, 0);
-    if (!m_bitmap) return DDERR_GENERIC;
-    m_dc = CreateCompatibleDC(nullptr);
-    m_oldBitmap = SelectObject(m_dc, m_bitmap);
+    if (m_canvas) return DDERR_DCALREADYCREATED;
+    m_canvas = legacy::GdiCanvas::take(m_texture->width(m_subresource), m_texture->height(m_subresource));
+    if (!m_canvas) return DDERR_GENERIC;
     void* data = nullptr;
     uint32_t pitch = 0;
     if (m_texture->lock(m_subresource, nullptr, true, &data, &pitch)) {
-      for (uint32_t y = 0; y < h; y++)
-        legacy::rowToArgb(m_texture->desc().format, static_cast<const uint8_t*>(data) + size_t(y) * pitch, w, nullptr,
-                          static_cast<uint32_t*>(m_dcBits) + size_t(y) * w);
+      m_canvas->fill(m_texture->desc().format, data, pitch);
       m_texture->unlock(m_subresource);
+    } else {
+      m_canvas->fill(m_texture->desc().format, nullptr, 0);
     }
-    m_dcOriginal.assign(static_cast<const uint32_t*>(m_dcBits), static_cast<const uint32_t*>(m_dcBits) + size_t(w) * h);
-    *dc = m_dc;
+    *dc = m_canvas->dc();
     return DD_OK;
   }
 
   HRESULT Surface::ReleaseDC(HDC dc) {
-    if (!m_dc || dc != m_dc) return DDERR_INVALIDPARAMS;
-    GdiFlush();
-    const uint32_t w = m_texture->width(m_subresource), h = m_texture->height(m_subresource);
-    // Only the pixels GDI drew go back, as GDI left them (alpha 0, as on
-    // Windows, where the DC draws into the surface): the others keep their
-    // texels, alpha included.
-    const auto* bits = static_cast<const uint32_t*>(m_dcBits);
-    bool changed = false;
-    for (size_t i = 0; i < m_dcOriginal.size() && !changed; i++)
-      changed = bits[i] != m_dcOriginal[i];
-    void* data = nullptr;
-    uint32_t pitch = 0;
-    if (changed && m_texture->lock(m_subresource, nullptr, false, &data, &pitch)) {
-      const Format format = m_texture->desc().format;
-      const uint32_t bpp = legacy::formatInfo(format).bytesPerBlock;
-      for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++) {
-          const size_t i = size_t(y) * w + x;
-          if (bits[i] != m_dcOriginal[i])
-            legacy::fromArgb(format, bits[i], static_cast<uint8_t*>(data) + size_t(y) * pitch + size_t(x) * bpp);
-        }
-      m_texture->unlock(m_subresource);
+    if (!m_canvas || dc != m_canvas->dc()) return DDERR_INVALIDPARAMS;
+    RECT box;
+    if (m_canvas->changed(box)) {
+      const legacy::Rect rect = { box.left, box.top, box.right, box.bottom };
+      void* data = nullptr;
+      uint32_t pitch = 0;
+      if (m_texture->lock(m_subresource, &rect, false, &data, &pitch)) {
+        m_canvas->store(m_texture->desc().format, box, data, pitch);
+        m_texture->unlock(m_subresource);
+      }
     }
-    m_dcOriginal.clear();
-    m_dcOriginal.shrink_to_fit();
-    SelectObject(m_dc, m_oldBitmap);
-    DeleteDC(m_dc);
-    DeleteObject(m_bitmap);
-    m_dc = nullptr;
-    m_bitmap = nullptr;
-    m_dcBits = nullptr;
+    legacy::GdiCanvas::give(std::move(m_canvas));
     if (isPrimary() && m_dd->fullscreen())
       presentTo(nullptr, this, nullptr, 0);
     return DD_OK;
@@ -756,7 +723,7 @@ namespace dxup::ddraw {
     return m_dd->window();
   }
 
-  legacy::Texture* Surface::gpuSource(Surface* source, uint32_t& subresource) {
+  legacy::Texture* Surface::gpuSource(Surface* source, uint32_t& subresource, const legacy::Rect* part, int key) {
     legacy::Texture* texture = source->m_texture.get();
     subresource = source->m_subresource;
     if (!texture)
@@ -780,28 +747,49 @@ namespace dxup::ddraw {
         return nullptr;
       }
     }
-    void* from = nullptr;
-    void* to = nullptr;
-    uint32_t fromPitch = 0, toPitch = 0;
-    if (!texture->lock(subresource, nullptr, true, &from, &fromPitch))
-      return nullptr;
-    if (!m_gpuStage->lock(0, nullptr, false, &to, &toPitch, true)) {
-      texture->unlock(subresource);
-      return nullptr;
-    }
-    const size_t rowBytes = legacy::legacyPitch(format, width);
-    const uint32_t rows = legacy::legacyRows(format, height);
-    for (uint32_t row = 0; row < rows; row++)
-      std::memcpy(static_cast<uint8_t*>(to) + size_t(row) * toPitch, static_cast<const uint8_t*>(from) + size_t(row) * fromPitch,
-        rowBytes);
-    m_gpuStage->unlock(0);
-    texture->unlock(subresource);
     if (format == legacy::FormatP8) {
       // The source's palette, else the primary's (the screen's colours).
       const Palette* palette = source->m_palette ? source->m_palette : m_palette;
-      static const uint32_t black[256] = {};
-      m_gpuStage->setPalette(palette ? palette->argb() : black);
+      uint32_t entries[256] = {};
+      if (palette)
+        std::memcpy(entries, palette->argb(), sizeof(entries));
+      if (key >= 0 && key < 256) {
+        // The key is an index, and the blit compares colors: one no other
+        // entry has.
+        uint32_t unique = 0xfffe01feu;
+        while (std::find(entries, entries + 256, unique) != entries + 256)
+          unique++;
+        entries[key] = unique;
+      }
+      m_gpuStage->setNextPalette(entries);
     }
+    // The part read, a texel more around it for a filter: games in a window
+    // bring many small changes of a large surface there.
+    legacy::Rect rect = { 0, 0, int32_t(width), int32_t(height) };
+    if (part && !legacy::formatInfo(format).block)
+      rect = { (std::max)(0, part->left - 1), (std::max)(0, part->top - 1), (std::min)(rect.right, part->right + 1),
+               (std::min)(rect.bottom, part->bottom + 1) };
+    if (rect.left >= rect.right || rect.top >= rect.bottom)
+      return nullptr;
+    void* from = nullptr;
+    void* to = nullptr;
+    uint32_t fromPitch = 0, toPitch = 0;
+    if (!texture->lock(subresource, &rect, true, &from, &fromPitch))
+      return nullptr;
+    const uint32_t rows = legacy::legacyRows(format, uint32_t(rect.bottom - rect.top));
+    const legacy::Box box = { uint32_t(rect.left), uint32_t(rect.top), 0, uint32_t(rect.right), uint32_t(rect.bottom), 1 };
+    if (!m_gpuStage->update(0, box, from, fromPitch, fromPitch * rows)) {
+      if (!m_gpuStage->lock(0, &rect, false, &to, &toPitch, true)) {
+        texture->unlock(subresource);
+        return nullptr;
+      }
+      const size_t rowBytes = legacy::legacyPitch(format, uint32_t(rect.right - rect.left));
+      for (uint32_t row = 0; row < rows; row++)
+        std::memcpy(static_cast<uint8_t*>(to) + size_t(row) * toPitch, static_cast<const uint8_t*>(from) + size_t(row) * fromPitch,
+          rowBytes);
+      m_gpuStage->unlock(0);
+    }
+    texture->unlock(subresource);
     subresource = 0;
     return m_gpuStage.get();
   }
@@ -914,7 +902,9 @@ namespace dxup::ddraw {
       device->fillArgb(m_composed.get(), 0, &target, fillArgb);
     } else {
       uint32_t subresource = 0;
-      legacy::Texture* texture = gpuSource(source, subresource);
+      const bool indexed = source->m_texture && source->m_texture->desc().format == legacy::FormatP8;
+      legacy::Texture* texture = gpuSource(source, subresource, reinterpret_cast<const legacy::Rect*>(srcRect),
+                                           colorKey && indexed ? int(key & 0xff) : -1);
       if (!texture)
         return DDERR_OUTOFVIDEOMEMORY;
       const legacy::Rect from = srcRect ? *reinterpret_cast<const legacy::Rect*>(srcRect)
@@ -1121,8 +1111,15 @@ namespace dxup::ddraw {
     return DD_OK;
   }
 
+  HRESULT Surface::SetLOD(DWORD lod) {
+    if (!managedTexture() || lod >= m_texture->desc().levels) return DDERR_INVALIDPARAMS;
+    m_lod = lod;
+    m_texture->setLod(lod);
+    return DD_OK;
+  }
+
   HRESULT Surface::GetLOD(LPDWORD lod) {
-    if (!lod) return DDERR_INVALIDPARAMS;
+    if (!lod || !managedTexture()) return DDERR_INVALIDPARAMS;
     *lod = m_lod;
     return DD_OK;
   }
@@ -1532,8 +1529,10 @@ namespace dxup::ddraw {
       case 51: case 138: case 144:
         return D3D_OK;
       default:
-        if (s >= 128 && s <= 135)  // WRAP0-7
+        if (s >= 128 && s <= 135) {   // WRAP0 to 7
+          m_device->setRenderState(s, value);
           return D3D_OK;
+        }
         {
           char text[64];
           snprintf(text, sizeof(text), "D3D7 render state %u", s);
@@ -2225,6 +2224,48 @@ namespace dxup::ddraw {
     const ULONG ref = --m_ref;
     if (!ref) delete this;
     return ref;
+  }
+
+  HRESULT DirectDraw::GetScanLine(LPDWORD line) {
+    if (!line) return DDERR_INVALIDPARAMS;
+    bool blank = true;
+    uint32_t at = 0;
+    if (!vblank::scanLine(m_window, blank, at) || blank) {
+      *line = 0;
+      return DDERR_VERTICALBLANKINPROGRESS;
+    }
+    *line = at;
+    return DD_OK;
+  }
+
+  HRESULT DirectDraw::GetVerticalBlankStatus(LPBOOL status) {
+    if (!status) return DDERR_INVALIDPARAMS;
+    bool blank = true;
+    uint32_t line = 0;
+    vblank::scanLine(m_window, blank, line);
+    *status = blank;
+    return DD_OK;
+  }
+
+  // Games time their frames with it. As Windows': the wait for the begin of
+  // a vertical blank returns at once within one.
+  HRESULT DirectDraw::WaitForVerticalBlank(DWORD flags, HANDLE) {
+    if (flags != DDWAITVB_BLOCKBEGIN && flags != DDWAITVB_BLOCKEND)
+      return flags == DDWAITVB_BLOCKBEGINEVENT ? DDERR_UNSUPPORTED : DDERR_INVALIDPARAMS;
+    bool blank = false;
+    uint32_t line = 0;
+    const bool known = vblank::scanLine(m_window, blank, line);
+    if (!blank && !vblank::wait(m_window))
+      return DD_OK;   // (no display to wait for)
+    // The blank takes a few tenths of a millisecond: no sleep is as short.
+    bool within = blank;
+    for (int i = 0; known && flags == DDWAITVB_BLOCKEND && i < 100000; i++) {
+      if (!vblank::scanLine(m_window, blank, line) || (within && !blank))
+        break;
+      within = within || blank;
+      YieldProcessor();
+    }
+    return DD_OK;
   }
 
   legacy::Device* DirectDraw::legacyDevice() {

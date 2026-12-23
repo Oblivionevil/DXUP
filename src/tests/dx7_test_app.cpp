@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -819,6 +820,139 @@ namespace {
     return true;
   }
 
+  // Flat shading: a triangle has its first vertex's color, one of a fan its
+  // second's.
+  bool flatShading(Context& c, std::string& error) {
+    c.device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000, 1.0f, 0);
+    c.device->SetTexture(0, nullptr);
+    c.device->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+    c.device->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+    c.device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    c.device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    c.device->SetRenderState(D3DRENDERSTATE_SHADEMODE, D3DSHADE_FLAT);
+    const DWORD colors[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00 };
+    TLVertex strip[4], fan[4];
+    quad(strip, 0.0f, 0.0f, 20.0f, 20.0f, 0);
+    quad(fan, 30.0f, 0.0f, 50.0f, 20.0f, 0);
+    std::swap(fan[2], fan[3]);   // around the quad
+    for (int i = 0; i < 4; i++) {
+      strip[i].diffuse = colors[i];
+      fan[i].diffuse = colors[i];
+    }
+    c.device->BeginScene();
+    c.device->DrawPrimitive(D3DPT_TRIANGLESTRIP, kTLFvf, strip, 4, 0);
+    c.device->DrawPrimitive(D3DPT_TRIANGLEFAN, kTLFvf, fan, 4, 0);
+    c.device->EndScene();
+    c.device->SetRenderState(D3DRENDERSTATE_SHADEMODE, D3DSHADE_GOURAUD);
+    return expectPixel(c, 4, 4, 0xff0000, "strip, first triangle", error)
+        && expectPixel(c, 16, 16, 0x00ff00, "strip, second triangle", error)
+        && expectPixel(c, 44, 4, 0x00ff00, "fan, first triangle", error)
+        && expectPixel(c, 34, 16, 0x0000ff, "fan, second triangle", error);
+  }
+
+  // The calls games time their frames with: the end of a vertical blank
+  // comes once a refresh, and both states and the lines between are seen.
+  bool verticalBlank(Context& c, std::string& error) {
+    LARGE_INTEGER frequency, start, end;
+    QueryPerformanceFrequency(&frequency);
+    DWORD hz = 0;
+    c.dd->GetMonitorFrequency(&hz);
+    if (hz < 20 || hz > 1000)
+      hz = 60;
+    c.dd->WaitForVerticalBlank(DDWAITVB_BLOCKEND, nullptr);
+    QueryPerformanceCounter(&start);
+    for (int i = 0; i < 12; i++) {
+      const HRESULT hr = c.dd->WaitForVerticalBlank(DDWAITVB_BLOCKEND, nullptr);
+      if (FAILED(hr)) { error = format("WaitForVerticalBlank 0x%08lx", hr); return false; }
+    }
+    QueryPerformanceCounter(&end);
+    const double refreshes = double(end.QuadPart - start.QuadPart) / double(frequency.QuadPart) * hz;
+    // (More when the test waits for a processor.)
+    if (refreshes < 10.0) { error = format("12 waits took %.1f refreshes", refreshes); return false; }
+    bool inside = false, outside = false;
+    DWORD lines = 0;
+    for (int i = 0; i < 2000000 && !(inside && outside && lines > 100); i++) {
+      BOOL blank = FALSE;
+      DWORD line = 77;
+      if (FAILED(c.dd->GetVerticalBlankStatus(&blank))) { error = "GetVerticalBlankStatus"; return false; }
+      (blank ? inside : outside) = true;
+      const HRESULT hr = c.dd->GetScanLine(&line);
+      if (hr == DD_OK)
+        lines = (std::max)(lines, line);
+      else if (hr != DDERR_VERTICALBLANKINPROGRESS || line) { error = format("GetScanLine 0x%08lx, line %lu", hr, line); return false; }
+    }
+    if (!inside || !outside || lines <= 100) { error = format("within %d, outside %d, lines to %lu", inside, outside, lines); return false; }
+    const HRESULT event = c.dd->WaitForVerticalBlank(DDWAITVB_BLOCKBEGINEVENT, nullptr);
+    if (event != DDERR_UNSUPPORTED) { error = format("the event wait 0x%08lx", event); return false; }
+    return true;
+  }
+
+  // IDirectDrawSurface7::SetLOD: the most detailed level a managed texture
+  // is drawn with, others refuse it.
+  bool textureLod(Context& c, std::string& error) {
+    const DWORD colors[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00 };
+    c.device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000, 1.0f, 0);
+    c.device->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+    c.device->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+    c.device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    c.device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    c.device->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
+    for (const bool managed : { true, false }) {
+      DDSURFACEDESC2 desc = {};
+      desc.dwSize = sizeof(desc);
+      desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_MIPMAPCOUNT;
+      desc.dwWidth = desc.dwHeight = 8;
+      desc.dwMipMapCount = 4;
+      desc.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX | (managed ? 0u : DDSCAPS_VIDEOMEMORY);
+      desc.ddsCaps.dwCaps2 = managed ? DDSCAPS2_TEXTUREMANAGE : 0u;
+      desc.ddpfPixelFormat = rgbFormat(32, 0xff0000, 0xff00, 0xff, 0xff000000);
+      Com<IDirectDrawSurface7> texture;
+      if (FAILED(c.dd->CreateSurface(&desc, texture.put(), nullptr))) { error = "mipmap"; return false; }
+      IDirectDrawSurface7* level = texture.get();
+      level->AddRef();
+      for (DWORD i = 0; level; i++) {
+        DDSURFACEDESC2 locked = {};
+        locked.dwSize = sizeof(locked);
+        if (FAILED(level->Lock(nullptr, &locked, DDLOCK_WAIT, nullptr))) { error = "Lock"; level->Release(); return false; }
+        for (DWORD y = 0; y < 8u >> i; y++)
+          for (DWORD x = 0; x < 8u >> i; x++)
+            reinterpret_cast<DWORD*>(static_cast<BYTE*>(locked.lpSurface) + y * locked.lPitch)[x] = colors[i];
+        level->Unlock(nullptr);
+        DDSCAPS2 caps = {};
+        caps.dwCaps = DDSCAPS_MIPMAP;
+        IDirectDrawSurface7* next = nullptr;
+        level->GetAttachedSurface(&caps, &next);
+        level->Release();
+        level = next;
+      }
+      c.device->SetTexture(0, texture.get());
+      const DWORD lods[4] = { 0, 2, 9, 0 };
+      const DWORD managedColors[4] = { 0xff0000, 0x0000ff, 0x0000ff, 0xff0000 };   // (9 is refused)
+      for (int i = 0; i < 4; i++) {
+        const HRESULT hr = texture->SetLOD(lods[i]);
+        DWORD lod = 77;
+        const HRESULT got = texture->GetLOD(&lod);
+        if (std::getenv("DXUP_TEST_PRINT"))
+          std::printf("managed %d SetLOD(%lu) 0x%08lx, GetLOD 0x%08lx %lu\n", managed, lods[i], hr, got, lod);
+        const float x = float(i * 12), y = managed ? 0.0f : 20.0f;
+        TLVertex v[4];
+        quad(v, x, y, x + 8.0f, y + 8.0f, 0xffffffff);
+        c.device->BeginScene();
+        c.device->DrawPrimitive(D3DPT_TRIANGLESTRIP, kTLFvf, v, 4, 0);
+        c.device->EndScene();
+        if (!expectPixel(c, int(x) + 4, int(y) + 4, managed ? managedColors[i] : colors[0] & 0xffffff,
+              managed ? "managed texture" : "video memory texture", error)) {
+          error += format(" after SetLOD(%lu)", lods[i]);
+          c.device->SetTexture(0, nullptr);
+          return false;
+        }
+      }
+      c.device->SetTexture(0, nullptr);
+    }
+    c.device->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTFP_NONE);
+    return true;
+  }
+
   // GetDC of surfaces with alpha: what GDI draws gets alpha 0 (the DC
   // draws into the surface), untouched texels keep theirs.
   bool getDcAlpha(Context& c, std::string& error) {
@@ -859,6 +993,118 @@ namespace {
       if (drawn != k.drawn || kept != k.texel) {
         error = format("%lu bits: drawn 0x%08lx, untouched 0x%08lx", k.bits, drawn, kept);
         return false;
+      }
+    }
+    return true;
+  }
+
+  // What 2D games do with surfaces, against a model of it: blits between
+  // video, target and system memory and within one surface (scrolling, also
+  // with overlap), with a color key, fills, locks of a part, GDI, and
+  // writes through the pointer of a lock long over. (Windows' DirectDraw
+  // on Windows 11 loses some of it unless each step is looked at.)
+  bool runningOnDxup();
+  bool surfaceCopies(Context& c, std::string& error) {
+    if (!runningOnDxup())
+      return true;
+    constexpr int kSize = 96;
+    const DWORD kCaps[4] = { DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY,
+                             DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY };
+    const char* const kNames[4] = { "video", "target", "system", "system 2" };
+    for (const DWORD bits : { DWORD(32), DWORD(16) }) {
+      const DWORD bytes = bits / 8, mask = bits == 32 ? 0xffffffu : 0xffffu, key = 0x0155;
+      Com<IDirectDrawSurface7> surfaces[4];
+      std::vector<DWORD> model[4];
+      uint8_t* memory[4] = {};
+      LONG pitches[4] = {};
+      auto access = [&](int s, bool write) {
+        DDSURFACEDESC2 l = {};
+        l.dwSize = sizeof(l);
+        if (FAILED(surfaces[s]->Lock(nullptr, &l, DDLOCK_WAIT | (write ? 0 : DDLOCK_READONLY), nullptr)))
+          return false;
+        memory[s] = static_cast<uint8_t*>(l.lpSurface);
+        pitches[s] = l.lPitch;
+        for (int y = 0; y < kSize; y++)
+          for (int x = 0; x < kSize; x++) {
+            uint8_t* texel = memory[s] + y * l.lPitch + x * int(bytes);
+            DWORD& m = model[s][size_t(y) * kSize + x];
+            if (write) {
+              std::memcpy(texel, &m, bytes);
+              continue;
+            }
+            DWORD v = 0;
+            std::memcpy(&v, texel, bytes);
+            if ((v & mask) != m && error.empty())
+              error = format("%s, %lu bits, at %d,%d: 0x%06lx instead of 0x%06lx", kNames[s], bits, x, y, v & mask, m);
+          }
+        surfaces[s]->Unlock(nullptr);
+        return true;
+      };
+      uint32_t random = 12345;
+      auto next = [&](int below) { random = random * 1664525u + 1013904223u; return int((random >> 12) % uint32_t(below)); };
+      for (int s = 0; s < 4; s++) {
+        DDSURFACEDESC2 desc = {};
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+        desc.dwWidth = desc.dwHeight = kSize;
+        desc.ddsCaps.dwCaps = kCaps[s];
+        desc.ddpfPixelFormat = bits == 32 ? rgbFormat(32, 0xff0000, 0xff00, 0xff, 0) : rgbFormat(16, 0xf800, 0x7e0, 0x1f, 0);
+        if (FAILED(c.dd->CreateSurface(&desc, surfaces[s].put(), nullptr))) { error = "surface"; return false; }
+        for (int i = 0; i < kSize * kSize; i++)
+          model[s].push_back(next(4) ? DWORD(i * 7919 + s * 104729) & mask : key);
+        DDCOLORKEY ck = { key, key };
+        surfaces[s]->SetColorKey(DDCKEY_SRCBLT, &ck);
+        if (!access(s, true)) { error = "Lock"; return false; }
+      }
+      for (int step = 1; step <= 400; step++) {
+        const int to = next(4), from = next(3) ? next(4) : to, w = 1 + next(kSize), h = 1 + next(kSize);
+        const int dx = next(kSize - w + 1), dy = next(kSize - h + 1), sx = next(kSize - w + 1), sy = next(kSize - h + 1);
+        RECT dr = { dx, dy, dx + w, dy + h }, sr = { sx, sy, sx + w, sy + h };
+        const int kind = next(12);
+        HRESULT hr = DD_OK;
+        if (kind < 8) {
+          // (AMD's driver leaves out no key of 16-bit video memory.)
+          const bool keyed = next(2) && (bits == 32 || kCaps[from] & DDSCAPS_SYSTEMMEMORY) && (bits == 32 || kCaps[to] & DDSCAPS_SYSTEMMEMORY);
+          hr = surfaces[to]->Blt(&dr, surfaces[from].get(), &sr, DDBLT_WAIT | (keyed ? DDBLT_KEYSRC : 0), nullptr);
+          const std::vector<DWORD> source = model[from];
+          for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+              const DWORD v = source[size_t(sy + y) * kSize + sx + x];
+              if (!keyed || v != key)
+                model[to][size_t(dy + y) * kSize + dx + x] = v;
+            }
+        } else if (kind < 10) {
+          DDBLTFX fx = {};
+          fx.dwSize = sizeof(fx);
+          fx.dwFillColor = DWORD(step * 40503) & mask;
+          hr = surfaces[to]->Blt(&dr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+          for (int y = dr.top; y < dr.bottom; y++)
+            for (int x = dr.left; x < dr.right; x++) model[to][size_t(y) * kSize + x] = fx.dwFillColor;
+        } else if (kind == 10) {
+          HDC dc = nullptr;
+          hr = surfaces[to]->GetDC(&dc);
+          if (SUCCEEDED(hr)) {
+            const HBRUSH brush = CreateSolidBrush(RGB(255, 0, 0));
+            FillRect(dc, &dr, brush);
+            DeleteObject(brush);
+            hr = surfaces[to]->ReleaseDC(dc);
+          }
+          for (int y = dr.top; y < dr.bottom; y++)
+            for (int x = dr.left; x < dr.right; x++) model[to][size_t(y) * kSize + x] = bits == 32 ? 0xff0000u : 0xf800u;
+        } else if (kCaps[to] & DDSCAPS_SYSTEMMEMORY) {
+          // The memory stays the surface's after the unlock.
+          for (int x = dr.left; x < dr.right; x++) {
+            DWORD& m = model[to][size_t(dy) * kSize + x];
+            m = DWORD(step * 7 + x * 65537) & mask;
+            std::memcpy(memory[to] + dy * pitches[to] + x * int(bytes), &m, bytes);
+          }
+        }
+        if (FAILED(hr)) { error = format("step %d, kind %d: 0x%08lx", step, kind, hr); return false; }
+        if (step % 40 == 0) {
+          for (int s = 0; s < 4; s++)
+            if (!access(s, false)) { error = "Lock to read"; return false; }
+          if (!error.empty()) { error += format(" after step %d", step); return false; }
+        }
       }
     }
     return true;
@@ -1268,6 +1514,17 @@ static bool windowedPrimary(Context&, std::string& error) {
       const PALETTEENTRY blue = { 0, 0, 255, 0 };
       palette->SetEntries(0, 7, 1, const_cast<PALETTEENTRY*>(&blue));
       if (SUCCEEDED(hr)) hr = primary->Blt(&b, indexed.get(), nullptr, DDBLT_WAIT, nullptr);
+      // Indexed with a color key: index 7 is left out, black is not. (The
+      // white it goes onto shows around.)
+      RECT c0 = screen(100, 20, 132, 52), c1 = screen(108, 28, 124, 44);
+      fx.dwFillColor = 0x00ffffff;
+      if (SUCCEEDED(hr)) hr = primary->Blt(&c0, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+      fx.dwFillColor = 0;
+      RECT half = { 0, 0, 8, 16 };
+      indexed->Blt(&half, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+      DDCOLORKEY index7 = { 7, 7 };
+      indexed->SetColorKey(DDCKEY_SRCBLT, &index7);
+      if (SUCCEEDED(hr)) hr = primary->Blt(&c1, indexed.get(), nullptr, DDBLT_WAIT | DDBLT_KEYSRC, nullptr);
       LARGE_INTEGER frequency, start, end;
       QueryPerformanceFrequency(&frequency);
       QueryPerformanceCounter(&start);
@@ -1304,7 +1561,7 @@ static bool windowedPrimary(Context&, std::string& error) {
       PrintWindow(window, memory, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */);
       GdiFlush();
       const auto at = [&](int x, int y) { return static_cast<const DWORD*>(bits)[y * client.right + x] & 0xffffff; };
-      const DWORD pixels[5] = { at(158, 128), at(198, 128), at(120, 100), at(151, 160), at(178, 160) };
+      const DWORD pixels[7] = { at(158, 128), at(198, 128), at(120, 100), at(151, 160), at(178, 160), at(112, 36), at(120, 36) };
       SelectObject(memory, old);
       DeleteObject(bitmap);
       DeleteDC(memory);
@@ -1312,10 +1569,10 @@ static bool windowedPrimary(Context&, std::string& error) {
       // 30 blits take 0.1 ms; waiting for the display each would take 30
       // refreshes. A thread that lost the CPU once may take 12 at 240 Hz.
       ok = SUCCEEDED(hr) && hue(pixels[0], 0xff00ff) && hue(pixels[1], 0x0000ff) && hue(pixels[2], 0) && hue(pixels[3], 0xff00ff)
-        && hue(pixels[4], 0xff00ff) && elapsed < 20.0 * period;
+        && hue(pixels[4], 0xff00ff) && hue(pixels[5], 0) && hue(pixels[6], 0xffffff) && elapsed < 20.0 * period;
       if (!ok)
-        error = format("hr 0x%08lx, pixels 0x%06lx 0x%06lx 0x%06lx, dots 0x%06lx 0x%06lx, 30 blits took %.1f ms (refresh %.1f ms)",
-          hr, pixels[0], pixels[1], pixels[2], pixels[3], pixels[4], elapsed, period);
+        error = format("hr 0x%08lx, pixels 0x%06lx 0x%06lx 0x%06lx, dots 0x%06lx 0x%06lx, keyed 0x%06lx 0x%06lx, 30 blits took %.1f ms (refresh %.1f ms)",
+          hr, pixels[0], pixels[1], pixels[2], pixels[3], pixels[4], pixels[5], pixels[6], elapsed, period);
     }
   }
   DestroyWindow(window);
@@ -1402,7 +1659,11 @@ int main(int argc, char** argv) {
     { "state_block_types", stateBlockTypes },
     { "render_target_viewport", renderTargetViewport },
     { "dxt_mip_levels", dxtMipLevels },
+    { "flat_shading", flatShading },
+    { "texture_lod", textureLod },
+    { "vertical_blank", verticalBlank },
     { "getdc_alpha", getDcAlpha },
+    { "surface_copies", surfaceCopies },
     { "palette_entries", paletteEntries },
     { "windowed_primary", windowedPrimary },
   };

@@ -8,6 +8,7 @@
 #include <d3d.h>
 
 #include "../legacy/legacy_device.h"
+#include "../legacy/legacy_gdi.h"
 
 #include <atomic>
 #include <memory>
@@ -211,13 +212,17 @@ namespace dxup::ddraw {
     HRESULT STDMETHODCALLTYPE ChangeUniquenessValue() override { ++m_uniqueness; return DD_OK; }
     HRESULT STDMETHODCALLTYPE SetPriority(DWORD priority) override { m_priority = priority; return DD_OK; }
     HRESULT STDMETHODCALLTYPE GetPriority(LPDWORD priority) override;
-    HRESULT STDMETHODCALLTYPE SetLOD(DWORD lod) override { m_lod = lod; return DD_OK; }
+    HRESULT STDMETHODCALLTYPE SetLOD(DWORD lod) override;
     HRESULT STDMETHODCALLTYPE GetLOD(LPDWORD lod) override;
     // IDirectDrawGammaControl
     HRESULT STDMETHODCALLTYPE GetGammaRamp(DWORD flags, LPDDGAMMARAMP ramp) override;
     HRESULT STDMETHODCALLTYPE SetGammaRamp(DWORD flags, LPDDGAMMARAMP ramp) override;
 
     legacy::Texture* texture() const { return m_texture.get(); }
+    // The first level of a managed texture (SetLOD).
+    bool managedTexture() const {
+      return m_texture && !m_subresource && (m_desc.ddsCaps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE));
+    }
     uint32_t subresource() const { return m_subresource; }
     const DDSURFACEDESC2& desc() const { return m_desc; }
     bool isPrimary() const { return (m_desc.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) != 0; }
@@ -238,7 +243,9 @@ namespace dxup::ddraw {
     HRESULT presentTo(const RECT* screenRect, Surface* source, const RECT* sourceRect, DWORD syncInterval);
     // A surface's texture as the GPU samples it: application memory (and
     // the palette of P8 surfaces) goes through m_gpuStage. Null if none.
-    legacy::Texture* gpuSource(Surface* source, uint32_t& subresource);
+    // part: what is read of it (null: all). key: the palette index of an
+    // indexed surface's color key, or -1.
+    legacy::Texture* gpuSource(Surface* source, uint32_t& subresource, const legacy::Rect* part = nullptr, int key = -1);
     // The window a windowed primary shows in (its clipper's, else the
     // cooperative level's).
     HWND targetWindow() const;
@@ -268,12 +275,8 @@ namespace dxup::ddraw {
     bool m_hasSrcBltKey = false;
     DWORD m_priority = 0, m_lod = 0, m_uniqueness = 1;
     std::unordered_map<std::string, std::vector<uint8_t>> m_privateData;
-    // GetDC
-    HDC m_dc = nullptr;
-    HBITMAP m_bitmap = nullptr;
-    HGDIOBJ m_oldBitmap = nullptr;
-    void* m_dcBits = nullptr;
-    std::vector<uint32_t> m_dcOriginal;   // the DIB as GetDC filled it: ReleaseDC writes back what changed
+    // Between GetDC and ReleaseDC.
+    std::unique_ptr<legacy::GdiCanvas> m_canvas;
     DDGAMMARAMP m_gamma = {};
     // Pixels of other DirectDraws' surfaces blitted into this one.
     Surface* m_foreignStage = nullptr;
@@ -443,13 +446,13 @@ namespace dxup::ddraw {
     HRESULT STDMETHODCALLTYPE GetFourCCCodes(LPDWORD count, LPDWORD codes) override;
     HRESULT STDMETHODCALLTYPE GetGDISurface(LPDIRECTDRAWSURFACE7*) override { return DDERR_NOTFOUND; }
     HRESULT STDMETHODCALLTYPE GetMonitorFrequency(LPDWORD frequency) override;
-    HRESULT STDMETHODCALLTYPE GetScanLine(LPDWORD line) override { if (line) *line = 0; return DDERR_VERTICALBLANKINPROGRESS; }
-    HRESULT STDMETHODCALLTYPE GetVerticalBlankStatus(LPBOOL status) override { if (status) *status = TRUE; return DD_OK; }
+    HRESULT STDMETHODCALLTYPE GetScanLine(LPDWORD line) override;
+    HRESULT STDMETHODCALLTYPE GetVerticalBlankStatus(LPBOOL status) override;
     HRESULT STDMETHODCALLTYPE Initialize(GUID*) override { return DDERR_ALREADYINITIALIZED; }
     HRESULT STDMETHODCALLTYPE RestoreDisplayMode() override;
     HRESULT STDMETHODCALLTYPE SetCooperativeLevel(HWND window, DWORD flags) override;
     HRESULT STDMETHODCALLTYPE SetDisplayMode(DWORD width, DWORD height, DWORD bpp, DWORD refresh, DWORD flags) override;
-    HRESULT STDMETHODCALLTYPE WaitForVerticalBlank(DWORD, HANDLE) override { return DD_OK; }
+    HRESULT STDMETHODCALLTYPE WaitForVerticalBlank(DWORD flags, HANDLE event) override;
     HRESULT STDMETHODCALLTYPE GetAvailableVidMem(LPDDSCAPS2 caps, LPDWORD total, LPDWORD free) override;
     HRESULT STDMETHODCALLTYPE GetSurfaceFromDC(HDC, LPDIRECTDRAWSURFACE7*) override { return DDERR_NOTFOUND; }
     HRESULT STDMETHODCALLTYPE RestoreAllSurfaces() override { return DD_OK; }
