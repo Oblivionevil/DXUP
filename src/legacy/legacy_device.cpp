@@ -4760,6 +4760,12 @@ namespace dxup::legacy {
     ID3D11DepthStencilView* dsv = m_depthStencil ? m_depthStencil->dsv() : nullptr;
     if (m_depthReadOnly)
       dsv = m_depthStencil->readOnlyDsv();
+    // Targets of other sample counts than the depth buffer's (a game sets
+    // one after the other, or clears only the colors): Direct3D 12 allows
+    // no such pair.
+    for (uint32_t i = 0; i < count && dsv; i++)
+      if (rtvs[i] && m_renderTargets[i]->desc().samples != m_depthStencil->desc().samples)
+        dsv = nullptr;
     // The same views again (a state of the group changed back and forth):
     // nothing to do, the textures bound are no target's.
     m_targetsDirty = false;

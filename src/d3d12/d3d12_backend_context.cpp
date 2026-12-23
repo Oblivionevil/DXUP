@@ -7521,8 +7521,7 @@ namespace dxup::d3d12 {
     // referenced by the command list about to be executed.
     if (m_inFlightUploads.size() > 8192) {
       if (m_fence && m_lastSignaledFenceValue > 0 && m_fence->GetCompletedValue() < m_lastSignaledFenceValue) {
-        m_fence->SetEventOnCompletion(m_lastSignaledFenceValue, m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, 2000);
+        waitForFence(m_lastSignaledFenceValue);
       }
       releaseCompletedUploads();
     }
@@ -7656,8 +7655,7 @@ namespace dxup::d3d12 {
 
       // Wait for any previous GPU work before resetting allocator
       if (m_fence && m_lastSignaledFenceValue > 0 && m_fence->GetCompletedValue() < m_lastSignaledFenceValue) {
-        m_fence->SetEventOnCompletion(m_lastSignaledFenceValue, m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, 5000);
+        waitForFence(m_lastSignaledFenceValue);
       }
 
       // Reset allocator (safe — previous GPU work is done, failed batch was never executed)
@@ -8001,21 +7999,10 @@ namespace dxup::d3d12 {
       return;
 
     // Wait for GPU
-    if (m_fence->GetCompletedValue() < m_fenceValue) {
-      HRESULT waitHr = m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
-      if (FAILED(waitHr)) {
-        logMessage(LogLevel::Error, "Fence SetEventOnCompletion failed in synchronize (hr=0x%08x)", waitHr);
-        logDeviceRemovedReason(m_device, "FenceSetEventOnCompletion/synchronize");
-      }
-      DWORD waitResult = WaitForSingleObject(m_fenceEvent, 10000);
-      if (waitResult == WAIT_TIMEOUT) {
-        logMessage(LogLevel::Error, "synchronize: GPU fence wait TIMED OUT (10s) — setting deviceRemoved");
-        m_deviceRemoved = true;
-        return;
-      }
-      if (waitResult != WAIT_OBJECT_0) {
-        logMessage(LogLevel::Error, "WaitForSingleObject failed in synchronize (result=0x%08x)", static_cast<uint32_t>(waitResult));
-      }
+    if (!waitForFence(m_fenceValue)) {
+      logDeviceRemovedReason(m_device, "synchronize");
+      m_deviceRemoved = true;
+      return;
     }
 
     logDeviceRemovedReason(m_device, "synchronize");
@@ -8255,8 +8242,7 @@ namespace dxup::d3d12 {
         QueryPerformanceFrequency(&waitFreq);
         QueryPerformanceCounter(&waitStart);
       }
-      m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
-      WaitForSingleObject(m_fenceEvent, 10000);
+      waitForFence(m_fenceValue);
       if (measureWait) {
         QueryPerformanceCounter(&waitEnd);
         presentWaitMs = waitFreq.QuadPart > 0
@@ -10263,12 +10249,7 @@ namespace dxup::d3d12 {
         QueryPerformanceFrequency(&waitFreq);
         QueryPerformanceCounter(&waitStart);
       }
-      HRESULT waitHr = m_fence->SetEventOnCompletion(waitFenceValue, m_fenceEvent);
-      if (FAILED(waitHr)) {
-        logMessage(LogLevel::Error, "Fence SetEventOnCompletion failed in resetCommandList (hr=0x%08x)", waitHr);
-        logDeviceRemovedReason(m_device, "FenceSetEventOnCompletion/resetCommandList");
-      }
-      DWORD waitResult = WaitForSingleObject(m_fenceEvent, 30000);
+      const bool reached = waitForFence(waitFenceValue);
       if (measureWait) {
         QueryPerformanceCounter(&waitEnd);
         double waitMs = waitFreq.QuadPart > 0
@@ -10276,13 +10257,10 @@ namespace dxup::d3d12 {
           : 0.0;
         perfRecordResetWait(waitMs);
       }
-      if (waitResult == WAIT_TIMEOUT) {
-        logMessage(LogLevel::Error, "resetCommandList: GPU fence wait TIMED OUT (30s) — setting deviceRemoved");
+      if (!reached) {
+        logDeviceRemovedReason(m_device, "resetCommandList");
         m_deviceRemoved = true;
         return;
-      }
-      if (waitResult != WAIT_OBJECT_0) {
-        logMessage(LogLevel::Error, "WaitForSingleObject failed in resetCommandList (result=0x%08x)", static_cast<uint32_t>(waitResult));
       }
     }
 
@@ -10368,8 +10346,7 @@ namespace dxup::d3d12 {
         const uint32_t next = (m_descriptorPartition + 1) % descriptorPartitionCount();
         const uint64_t fenceValue = m_descriptorPartitionFences[next];
         if (fenceValue && m_fence->GetCompletedValue() < fenceValue) {
-          m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent);
-          WaitForSingleObject(m_fenceEvent, 10000);
+          waitForFence(fenceValue);
         }
         m_descriptorPartition = next;
         m_partitionsInBatch = 1u << next;
@@ -10547,8 +10524,7 @@ namespace dxup::d3d12 {
     // Without a bigger heap the partition is waited for: allocations must
     // not run on into one the GPU still reads.
     if (fenceValue && completed < fenceValue) {
-      m_fence->SetEventOnCompletion(fenceValue, m_fenceEvent);
-      WaitForSingleObject(m_fenceEvent, 10000);
+      waitForFence(fenceValue);
     }
     const int64_t afterWait = trace ? hitchTimestamp() : 0;
     m_descriptorPartition = next;
@@ -10899,8 +10875,7 @@ namespace dxup::d3d12 {
         if (largest >= count)
           break;
         // Every table the GPU is done with is gone: wait for the oldest.
-        m_fence->SetEventOnCompletion(candidate.first, m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, 10000);
+        waitForFence(candidate.first);
       }
       freeSamplerTable(candidate.second);
       largest = 0;
@@ -10946,8 +10921,7 @@ namespace dxup::d3d12 {
 
       // Full GPU sync before resetting descriptor heaps
       if (m_fenceValue > 0 && m_fence->GetCompletedValue() < m_fenceValue) {
-        m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
-        WaitForSingleObject(m_fenceEvent, 10000);
+        waitForFence(m_fenceValue);
       }
 
       // Now safe to reset — all GPU work using these descriptors is complete

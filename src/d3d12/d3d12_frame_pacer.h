@@ -173,8 +173,12 @@ namespace dxup::d3d12 {
         deadline.QuadPart += m_qpcFrequency / 10;
         while (fence->GetCompletedValue() < i) {
           QueryPerformanceCounter(&seen);
-          if (seen.QuadPart > deadline.QuadPart)
+          if (seen.QuadPart > deadline.QuadPart) {
+            // A busy GPU: no measurement, but it still uses the allocator
+            // and the list, which go with this function.
+            fence->SetEventOnCompletion(i, nullptr);
             return;
+          }
           YieldProcessor();
         }
         QueryPerformanceCounter(&seen);
