@@ -208,23 +208,46 @@ namespace dxup::ddraw {
     return ref;
   }
 
+  HRESULT Clipper::SetClipList(LPRGNDATA data, DWORD) {
+    if (m_window)
+      return DDERR_CLIPPERISUSINGHWND;
+    m_list.clear();
+    if (!data)
+      return DD_OK;
+    if (data->rdh.dwSize < sizeof(RGNDATAHEADER) || data->rdh.iType != RDH_RECTANGLES)
+      return DDERR_INVALIDPARAMS;
+    const auto* rects = reinterpret_cast<const RECT*>(reinterpret_cast<const uint8_t*>(data) + data->rdh.dwSize);
+    m_list.assign(rects, rects + data->rdh.nCount);
+    return DD_OK;
+  }
+
   HRESULT Clipper::GetClipList(LPRECT rect, LPRGNDATA data, LPDWORD size) {
-    (void)rect;
     if (!size) return DDERR_INVALIDPARAMS;
-    RECT client = {};
+    std::vector<RECT> list = m_list;
     if (m_window) {
+      RECT client = {};
       GetClientRect(m_window, &client);
       MapWindowPoints(m_window, nullptr, reinterpret_cast<POINT*>(&client), 2);
+      list.assign(1, client);
+    } else if (list.empty()) {
+      return DDERR_NOCLIPLIST;
     }
-    const DWORD needed = sizeof(RGNDATAHEADER) + sizeof(RECT);
+    if (rect) {
+      for (RECT& part : list) IntersectRect(&part, &part, rect);
+      list.erase(std::remove_if(list.begin(), list.end(), [](const RECT& part) { return IsRectEmpty(&part) != FALSE; }), list.end());
+    }
+    const DWORD needed = DWORD(sizeof(RGNDATAHEADER) + sizeof(RECT) * list.size());
     if (!data) { *size = needed; return DD_OK; }
     if (*size < needed) { *size = needed; return DDERR_REGIONTOOSMALL; }
+    RECT bounds = {};
+    for (const RECT& part : list) UnionRect(&bounds, &bounds, &part);
     data->rdh.dwSize = sizeof(RGNDATAHEADER);
     data->rdh.iType = RDH_RECTANGLES;
-    data->rdh.nCount = 1;
-    data->rdh.nRgnSize = sizeof(RECT);
-    data->rdh.rcBound = client;
-    std::memcpy(data->Buffer, &client, sizeof(RECT));
+    data->rdh.nCount = DWORD(list.size());
+    data->rdh.nRgnSize = DWORD(sizeof(RECT) * list.size());
+    data->rdh.rcBound = bounds;
+    if (!list.empty())
+      std::memcpy(data->Buffer, list.data(), sizeof(RECT) * list.size());
     return DD_OK;
   }
 
@@ -585,6 +608,10 @@ namespace dxup::ddraw {
       *key = m_srcBltKey;
       return DD_OK;
     }
+    if ((flags & DDCKEY_DESTBLT) && m_hasDestBltKey) {
+      *key = m_destBltKey;
+      return DD_OK;
+    }
     return DDERR_NOCOLORKEY;
   }
 
@@ -594,6 +621,12 @@ namespace dxup::ddraw {
       if (key) m_srcBltKey = *key;
       if (key) { m_desc.dwFlags |= DDSD_CKSRCBLT; m_desc.ddckCKSrcBlt = *key; }
       else m_desc.dwFlags &= ~DDSD_CKSRCBLT;
+    }
+    if (flags & DDCKEY_DESTBLT) {
+      m_hasDestBltKey = key != nullptr;
+      if (key) m_destBltKey = *key;
+      if (key) { m_desc.dwFlags |= DDSD_CKDESTBLT; m_desc.ddckCKDestBlt = *key; }
+      else m_desc.dwFlags &= ~DDSD_CKDESTBLT;
     }
     return DD_OK;
   }
@@ -654,11 +687,16 @@ namespace dxup::ddraw {
   HRESULT Surface::Lock(LPRECT rect, LPDDSURFACEDESC2 desc, DWORD flags, HANDLE) {
     if (!desc || !m_texture) return DDERR_INVALIDPARAMS;
     traceCall("Lock", m_desc);
+    if (m_flippedTo) bringFront();
     void* data = nullptr;
     uint32_t pitch = 0;
     const legacy::Rect* lockRect = reinterpret_cast<const legacy::Rect*>(rect);
     if (!m_texture->lock(m_subresource, lockRect, (flags & DDLOCK_READONLY) != 0, &data, &pitch))
       return lockRect ? DDERR_INVALIDPARAMS : DDERR_GENERIC;   // rectangles outside the surface
+    if (!(flags & DDLOCK_READONLY)) {
+      const RECT part = rect ? *rect : RECT{ 0, 0, LONG(m_texture->width(m_subresource)), LONG(m_texture->height(m_subresource)) };
+      UnionRect(&m_locked, &m_locked, &part);
+    }
     const DWORD size = desc->dwSize ? desc->dwSize : sizeof(DDSURFACEDESC2);
     std::memcpy(desc, &m_desc, (std::min)(size_t(size), sizeof(DDSURFACEDESC2)));
     desc->dwSize = size;
@@ -675,9 +713,8 @@ namespace dxup::ddraw {
   HRESULT Surface::Unlock(LPRECT) {
     if (m_texture)
       m_texture->unlock(m_subresource);
-    // The primary is the screen: what is written into it shows at once.
-    if (isPrimary() && m_dd->fullscreen())
-      presentTo(nullptr, this, nullptr, 0);
+    showPrimary(&m_locked);
+    m_locked = {};
     return DD_OK;
   }
 
@@ -685,6 +722,7 @@ namespace dxup::ddraw {
   HRESULT Surface::GetDC(HDC* dc) {
     if (!dc || !m_texture) return DDERR_INVALIDPARAMS;
     if (m_canvas) return DDERR_DCALREADYCREATED;
+    if (m_flippedTo) bringFront();
     m_canvas = legacy::GdiCanvas::take(m_texture->width(m_subresource), m_texture->height(m_subresource));
     if (!m_canvas) return DDERR_GENERIC;
     void* data = nullptr;
@@ -701,7 +739,7 @@ namespace dxup::ddraw {
 
   HRESULT Surface::ReleaseDC(HDC dc) {
     if (!m_canvas || dc != m_canvas->dc()) return DDERR_INVALIDPARAMS;
-    RECT box;
+    RECT box = {};
     if (m_canvas->changed(box)) {
       const legacy::Rect rect = { box.left, box.top, box.right, box.bottom };
       void* data = nullptr;
@@ -712,8 +750,7 @@ namespace dxup::ddraw {
       }
     }
     legacy::GdiCanvas::give(std::move(m_canvas));
-    if (isPrimary() && m_dd->fullscreen())
-      presentTo(nullptr, this, nullptr, 0);
+    showPrimary(&box);
     return DD_OK;
   }
 
@@ -794,8 +831,30 @@ namespace dxup::ddraw {
     return m_gpuStage.get();
   }
 
-  HRESULT Surface::presentTo(const RECT* screenRect, Surface* source, const RECT* sourceRect, DWORD syncInterval) {
-    (void)screenRect;
+  void Surface::bringFront() {
+    Surface* from = m_flippedTo;
+    m_flippedTo = nullptr;
+    legacy::Device* device = m_dd->legacyDevice();
+    if (!from || !device || !m_texture || !from->m_texture)
+      return;
+    m_usesFront = true;
+    device->blit(m_texture.get(), m_subresource, nullptr, from->m_texture.get(), from->m_subresource, nullptr, false, false, 0);
+  }
+
+  void Surface::showPrimary(const RECT* changed) {
+    if (!isPrimary() || !m_dd->fullscreen() || !m_texture)
+      return;
+    const LONG width = LONG(m_texture->width(m_subresource)), height = LONG(m_texture->height(m_subresource));
+    legacy::Rect part = { 0, 0, width, height };
+    if (changed)
+      part = { (std::max)(0L, changed->left), (std::max)(0L, changed->top), (std::min)(width, changed->right), (std::min)(height, changed->bottom) };
+    if (part.left >= part.right || part.top >= part.bottom)
+      return;
+    const bool whole = !part.left && !part.top && part.right == width && part.bottom == height;
+    presentTo(this, 0, whole ? nullptr : &part);
+  }
+
+  HRESULT Surface::presentTo(Surface* source, DWORD syncInterval, const legacy::Rect* changed) {
     legacy::Device* device = m_dd->legacyDevice();
     if (!device || !source || !source->m_texture)
       return DDERR_GENERIC;
@@ -806,8 +865,11 @@ namespace dxup::ddraw {
     legacy::Texture* texture = gpuSource(source, subresource);
     if (!texture)
       return DDERR_GENERIC;
-    const HRESULT hr = device->present(texture, reinterpret_cast<const legacy::Rect*>(sourceRect), window, syncInterval,
-      &m_gamma.red[0]);
+    // (After a scene the caller waits as for a whole picture.)
+    legacy::Device::PresentPart part;
+    part.changed = changed;
+    part.latest = !m_dd->takeScene();
+    const HRESULT hr = device->present(texture, nullptr, window, syncInterval, &m_gamma.red[0], part);
     if (FAILED(hr))
       logMessage(LogLevel::Warn, "ddraw: present failed hr=0x%08lx", hr);
     return DD_OK;
@@ -851,6 +913,7 @@ namespace dxup::ddraw {
   }
 
   HRESULT Surface::composeWindowed(const RECT* dstRect, Surface* source, const RECT* srcRect, bool colorKey, uint32_t key,
+                                   const legacy::Device::BlitExtras& extras,
                                    bool fill, uint32_t fillArgb) {
     legacy::Device* device = m_dd->legacyDevice();
     if (!device)
@@ -910,7 +973,7 @@ namespace dxup::ddraw {
       const legacy::Rect from = srcRect ? *reinterpret_cast<const legacy::Rect*>(srcRect)
         : legacy::Rect{ 0, 0, int32_t(texture->width(subresource)), int32_t(texture->height(subresource)) };
       const bool scaled = target.right - target.left != from.right - from.left || target.bottom - target.top != from.bottom - from.top;
-      device->blit(m_composed.get(), 0, &target, texture, subresource, &from, scaled, colorKey, key);
+      device->blit(m_composed.get(), 0, &target, texture, subresource, &from, scaled, colorKey, key, extras);
     }
     return presentComposed(whole);
   }
@@ -971,24 +1034,59 @@ namespace dxup::ddraw {
   HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE7 src, LPRECT srcRect, DWORD flags, LPDDBLTFX fx) {
     traceCall("Blt", m_desc);
     const HRESULT hr = blt(dstRect, src, srcRect, flags, fx);
-    if (SUCCEEDED(hr) && isPrimary() && m_dd->fullscreen())
-      presentTo(nullptr, this, nullptr, 0);
+    if (SUCCEEDED(hr))
+      showPrimary(dstRect);
     return hr;
   }
 
   HRESULT Surface::blt(LPRECT dstRect, LPDIRECTDRAWSURFACE7 src, LPRECT srcRect, DWORD flags, LPDDBLTFX fx) {
     legacy::Device* device = m_dd->legacyDevice();
+    if (m_flippedTo) bringFront();
     // A windowed primary is the screen: blits go into the window's picture.
     const bool windowed = isPrimary() && !m_dd->fullscreen();
-    if (flags & DDBLT_COLORFILL) {
+    // Raster operations: copies, and black and white as fills, whatever the
+    // source. Drivers do no others.
+    const DWORD rop = (flags & DDBLT_ROP) && fx ? fx->dwROP : 0;
+    if (rop && rop != SRCCOPY && rop != BLACKNESS && rop != WHITENESS)
+      return DDERR_NORASTEROPHW;
+    const bool ropFill = rop == BLACKNESS || rop == WHITENESS;
+    legacy::Device::BlitExtras extras;
+    if ((flags & DDBLT_DDFX) && fx) {
+      if (fx->dwDDFX & (DDBLTFX_ROTATE90 | DDBLTFX_ROTATE180 | DDBLTFX_ROTATE270))
+        return DDERR_NOROTATIONHW;
+      extras.mirrorX = (fx->dwDDFX & DDBLTFX_MIRRORLEFTRIGHT) != 0;
+      extras.mirrorY = (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN) != 0;
+    }
+    // Rectangles lie within their surface, else nothing is drawn; a clipper
+    // cuts those of the target. (A windowed primary's are the screen's.)
+    const auto within = [](const RECT* rect, const Surface* surface) {
+      return !rect || (rect->left < rect->right && rect->top < rect->bottom && rect->left >= 0 && rect->top >= 0
+        && rect->right <= LONG(surface->m_texture->width(surface->m_subresource)) && rect->bottom <= LONG(surface->m_texture->height(surface->m_subresource)));
+    };
+    if (m_texture && !windowed && !(flags & DDBLT_DEPTHFILL)
+     && (m_clipper ? dstRect && (dstRect->left >= dstRect->right || dstRect->top >= dstRect->bottom) : !within(dstRect, this)))
+      return DDERR_INVALIDRECT;
+    // The clipper's rectangles; its window's is the whole surface.
+    const std::vector<RECT>* clips = m_clipper && !windowed && !m_clipper->window() ? &m_clipper->list() : nullptr;
+    if ((flags & DDBLT_COLORFILL) || ropFill) {
       if (!fx || !device || !m_texture) return DDERR_INVALIDPARAMS;
+      const uint32_t color = ropFill ? (rop == WHITENESS ? 0xffffffffu : 0u) : uint32_t(fx->dwFillColor);
       if (windowed) {
         uint8_t raw[4] = {};
-        std::memcpy(raw, &fx->dwFillColor, 4);
-        return composeWindowed(dstRect, nullptr, nullptr, false, 0, true,
+        std::memcpy(raw, &color, 4);
+        return composeWindowed(dstRect, nullptr, nullptr, false, 0, extras, true,
           legacy::toArgb(m_texture->desc().format, raw, nullptr) | 0xff000000u);
       }
-      device->fill(m_texture.get(), m_subresource, reinterpret_cast<const legacy::Rect*>(dstRect), fx->dwFillColor);
+      if (!clips) {
+        device->fill(m_texture.get(), m_subresource, reinterpret_cast<const legacy::Rect*>(dstRect), color);
+        return DD_OK;
+      }
+      const RECT whole = { 0, 0, LONG(m_texture->width(m_subresource)), LONG(m_texture->height(m_subresource)) };
+      for (const RECT& clip : *clips) {
+        RECT part = {};
+        if (IntersectRect(&part, dstRect ? dstRect : &whole, &clip) && IntersectRect(&part, &part, &whole))
+          device->fill(m_texture.get(), m_subresource, reinterpret_cast<const legacy::Rect*>(&part), color);
+      }
       return DD_OK;
     }
     if (flags & DDBLT_DEPTHFILL) {
@@ -1007,6 +1105,9 @@ namespace dxup::ddraw {
     if (!source && !(source = stageForeign(src)))
       return DDERR_GENERIC;
     if (!device || !m_texture || !source->m_texture) return DDERR_GENERIC;
+    if (source->m_flippedTo) source->bringFront();
+    if (!within(srcRect, source))
+      return DDERR_INVALIDRECT;
     bool colorKey = false;
     uint32_t key = 0;
     if ((flags & DDBLT_KEYSRCOVERRIDE) && fx) {
@@ -1016,20 +1117,38 @@ namespace dxup::ddraw {
       colorKey = true;
       key = source->m_srcBltKey.dwColorSpaceLowValue;
     }
+    if (flags & (DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE)) {
+      const bool override = (flags & DDBLT_KEYDESTOVERRIDE) && fx;
+      if (!override && !m_hasDestBltKey)
+        return DDERR_NOCOLORKEY;
+      extras.underKey = true;
+      extras.underColor = override ? fx->ddckDestColorkey.dwColorSpaceLowValue : m_destBltKey.dwColorSpaceLowValue;
+    }
     if (windowed)
-      return composeWindowed(dstRect, source, srcRect, colorKey, key, false, 0);
+      return composeWindowed(dstRect, source, srcRect, colorKey, key, extras, false, 0);
     source->updateTexturePalette();
     bool scaled = false;
     if (dstRect && srcRect)
       scaled = (dstRect->right - dstRect->left) != (srcRect->right - srcRect->left)
             || (dstRect->bottom - dstRect->top) != (srcRect->bottom - srcRect->top);
-    device->blit(m_texture.get(), m_subresource, reinterpret_cast<const legacy::Rect*>(dstRect), source->m_texture.get(),
-      source->m_subresource, reinterpret_cast<const legacy::Rect*>(srcRect), scaled, colorKey, key);
+    const auto draw = [&] {
+      device->blit(m_texture.get(), m_subresource, reinterpret_cast<const legacy::Rect*>(dstRect), source->m_texture.get(),
+        source->m_subresource, reinterpret_cast<const legacy::Rect*>(srcRect), scaled, colorKey, key, extras);
+    };
+    if (!clips) {
+      draw();
+      return DD_OK;
+    }
+    for (const RECT& clip : *clips) {
+      extras.clip = reinterpret_cast<const legacy::Rect*>(&clip);
+      draw();
+    }
     return DD_OK;
   }
 
   HRESULT Surface::BltFast(DWORD x, DWORD y, LPDIRECTDRAWSURFACE7 src, LPRECT srcRect, DWORD flags) {
     if (!src) return DDERR_INVALIDPARAMS;
+    if (m_clipper) return DDERR_BLTFASTCANTCLIP;
     RECT sr = {};
     if (srcRect) {
       sr = *srcRect;
@@ -1045,7 +1164,8 @@ namespace dxup::ddraw {
     }
     RECT dr = { LONG(x), LONG(y), LONG(x) + (sr.right - sr.left), LONG(y) + (sr.bottom - sr.top) };
     traceCall("BltFast", m_desc);
-    return Blt(&dr, src, &sr, (flags & DDBLTFAST_SRCCOLORKEY) ? DDBLT_KEYSRC : 0, nullptr);
+    return Blt(&dr, src, &sr, ((flags & DDBLTFAST_SRCCOLORKEY) ? DDBLT_KEYSRC : 0) | ((flags & DDBLTFAST_DESTCOLORKEY) ? DDBLT_KEYDEST : 0),
+      nullptr);
   }
 
   HRESULT Surface::Flip(LPDIRECTDRAWSURFACE7 target, DWORD flags) {
@@ -1057,7 +1177,12 @@ namespace dxup::ddraw {
     if (!back)
       return DDERR_NOTFLIPPABLE;
     traceCall("Flip", m_desc);
-    return presentTo(nullptr, back, nullptr, (flags & DDFLIP_NOVSYNC) ? 0 : 1);
+    const HRESULT hr = presentTo(back, (flags & DDFLIP_NOVSYNC) ? 0 : 1);
+    // (Another surface than one of the chain's own may be gone by then.)
+    m_flippedTo = back != this && (m_usesFront || back->m_owner == this) ? back : nullptr;
+    if (m_usesFront)
+      bringFront();
+    return hr;
   }
 
   HRESULT Surface::GetDDInterface(LPVOID* dd) {
@@ -1331,6 +1456,11 @@ namespace dxup::ddraw {
     m_device->setDepthStencil(nullptr);
     m_target->Release();
     m_dd->Release();
+  }
+
+  HRESULT Device7::BeginScene() {
+    m_dd->noteScene();
+    return D3D_OK;
   }
 
   HRESULT Device7::QueryInterface(REFIID riid, void** ppv) {

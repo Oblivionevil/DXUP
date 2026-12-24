@@ -472,8 +472,18 @@ namespace dxup::legacy {
     // ---- Presentation ----
     // Shows a surface in the window (scaled to the window's client area).
     // gammaRamp: 3 x 256 entries (red, green, blue) or null.
+    // For pictures shown in parts, around which the window keeps what it
+    // shows: changed, the part of the source that differs from what was shown
+    // before; targetRect, where in the window's client area the source goes.
+    // latest: such parts are shown together, once per refresh of the display,
+    // and the caller is not held up (by itself: not after a scene's work).
+    struct PresentPart {
+      const Rect* changed = nullptr;
+      const Rect* targetRect = nullptr;
+      bool        latest = false;
+    };
     HRESULT present(Texture* source, const Rect* sourceRect, HWND window, uint32_t syncInterval,
-                    const uint16_t* gammaRamp = nullptr);
+                    const uint16_t* gammaRamp = nullptr, const PresentPart& part = {});
 
     // ---- Render targets ----
     // keepViewport: a new first target leaves viewport and scissor as they
@@ -573,8 +583,18 @@ namespace dxup::legacy {
                                 const void* indices, bool index32, const void* vertices, uint32_t stride);
     // Copies a rectangle between surfaces, scaling with point or linear
     // filtering, leaving out texels of the source color key.
+    // DirectDraw's extras: clip, the part of the target drawn into; mirrored
+    // pictures; underKey: only where the target has this color (without a
+    // source color key).
+    struct BlitExtras {
+      const Rect* clip = nullptr;
+      bool        mirrorX = false;
+      bool        mirrorY = false;
+      bool        underKey = false;
+      uint32_t    underColor = 0;
+    };
     void blit(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, Texture* src, uint32_t srcSubresource,
-              const Rect* srcRect, bool linear, bool colorKey, uint32_t keyColor);
+              const Rect* srcRect, bool linear, bool colorKey, uint32_t keyColor, const BlitExtras& extras = {});
     // Fills a rectangle of a surface with a color in its own format.
     void fill(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, uint32_t color);
     void fillTexel(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, const uint8_t* texel);
@@ -753,7 +773,15 @@ namespace dxup::legacy {
       UINT width = 0, height = 0;
       UINT appWidth = 0, appHeight = 0;   // the picture scaled up at Present (direct, 0: none)
       UINT flags = 0;
+      // Pictures that change in parts (present's changed): what the buffer,
+      // which keeps its contents then, holds, and the whole ones shown since.
+      bool           keeps = false;
+      const Texture* picture = nullptr;
+      uint64_t       pictureGamma = 0;
+      uint32_t       wholePresents = 0;
+      bool           shown = false;   // anything so far
     };
+    static constexpr uint32_t kKeepPresents = 240;   // whole ones until a chain keeps no more
     int m_tearing = -1;   // whether presents without VSync may tear (unknown: -1)
     std::vector<uint32_t> m_fanIndices;   // triangle fans drawn as lists, 16-bit strips widened
     // The indices of fans drawn vertex by vertex: the same for all of them.
@@ -775,9 +803,11 @@ namespace dxup::legacy {
     Ref<ID3D11PixelShader> m_depthResolvePs;
     Ref<ID3D11DepthStencilState> m_depthResolveState;
     Ref<ID3D11PixelShader>          m_blitPs;
+    Ref<ID3D11PixelShader>          m_blitUnderPs;
     // Application memory blitted onto GPU targets goes through this one.
     std::shared_ptr<Texture>        m_blitSource;
     std::shared_ptr<Texture>        m_blitCopy;    // of the texture a blit draws into
+    std::shared_ptr<Texture>        m_blitUnder;    // the target below a blit with a destination color key
     Ref<ID3D11PixelShader>          m_gammaPs;
     Ref<ID3D11Texture2D>            m_gammaTexture;
     Ref<ID3D11ShaderResourceView>   m_gammaView;

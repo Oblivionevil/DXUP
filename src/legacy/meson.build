@@ -12,6 +12,7 @@ foreach shader : [
     ['quad_vs', 'vs_5_0', 'quad_vs'],
     ['clear_ps', 'ps_5_0', 'clear_ps'],
     ['blit_ps', 'ps_5_0', 'blit_ps'],
+    ['blit_under_ps', 'ps_5_0', 'blit_under_ps'],
     ['depth_resolve_ps', 'ps_5_0', 'depth_resolve_ps'],
     ['gamma_ps', 'ps_5_0', 'gamma_ps'],
   ]

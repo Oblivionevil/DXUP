@@ -4926,6 +4926,130 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "state_block_constants_mt", sceneStateBlockConstants, 2, D3DCREATE_MULTITHREADED },
   };
 
+  // ---- Present with rectangles ----
+
+  // What a window shows after Presents of parts of the picture and into parts
+  // of the window (the rest stays), per swap effect: the results and points of
+  // each picture, for a comparison with Windows. partsMs: 50 parts in a row.
+  bool presentRects(Runtime& runtime, std::vector<DWORD>& seen, double& partsMs, std::string& error) {
+    constexpr int kWide = 1280, kHigh = 960;
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "D3D9PresentRects";
+    RegisterClassA(&wc);
+    IDirect3D9* d3d = runtime.create(D3D_SDK_VERSION);
+    if (!d3d) { error = "Direct3DCreate9 failed"; return false; }
+    for (const D3DSWAPEFFECT effect : { D3DSWAPEFFECT_COPY, D3DSWAPEFFECT_DISCARD, D3DSWAPEFFECT_FLIP }) {
+      HWND window = CreateWindowExA(0, wc.lpszClassName, "d3d9 present", WS_POPUP | WS_VISIBLE, 0, 0, kWide, kHigh, nullptr, nullptr, wc.hInstance, nullptr);
+      D3DPRESENT_PARAMETERS pp = {};
+      pp.Windowed = TRUE;
+      pp.SwapEffect = effect;
+      pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+      pp.BackBufferWidth = kWide / 4;
+      pp.BackBufferHeight = kHigh / 4;
+      pp.hDeviceWindow = window;
+      pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+      IDirect3DDevice9* d = nullptr;
+      if (FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &d))) {
+        DestroyWindow(window);
+        d3d->Release();
+        error = "CreateDevice failed";
+        return false;
+      }
+      HDC windowDc = GetDC(window);
+      HDC memory = CreateCompatibleDC(windowDc);
+      BITMAPINFO info = {};
+      info.bmiHeader.biSize = sizeof(info.bmiHeader);
+      info.bmiHeader.biWidth = kWide;
+      info.bmiHeader.biHeight = -kHigh;
+      info.bmiHeader.biPlanes = 1;
+      info.bmiHeader.biBitCount = 32;
+      void* bits = nullptr;
+      HBITMAP bitmap = CreateDIBSection(windowDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+      HGDIOBJ old = SelectObject(memory, bitmap);
+      const auto note = [&](HRESULT hr) {
+        seen.push_back(DWORD(hr));
+        Sleep(120);
+        PrintWindow(window, memory, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */);
+        GdiFlush();
+        // No edges at these points, and not the top right, where overlays draw.
+        for (int y = 40; y < kHigh; y += 80)
+          for (int x = 40; x < kWide; x += 80)
+            if (x < 560 || y > 480)
+              seen.push_back(static_cast<const DWORD*>(bits)[y * kWide + x] & 0xffffff);
+      };
+      // Four fields of the picture in colours of their own.
+      const auto picture = [&](DWORD seed) {
+        for (LONG i = 0; i < 4; i++) {
+          const D3DRECT field = { (i & 1) * kWide / 8, (i >> 1) * kHigh / 8, ((i & 1) + 1) * kWide / 8, ((i >> 1) + 1) * kHigh / 8 };
+          d->Clear(1, &field, D3DCLEAR_TARGET, 0xff000000u | (seed * 0x102030u + DWORD(i) * 0x353555u), 1.0f, 0);
+        }
+      };
+      if (effect == D3DSWAPEFFECT_FLIP) {
+        const RECT part = { 0, 0, 40, 40 };
+        picture(1);
+        seen.push_back(DWORD(d->Present(&part, nullptr, nullptr, nullptr)));
+        seen.push_back(DWORD(d->Present(nullptr, &part, nullptr, nullptr)));
+        seen.push_back(DWORD(d->Present(nullptr, nullptr, nullptr, nullptr)));
+      } else {
+        const RECT middle = { 160, 320, 800, 800 }, lower = { 0, 560, 480, 880 }, beyond = { 1040, 720, 1520, 1200 };
+        const RECT inner = { 80, 60, 240, 180 };
+        // Black around the first picture. Windows shows nothing of the first
+        // Presents into a new window, until it was painted and captured.
+        picture(1);
+        for (int i = 0; i < 40; i++) {
+          MSG message;
+          while (PeekMessageA(&message, nullptr, 0, 0, PM_REMOVE))
+            DispatchMessageA(&message);
+          d->Present(nullptr, &middle, nullptr, nullptr);
+          Sleep(50);
+          PrintWindow(window, memory, PW_CLIENTONLY | 2);
+          GdiFlush();
+          if (static_cast<const DWORD*>(bits)[600 * kWide + 300] & 0xffffff)
+            break;
+        }
+        note(d->Present(nullptr, &middle, nullptr, nullptr));
+        picture(2);
+        note(d->Present(nullptr, nullptr, nullptr, nullptr));
+        if (effect == D3DSWAPEFFECT_COPY) {
+          // Changed parts of the picture, as programs repaint what changed;
+          // also after a device that only showed whole ones.
+          for (LONG i = 0; i < 3; i++) {
+            const D3DRECT changed = { 20 + i * 60, 100 + i * 40, 60 + i * 60, 140 + i * 40 };
+            const RECT from = { changed.x1, changed.y1, changed.x2, changed.y2 };
+            const RECT to = { from.left * 4, from.top * 4, from.right * 4, from.bottom * 4 };
+            d->Clear(1, &changed, D3DCLEAR_TARGET, 0xffc0ff00u >> i, 1.0f, 0);
+            note(d->Present(&from, &to, nullptr, nullptr));
+          }
+        }
+        picture(3);
+        note(d->Present(&inner, &lower, nullptr, nullptr));
+        picture(4);
+        note(d->Present(nullptr, &beyond, nullptr, nullptr));
+        note(d->Present(&inner, nullptr, nullptr, nullptr));
+        LARGE_INTEGER frequency, start, end;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+        for (LONG i = 0; i < 50; i++) {
+          const RECT from = { i * 5, 100, i * 5 + 32, 132 }, to = { i * 20 + 10, 400, i * 20 + 138, 528 };
+          d->Present(&from, &to, nullptr, nullptr);
+        }
+        QueryPerformanceCounter(&end);
+        partsMs = (std::max)(partsMs, double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart));
+        note(D3D_OK);
+      }
+      SelectObject(memory, old);
+      DeleteObject(bitmap);
+      DeleteDC(memory);
+      ReleaseDC(window, windowDc);
+      d->Release();
+      DestroyWindow(window);
+    }
+    d3d->Release();
+    return true;
+  }
+
   // ---- Running ----
 
   bool run(Runtime& runtime, const Scene& scene, std::vector<DWORD>& pixels, std::string& error) {
@@ -7406,6 +7530,51 @@ int main(int argc, char** argv) {
     const int code = runLarge("--unlocked-read-child");
     std::printf("%s %-20s code %d\n", code == 0 ? "ok  " : "FAIL", "unlocked_read", code);
     code == 0 ? passed++ : failed++;
+  }
+  // (Through d3d11.dll the buffers keep nothing: no parts there.)
+  if ((!filter || std::strstr("present_rects", filter)) && _stricmp(backendChoice, "d3d11") != 0) {
+    std::vector<DWORD> reference, result;
+    double windowsMs = 0.0, partsMs = 0.0;
+    std::string error;
+    bool ok = true;
+    size_t differing = SIZE_MAX, first = SIZE_MAX;
+    // Again when they differ: under load a capture of the window can lag a
+    // picture behind. Each picture has to match once.
+    constexpr size_t kPicture = 139;   // the result and the points of one (the last ones: results only)
+    std::vector<bool> matched;
+    for (int attempt = 0; attempt < 5 && ok && differing; attempt++) {
+      reference.clear();
+      result.clear();
+      windowsMs = partsMs = 0.0;
+      ok = presentRects(windows, reference, windowsMs, error) && presentRects(dxup, result, partsMs, error)
+        && reference.size() == result.size();
+      matched.resize((reference.size() + kPicture - 1) / kPicture);
+      differing = 0;
+      first = SIZE_MAX;
+      for (size_t picture = 0; ok && picture < matched.size(); picture++) {
+        size_t wrong = 0, wrongFirst = SIZE_MAX;
+        for (size_t i = picture * kPicture; i < (std::min)(reference.size(), (picture + 1) * kPicture); i++) {
+          int worst = 0;
+          for (int c = 0; c < 32; c += 8)
+            worst = (std::max)(worst, std::abs(int((reference[i] >> c) & 255) - int((result[i] >> c) & 255)));
+          if (worst > 6) {
+            wrong++;
+            wrongFirst = (std::min)(wrongFirst, i);
+          }
+        }
+        matched[picture] = matched[picture] || !wrong;
+        if (!matched[picture]) {
+          differing += wrong;
+          first = (std::min)(first, wrongFirst);
+        }
+      }
+    }
+    // (A busy PC holds up both.)
+    ok = ok && !differing && (partsMs < 100.0 || partsMs < windowsMs);
+    std::printf("%s %-20s %zu of %zu points and results differ (first %zd: 0x%08lx, Windows 0x%08lx), 50 parts %.1f ms (Windows %.1f)%s%s\n",
+                ok ? "ok  " : "FAIL", "present_rects", differing, reference.size(), differing ? ptrdiff_t(first) : ptrdiff_t(-1),
+                differing ? result[first] : 0ul, differing ? reference[first] : 0ul, partsMs, windowsMs, error.empty() ? "" : ": ", error.c_str());
+    ok ? passed++ : failed++;
   }
   // The worker thread starts by itself once draws take long (its log line),
   // and stays off when told so.

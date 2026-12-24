@@ -18,6 +18,7 @@
 #include "quad_vs.h"
 #include "clear_ps.h"
 #include "blit_ps.h"
+#include "blit_under_ps.h"
 #include "gamma_ps.h"
 
 #if defined(_MSC_VER)
@@ -2477,6 +2478,7 @@ namespace dxup::legacy {
     if (SUCCEEDED(hr)) hr = m_device->CreateVertexShader(g_quad_vs, sizeof(g_quad_vs), nullptr, m_quadVs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_clear_ps, sizeof(g_clear_ps), nullptr, m_clearPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_blit_ps, sizeof(g_blit_ps), nullptr, m_blitPs.put());
+    if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_blit_under_ps, sizeof(g_blit_under_ps), nullptr, m_blitUnderPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_gamma_ps, sizeof(g_gamma_ps), nullptr, m_gammaPs.put());
     if (FAILED(hr)) {
       error = "shader creation failed";
@@ -6372,12 +6374,20 @@ namespace dxup::legacy {
   }
 
   void Device::blit(Texture* dst, uint32_t dstSubresource, const Rect* dstRect, Texture* src, uint32_t srcSubresource,
-                    const Rect* srcRect, bool linear, bool colorKey, uint32_t keyColor) {
+                    const Rect* srcRect, bool linear, bool colorKey, uint32_t keyColor, const BlitExtras& extras) {
     if (!dst || !src)
       return;
     const Rect dr = dstRect ? *dstRect : Rect{ 0, 0, int32_t(dst->width(dstSubresource)), int32_t(dst->height(dstSubresource)) };
     const Rect sr = srcRect ? *srcRect : Rect{ 0, 0, int32_t(src->width(srcSubresource)), int32_t(src->height(srcSubresource)) };
     if (dr.right <= dr.left || dr.bottom <= dr.top || sr.right <= sr.left || sr.bottom <= sr.top)
+      return;
+    const bool underKey = extras.underKey && !colorKey;
+    // What may be drawn into.
+    Rect limit = { 0, 0, int32_t(dst->width(dstSubresource)), int32_t(dst->height(dstSubresource)) };
+    if (extras.clip)
+      limit = { (std::max)(limit.left, extras.clip->left), (std::max)(limit.top, extras.clip->top),
+                (std::min)(limit.right, extras.clip->right), (std::min)(limit.bottom, extras.clip->bottom) };
+    if ((std::max)(limit.left, dr.left) >= (std::min)(limit.right, dr.right) || (std::max)(limit.top, dr.top) >= (std::min)(limit.bottom, dr.bottom))
       return;
 
     // Application memory onto a GPU target: uploaded into a texture of the
@@ -6428,7 +6438,7 @@ namespace dxup::legacy {
         }
         if (there) {
           src->unlock(srcSubresource);
-          blit(dst, dstSubresource, &dr, m_blitSource.get(), 0, &sr, linear, colorKey, keyColor);
+          blit(dst, dstSubresource, &dr, m_blitSource.get(), 0, &sr, linear, colorKey, keyColor, extras);
           return;
         }
         src->unlock(srcSubresource);
@@ -6462,7 +6472,7 @@ namespace dxup::legacy {
         src->flush();
         m_context->CopySubresourceRegion(m_blitCopy->d3dResource(), 0, part.left, part.top, 0, src->d3dResource(), srcSubresource, &part);
         m_blitCopy->markGpuWritten();
-        blit(dst, dstSubresource, &dr, m_blitCopy.get(), 0, &sr, linear, colorKey, keyColor);
+        blit(dst, dstSubresource, &dr, m_blitCopy.get(), 0, &sr, linear, colorKey, keyColor, extras);
         return;
       }
     }
@@ -6486,7 +6496,7 @@ namespace dxup::legacy {
         // Block rows apart (a whole lock of ATI1/ATI2 reports a texel pitch).
         srcPitch = src->pitch(srcSubresource);
         dstPitch = dst->pitch(dstSubresource);
-        if (sf == df && w == sw && h == sh) {
+        if (sf == df && w == sw && h == sh && !extras.mirrorX && !extras.mirrorY && !underKey) {
           const uint32_t rows = (uint32_t(h) + 3) / 4;
           const uint32_t bytes = ((uint32_t(w) + 3) / 4) * si.bytesPerBlock;
           for (uint32_t y = 0; y < rows; y++)
@@ -6494,7 +6504,6 @@ namespace dxup::legacy {
               static_cast<const uint8_t*>(srcData) + size_t(sr.top / 4 + y) * srcPitch + size_t(sr.left / 4) * si.bytesPerBlock, bytes);
         }
       } else {
-        const int32_t dstWidth = int32_t(dst->width(dstSubresource)), dstHeight = int32_t(dst->height(dstSubresource));
         const int32_t srcWidth = int32_t(src->width(srcSubresource)), srcHeight = int32_t(src->height(srcSubresource));
         // Within one surface: out of a copy of the rows read, which the rows
         // written may cover.
@@ -6513,14 +6522,14 @@ namespace dxup::legacy {
         const bool wideKey = si.bytesPerBlock != 1 && si.bytesPerBlock != 2 && si.bytesPerBlock != 4;
         for (int32_t y = 0; y < h; y++) {
           const int32_t dy = dr.top + y;
-          const int32_t sy = sr.top + (y * sh) / h;
-          if (dy < 0 || dy >= dstHeight || sy < 0 || sy >= srcHeight)
+          const int32_t sy = sr.top + ((extras.mirrorY ? h - 1 - y : y) * sh) / h;
+          if (dy < limit.top || dy >= limit.bottom || sy < 0 || sy >= srcHeight)
             continue;
           const uint8_t* srow = static_cast<const uint8_t*>(srcData) + size_t(sy) * srcPitch;
           uint8_t* drow = static_cast<uint8_t*>(dstData) + size_t(dy) * dstPitch;
-          if (sf == df && w == sw && (!colorKey || !wideKey)) {
-            const int32_t x0 = (std::max)({ 0, -dr.left, -sr.left });
-            const int32_t x1 = (std::min)({ w, dstWidth - dr.left, srcWidth - sr.left });
+          if (sf == df && w == sw && (!colorKey || !wideKey) && !extras.mirrorX && !underKey) {
+            const int32_t x0 = (std::max)({ 0, limit.left - dr.left, -sr.left });
+            const int32_t x1 = (std::min)({ w, limit.right - dr.left, srcWidth - sr.left });
             if (x1 <= x0)
               continue;
             uint8_t* to = drow + size_t(dr.left + x0) * di.bytesPerBlock;
@@ -6538,10 +6547,16 @@ namespace dxup::legacy {
           }
           for (int32_t x = 0; x < w; x++) {
             const int32_t dx = dr.left + x;
-            const int32_t sx = sr.left + (x * sw) / w;
-            if (dx < 0 || dx >= dstWidth || sx < 0 || sx >= srcWidth)
+            const int32_t sx = sr.left + ((extras.mirrorX ? w - 1 - x : x) * sw) / w;
+            if (dx < limit.left || dx >= limit.right || sx < 0 || sx >= srcWidth)
               continue;
             const uint8_t* stexel = srow + size_t(sx) * si.bytesPerBlock;
+            if (underKey) {
+              uint32_t raw = 0;
+              std::memcpy(&raw, drow + size_t(dx) * di.bytesPerBlock, (std::min)(size_t(4), size_t(di.bytesPerBlock)));
+              if (raw != extras.underColor)
+                continue;
+            }
             if (colorKey) {
               uint32_t raw = 0;
               std::memcpy(&raw, stexel, si.bytesPerBlock);
@@ -6563,6 +6578,26 @@ namespace dxup::legacy {
     // On the GPU: a quad sampling the source.
     src->flush();
     dst->flush();
+    if (underKey) {
+      // The shader reads a copy of the target.
+      const uint32_t w = dst->width(dstSubresource), h = dst->height(dstSubresource);
+      if (!m_blitUnder || m_blitUnder->desc().width != w || m_blitUnder->desc().height != h
+       || m_blitUnder->desc().format != dst->desc().format || !m_blitUnder->sameTexels(*dst)) {
+        TextureDesc td;
+        td.width = w;
+        td.height = h;
+        td.format = dst->desc().format;
+        td.renderTarget = true;
+        m_blitUnder = std::make_shared<Texture>(this, td);
+        if (!m_blitUnder->valid() || !m_blitUnder->srv() || !m_blitUnder->sameTexels(*dst))
+          m_blitUnder.reset();
+      }
+      if (!m_blitUnder)
+        return;
+      const D3D11_BOX part = { UINT((std::max)(limit.left, dr.left)), UINT((std::max)(limit.top, dr.top)), 0,
+                               UINT((std::min)(limit.right, dr.right)), UINT((std::min)(limit.bottom, dr.bottom)), 1 };
+      m_context->CopySubresourceRegion(m_blitUnder->d3dResource(), 0, part.left, part.top, 0, dst->d3dResource(), dstSubresource, &part);
+    }
     dst->markGpuWritten();
     ID3D11RenderTargetView* rtv = dst->rtv(dstSubresource);
     ID3D11ShaderResourceView* nulls[24] = {};
@@ -6572,7 +6607,7 @@ namespace dxup::legacy {
     const float dw = float(dst->width(dstSubresource)), dh = float(dst->height(dstSubresource));
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, dw, dh, 0.0f, 1.0f };
     m_context->RSSetViewports(1, &vp);
-    D3D11_RECT scissor = { (std::max)(0L, LONG(dr.left)), (std::max)(0L, LONG(dr.top)), LONG(dr.right), LONG(dr.bottom) };
+    D3D11_RECT scissor = { (std::max)(limit.left, dr.left), (std::max)(limit.top, dr.top), (std::min)(limit.right, dr.right), (std::min)(limit.bottom, dr.bottom) };
     m_context->RSSetScissorRects(1, &scissor);
     m_context->OMSetBlendState(m_opaqueBlend.get(), nullptr, 0xffffffffu);
     m_context->OMSetDepthStencilState(m_noDepth.get(), 0);
@@ -6583,8 +6618,21 @@ namespace dxup::legacy {
     const float sw = float(src->width(srcSubresource)), sh = float(src->height(srcSubresource));
     const float clip[4] = { float(dr.left) / dw * 2.0f - 1.0f, 1.0f - float(dr.top) / dh * 2.0f,
                             float(dr.right) / dw * 2.0f - 1.0f, 1.0f - float(dr.bottom) / dh * 2.0f };
-    const float tex[4] = { float(sr.left) / sw, float(sr.top) / sh, float(sr.right) / sw, float(sr.bottom) / sh };
+    float tex[4] = { float(sr.left) / sw, float(sr.top) / sh, float(sr.right) / sw, float(sr.bottom) / sh };
+    if (extras.mirrorX) std::swap(tex[0], tex[2]);
+    if (extras.mirrorY) std::swap(tex[1], tex[3]);
     float key[4] = {};
+    if (underKey) {
+      uint8_t raw[4] = {};
+      std::memcpy(raw, &extras.underColor, 4);
+      colorToFloats(toArgb(dst->desc().format, raw, dst->palette()), key);
+      ID3D11ShaderResourceView* under = m_blitUnder->srv();
+      m_context->PSSetShaderResources(2, 1, &under);
+      drawQuad(m_blitUnderPs.get(), clip, tex, key, 0.0f, 0.0f, QuadTargets | QuadViewport | QuadStates | QuadViews | QuadSampler0);
+      ID3D11ShaderResourceView* none[3] = {};
+      m_context->PSSetShaderResources(0, 3, none);
+      return;
+    }
     if (colorKey) {
       // The key in the source's format, as a color.
       uint8_t raw[4] = {};
@@ -6653,7 +6701,7 @@ namespace dxup::legacy {
   }
 
   HRESULT Device::present(Texture* source, const Rect* sourceRect, HWND window, uint32_t syncInterval,
-                          const uint16_t* gammaRamp) {
+                          const uint16_t* gammaRamp, const PresentPart& part) {
     if (m_trace9) {
       m_trace9 = false;
       logMessage(LogLevel::Warn, "trace9: end of frame, %u draws", m_trace9Draw);
@@ -6745,6 +6793,13 @@ namespace dxup::legacy {
     GetClientRect(window, &client);
     UINT width = (std::max)(1L, client.right - client.left);
     UINT height = (std::max)(1L, client.bottom - client.top);
+    const UINT clientWidth = width, clientHeight = height;
+    const Rect* changed = sourceRect || part.targetRect ? nullptr : part.changed;
+    const Rect* into = part.targetRect;
+    if (into && (into->left >= into->right || into->top >= into->bottom))
+      return S_OK;
+    if (into && !into->left && !into->top && into->right == int32_t(width) && into->bottom == int32_t(height))
+      into = nullptr;   // all of it
 
     SwapChain* chain = nullptr;
     for (auto& existing : m_swapChains)
@@ -6812,7 +6867,22 @@ namespace dxup::legacy {
       }
     }
 
-    if (!chain->rtv) {
+    // Pictures that change in small parts: into a buffer that keeps the rest.
+    // A game that shows whole ones again goes back to the swap chain's own.
+    const bool parts = (changed || into) && chain->direct;
+    chain->wholePresents = parts ? 0 : chain->wholePresents + 1;
+    if (chain->direct && (parts || chain->keeps)) {
+      if (const bool keep = parts || chain->wholePresents < kKeepPresents; keep != chain->keeps) {
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        chain->rtv.reset();
+        chain->direct->keepPicture(keep);
+        chain->keeps = keep;
+      }
+    }
+
+    const bool fresh = !chain->rtv;
+    if (fresh) {
+      chain->picture = nullptr;
       Ref<ID3D11Texture2D> backBuffer;
       if (FAILED(chain->direct ? chain->direct->getBuffer(backBuffer.put())
             : chain->swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(backBuffer.put()))))
@@ -6834,6 +6904,16 @@ namespace dxup::legacy {
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f };
     m_context->RSSetViewports(1, &vp);
     D3D11_RECT scissor = { 0, 0, LONG(width), LONG(height) };
+    const uint64_t ramp = gamma ? m_gammaHash : 0;
+    if (changed && parts && chain->picture == source && chain->pictureGamma == ramp) {
+      // The part, and a texel more around it: the filter reads neighbours.
+      const float x = float(width) / float(source->width(0)), y = float(height) / float(source->height(0));
+      scissor = { (std::max)(0L, LONG(std::floor(float(changed->left - 1) * x))), (std::max)(0L, LONG(std::floor(float(changed->top - 1) * y))),
+                  (std::min)(LONG(width), LONG(std::ceil(float(changed->right + 1) * x))),
+                  (std::min)(LONG(height), LONG(std::ceil(float(changed->bottom + 1) * y))) };
+    }
+    chain->picture = sourceRect || into ? nullptr : source;
+    chain->pictureGamma = ramp;
     m_context->RSSetScissorRects(1, &scissor);
     m_context->OMSetBlendState(m_opaqueBlend.get(), nullptr, 0xffffffffu);
     m_context->OMSetDepthStencilState(m_noDepth.get(), 0);
@@ -6843,15 +6923,37 @@ namespace dxup::legacy {
     m_context->PSSetSamplers(0, 1, &sampler);
     const Rect sr = sourceRect ? *sourceRect : Rect{ 0, 0, int32_t(source->width(0)), int32_t(source->height(0)) };
     const float sw = float(source->width(0)), sh = float(source->height(0));
-    const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
+    float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
     const float tex[4] = { float(sr.left) / sw, float(sr.top) / sh, float(sr.right) / sw, float(sr.bottom) / sh };
     if (gamma)
       m_context->PSSetShaderResources(1, 1, &gamma);
-    drawQuad(gamma ? m_gammaPs.get() : m_blitPs.get(), clip, tex, nullptr, 0.0f, 0.0f,
-             QuadTargets | QuadViewport | QuadStates | QuadViews | QuadSampler0);
+    const uint32_t binds = QuadTargets | QuadViewport | QuadStates | QuadViews | QuadSampler0;
+    if (into) {
+      // The rest of the window stays. The first part after whole pictures:
+      // their buffer is gone, but what follows is mostly a changed part of
+      // the picture last shown, which the source still holds. Black where
+      // nothing was shown yet (and everywhere through d3d11.dll, whose
+      // buffers keep nothing).
+      if (fresh && chain->direct && chain->shown) {
+        const float all[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+        drawQuad(gamma ? m_gammaPs.get() : m_blitPs.get(), clip, all, nullptr, 0.0f, 0.0f, binds);
+      } else if (fresh || !chain->direct) {
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        m_context->ClearRenderTargetView(target, black);
+      }
+      const float x = 2.0f / float(clientWidth), y = 2.0f / float(clientHeight);
+      clip[0] = float(into->left) * x - 1.0f;
+      clip[1] = 1.0f - float(into->top) * y;
+      clip[2] = float(into->right) * x - 1.0f;
+      clip[3] = 1.0f - float(into->bottom) * y;
+    }
+    drawQuad(gamma ? m_gammaPs.get() : m_blitPs.get(), clip, tex, nullptr, 0.0f, 0.0f, binds);
+    chain->shown = true;
     ID3D11ShaderResourceView* none[2] = {};
     m_context->PSSetShaderResources(0, 2, none);
     m_context->OMSetRenderTargets(0, nullptr, nullptr);
+    if (parts && part.latest)
+      return chain->direct->presentLatest();
     if (chain->direct)
       return chain->direct->present(syncInterval);
     const UINT presentFlags = !syncInterval && (chain->flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0;

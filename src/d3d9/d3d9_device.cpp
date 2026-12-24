@@ -213,8 +213,12 @@ namespace dxup::d3d9 {
     return E_NOINTERFACE;
   }
 
-  HRESULT SwapChain::Present(const RECT* sourceRect, const RECT*, HWND window, const RGNDATA*, DWORD flags) {
+  HRESULT SwapChain::Present(const RECT* sourceRect, const RECT* destRect, HWND window, const RGNDATA*, DWORD flags) {
     if (m_backBuffers.empty())
+      return D3DERR_INVALIDCALL;
+    // As Windows' Direct3D 9: parts of the picture, and pictures into a part
+    // of the window, with the effects that copy (DISCARD does as well).
+    if ((sourceRect || destRect) && m_params.SwapEffect != D3DSWAPEFFECT_COPY && m_params.SwapEffect != D3DSWAPEFFECT_DISCARD)
       return D3DERR_INVALIDCALL;
     DeviceLock lock(m_device);
     // What the frame drew with and no longer binds goes.
@@ -223,19 +227,26 @@ namespace dxup::d3d9 {
     legacy::Texture* resolved = m_resolved && m_resolved->valid() ? m_resolved.get() : nullptr;
     const bool withRect = sourceRect != nullptr;
     const legacy::Rect rect = sourceRect ? toRect(*sourceRect) : legacy::Rect{};
+    const bool withTarget = destRect != nullptr;
+    const legacy::Rect targetRect = destRect ? toRect(*destRect) : legacy::Rect{};
     HWND target = window ? window : (m_params.hDeviceWindow ? m_params.hDeviceWindow : nullptr);
     UINT interval = syncInterval(m_params.PresentationInterval);
     if (flags & D3DPRESENT_FORCEIMMEDIATE)
       interval = 0;
+    // Another part of a picture shown already (no scene since) does not wait.
+    const bool latest = withTarget && !interval && !m_device->takeScene();
     m_device->runData(&m_gamma, sizeof(m_gamma),
-      [source, resolved, withRect, rect, target, interval](legacy::Device& core, const uint8_t* gamma) {
+      [source, resolved, withRect, rect, withTarget, targetRect, latest, target, interval](legacy::Device& core, const uint8_t* gamma) {
         legacy::Texture* shown = source;
         if (resolved) {
           core.context()->ResolveSubresource(resolved->resource(), 0, source->resource(), 0, source->resolveFormat());
           shown = resolved;
         }
+        legacy::Device::PresentPart part;
+        part.targetRect = withTarget ? &targetRect : nullptr;
+        part.latest = latest;
         const HRESULT hr = core.present(shown, withRect ? &rect : nullptr, target, interval,
-                                        reinterpret_cast<const uint16_t*>(gamma));
+                                        reinterpret_cast<const uint16_t*>(gamma), part);
         if (FAILED(hr))
           logMessage(LogLevel::Warn, "D3D9 Present failed: 0x%08lx", hr);
       });
@@ -1538,7 +1549,7 @@ namespace dxup::d3d9 {
   HRESULT Device::BeginScene() {
     if (m_inScene)
       return D3DERR_INVALIDCALL;
-    m_inScene = true;
+    m_inScene = m_sceneSinceShown = true;
     return D3D_OK;
   }
 

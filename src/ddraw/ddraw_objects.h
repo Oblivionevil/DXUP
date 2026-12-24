@@ -3,6 +3,7 @@
 // DirectDraw 7 and Direct3D 7 on the legacy core (src/legacy): what the
 // games of DirectX 7 (Gothic II among them) call, the rest logged.
 
+#include <utility>
 #include <windows.h>
 #include <ddraw.h>
 #include <d3d.h>
@@ -38,10 +39,13 @@ namespace dxup::ddraw {
     HRESULT STDMETHODCALLTYPE GetHWnd(HWND* window) override;
     HRESULT STDMETHODCALLTYPE Initialize(LPDIRECTDRAW, DWORD) override { return DDERR_ALREADYINITIALIZED; }
     HRESULT STDMETHODCALLTYPE IsClipListChanged(BOOL* changed) override;
-    HRESULT STDMETHODCALLTYPE SetClipList(LPRGNDATA, DWORD) override { return DD_OK; }
+    HRESULT STDMETHODCALLTYPE SetClipList(LPRGNDATA data, DWORD) override;
     HRESULT STDMETHODCALLTYPE SetHWnd(DWORD, HWND window) override { m_window = window; return DD_OK; }
     HWND window() const { return m_window; }
+    // The rectangles drawn into (without a window).
+    const std::vector<RECT>& list() const { return m_list; }
   private:
+    std::vector<RECT> m_list;
     std::atomic<ULONG> m_ref{1};
     HWND m_window = nullptr;
   };
@@ -240,7 +244,16 @@ namespace dxup::ddraw {
   private:
     HRESULT blt(LPRECT dstRect, LPDIRECTDRAWSURFACE7 src, LPRECT srcRect, DWORD flags, LPDDBLTFX fx);
     Surface* stageForeign(IDirectDrawSurface7* foreign);
-    HRESULT presentTo(const RECT* screenRect, Surface* source, const RECT* sourceRect, DWORD syncInterval);
+    // changed: see legacy::Device::present.
+    HRESULT presentTo(Surface* source, DWORD syncInterval, const legacy::Rect* changed = nullptr);
+    // What was written into a full screen primary shows at once: it is the
+    // screen (changed null: all of it).
+    void showPrimary(const RECT* changed);
+    // A Flip shows the back buffer's texture and leaves the surfaces theirs.
+    // Before a game reads the primary or draws onto it: the picture flipped
+    // to. Most never do; those that did get it copied at each Flip, as they
+    // may go on with the back buffer first.
+    void bringFront();
     // A surface's texture as the GPU samples it: application memory (and
     // the palette of P8 surfaces) goes through m_gpuStage. Null if none.
     // part: what is read of it (null: all). key: the palette index of an
@@ -252,6 +265,7 @@ namespace dxup::ddraw {
     // Windowed primary: a blit (or colour fill) into the picture of the
     // window's client area at its screen rectangle, then shown.
     HRESULT composeWindowed(const RECT* dstRect, Surface* source, const RECT* srcRect, bool colorKey, uint32_t key,
+                            const legacy::Device::BlitExtras& extras,
                             bool fill, uint32_t fillArgb);
     // Shows the composed picture: at once for blits covering the window,
     // else at most once per refresh (the rest on the next blit or timer).
@@ -273,8 +287,14 @@ namespace dxup::ddraw {
     uint32_t m_paletteVersion = UINT32_MAX;
     DDCOLORKEY m_srcBltKey = {};
     bool m_hasSrcBltKey = false;
+    DDCOLORKEY m_destBltKey = {};
+    bool m_hasDestBltKey = false;
     DWORD m_priority = 0, m_lod = 0, m_uniqueness = 1;
     std::unordered_map<std::string, std::vector<uint8_t>> m_privateData;
+    Surface* m_flippedTo = nullptr;        // whose picture shows, not copied yet (part of this one's chain)
+    bool m_usesFront = false;
+    // Between Lock and Unlock: what may be written (empty: only read).
+    RECT m_locked = {};
     // Between GetDC and ReleaseDC.
     std::unique_ptr<legacy::GdiCanvas> m_canvas;
     DDGAMMARAMP m_gamma = {};
@@ -332,7 +352,7 @@ namespace dxup::ddraw {
     ULONG STDMETHODCALLTYPE Release() override;
     HRESULT STDMETHODCALLTYPE GetCaps(LPD3DDEVICEDESC7 desc) override;
     HRESULT STDMETHODCALLTYPE EnumTextureFormats(LPD3DENUMPIXELFORMATSCALLBACK callback, LPVOID context) override;
-    HRESULT STDMETHODCALLTYPE BeginScene() override { return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE BeginScene() override;
     HRESULT STDMETHODCALLTYPE EndScene() override { return D3D_OK; }
     HRESULT STDMETHODCALLTYPE GetDirect3D(LPDIRECT3D7* d3d) override;
     HRESULT STDMETHODCALLTYPE SetRenderTarget(LPDIRECTDRAWSURFACE7 surface, DWORD) override;
@@ -466,6 +486,9 @@ namespace dxup::ddraw {
     Direct3D7* direct3d() { return &m_d3d; }
     HWND window() const { return m_window; }
     bool fullscreen() const { return m_fullscreen; }
+    // Direct3D scenes drawn: takeScene, whether one began since the last call.
+    void noteScene() { m_scene = true; }
+    bool takeScene() { return std::exchange(m_scene, false); }
     DWORD cooperativeFlags() const { return m_cooperativeFlags; }
     uint32_t modeWidth() const;
     uint32_t modeHeight() const;
@@ -482,6 +505,7 @@ namespace dxup::ddraw {
     HWND m_window = nullptr;
     DWORD m_cooperativeFlags = 0;
     bool m_fullscreen = false;
+    bool m_scene = false;
     DWORD m_modeWidth = 0, m_modeHeight = 0, m_modeBpp = 0;
     LONG m_savedStyle = 0;
     RECT m_savedRect = {};

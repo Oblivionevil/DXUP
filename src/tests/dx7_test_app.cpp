@@ -1579,6 +1579,291 @@ static bool windowedPrimary(Context&, std::string& error) {
   return ok;
 }
 
+// Blt's extras as Windows' DirectDraw does them: mirrored pictures, black and
+// white by raster operation, destination color keys, clip lists, and
+// rectangles beyond a surface, which draw nothing. In system and video memory
+// with 32 and 16 bits a pixel, against a model.
+static bool bltExtras(Context& c, std::string& error) {
+  constexpr int kSize = 64;
+  struct Op {
+    const char* name;
+    DWORD flags, effects, rop;
+    bool source, key, underKey;
+    RECT to, from;
+    int clips;
+    HRESULT result;
+  };
+  const RECT q = { 8, 8, 40, 40 }, r = { 0, 0, 32, 32 }, beyond = { 48, 48, 80, 80 }, before = { -8, -8, 24, 24 }, empty = { 8, 8, 8, 40 };
+  const DWORD lr = DDBLTFX_MIRRORLEFTRIGHT, ud = DDBLTFX_MIRRORUPDOWN;
+  const Op ops[] = {
+    { "copy", 0, 0, 0, true, false, false, q, r, 0, DD_OK },
+    { "mirrored left to right", DDBLT_DDFX, lr, 0, true, false, false, q, r, 0, DD_OK },
+    { "mirrored up and down", DDBLT_DDFX, ud, 0, true, false, false, q, r, 0, DD_OK },
+    { "mirrored with a key", DDBLT_DDFX | DDBLT_KEYSRC, lr | ud, 0, true, true, false, q, r, 0, DD_OK },
+    { "SRCCOPY", DDBLT_ROP, 0, SRCCOPY, true, false, false, q, r, 0, DD_OK },
+    { "BLACKNESS", DDBLT_ROP, 0, BLACKNESS, false, false, false, q, r, 0, DD_OK },
+    { "WHITENESS", DDBLT_ROP, 0, WHITENESS, false, false, false, q, r, 0, DD_OK },
+    { "BLACKNESS with a source", DDBLT_ROP, 0, BLACKNESS, true, false, false, q, r, 0, DD_OK },
+    { "SRCPAINT", DDBLT_ROP, 0, SRCPAINT, true, false, false, q, r, 0, DDERR_NORASTEROPHW },
+    { "turned", DDBLT_DDFX, DDBLTFX_ROTATE90, 0, true, false, false, q, r, 0, DDERR_NOROTATIONHW },
+    { "destination key", DDBLT_KEYDEST, 0, 0, true, false, true, q, r, 0, DD_OK },
+    { "target beyond", 0, 0, 0, true, false, false, beyond, r, 0, DDERR_INVALIDRECT },
+    { "target before", 0, 0, 0, true, false, false, before, r, 0, DDERR_INVALIDRECT },
+    { "source beyond", 0, 0, 0, true, false, false, q, beyond, 0, DDERR_INVALIDRECT },
+    { "empty target", 0, 0, 0, true, false, false, empty, r, 0, DDERR_INVALIDRECT },
+    { "fill beyond", DDBLT_COLORFILL, 0, 0, false, false, false, beyond, r, 0, DDERR_INVALIDRECT },
+    { "clipped beyond", 0, 0, 0, true, false, false, beyond, r, 1, DD_OK },
+    { "clipped before, mirrored", DDBLT_DDFX, lr, 0, true, false, false, before, r, 1, DD_OK },
+    { "two clip rectangles", 0, 0, 0, true, false, false, q, r, 2, DD_OK },
+    { "two clip rectangles, mirrored with a key", DDBLT_DDFX | DDBLT_KEYSRC, lr, 0, true, true, false, q, r, 2, DD_OK },
+    { "two clip rectangles, fill", DDBLT_COLORFILL, 0, 0, false, false, false, q, r, 2, DD_OK },
+    { "clipped, destination key", DDBLT_KEYDEST, 0, 0, true, false, true, before, r, 2, DD_OK },
+  };
+  for (int bits : { 32, 16 }) {
+    for (int video = 0; video < 2; video++) {
+      DDSURFACEDESC2 desc = {};
+      desc.dwSize = sizeof(desc);
+      desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+      desc.dwWidth = desc.dwHeight = kSize;
+      desc.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | (video ? DDSCAPS_VIDEOMEMORY : DDSCAPS_SYSTEMMEMORY);
+      desc.ddpfPixelFormat = bits == 32 ? rgbFormat(32, 0xff0000, 0xff00, 0xff, 0) : rgbFormat(16, 0xf800, 0x07e0, 0x001f, 0);
+      Com<IDirectDrawSurface7> source, target;
+      if (FAILED(c.dd->CreateSurface(&desc, source.put(), nullptr)) || FAILED(c.dd->CreateSurface(&desc, target.put(), nullptr))) {
+        error = "surfaces";
+        return false;
+      }
+      const DWORD mask = bits == 32 ? 0xffffffu : 0xffffu, key = bits == 32 ? 0xff00ffu : 0xf81fu;
+      DDCOLORKEY colorKey = { key, key };
+      source->SetColorKey(DDCKEY_SRCBLT, &colorKey);
+      target->SetColorKey(DDCKEY_DESTBLT, &colorKey);
+      // Stripes of the key across both.
+      const auto pattern = [&](int which, int x, int y) {
+        if (which ? x >= 20 && x < 30 : y >= 8 && y < 12)
+          return key;
+        const DWORD value = (DWORD(which * 60 + x * 9) & 255) << 16 | (DWORD(y * 7 + which * 33) & 255) << 8 | (DWORD(x * 3 + y * 5) & 255);
+        return bits == 32 ? value : ((value >> 8) & 0xf800) | ((value >> 5) & 0x07e0) | ((value >> 3) & 0x001f);
+      };
+      const auto write = [&](IDirectDrawSurface7* surface, int which) {
+        DDSURFACEDESC2 l = {};
+        l.dwSize = sizeof(l);
+        if (FAILED(surface->Lock(nullptr, &l, DDLOCK_WAIT, nullptr)))
+          return;
+        for (int y = 0; y < kSize; y++)
+          for (int x = 0; x < kSize; x++) {
+            const DWORD value = pattern(which, x, y);
+            std::memcpy(static_cast<BYTE*>(l.lpSurface) + y * l.lPitch + x * bits / 8, &value, size_t(bits / 8));
+          }
+        surface->Unlock(nullptr);
+      };
+      for (const Op& op : ops) {
+        // System memory takes no destination key on Windows.
+        if (op.underKey && !video && !runningOnDxup())
+          continue;
+        write(source.get(), 0);
+        write(target.get(), 1);
+        Com<IDirectDrawClipper> clipper;
+        struct { RGNDATAHEADER header; RECT rects[2]; } list = {
+          { sizeof(RGNDATAHEADER), RDH_RECTANGLES, DWORD(op.clips), DWORD(op.clips * sizeof(RECT)), { 0, 0, kSize, kSize } },
+          { { 0, 0, op.clips == 2 ? 20 : kSize, kSize }, { 36, 0, kSize, kSize } } };
+        if (op.clips) {
+          c.dd->CreateClipper(0, clipper.put(), nullptr);
+          clipper->SetClipList(reinterpret_cast<RGNDATA*>(&list), 0);
+          target->SetClipper(clipper.get());
+        }
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        fx.dwDDFX = op.effects;
+        fx.dwROP = op.rop;
+        if (op.flags & DDBLT_COLORFILL)
+          fx.dwFillColor = 0x1234;
+        RECT to = op.to, from = op.from;
+        const HRESULT hr = target->Blt(&to, op.source ? source.get() : nullptr, op.source ? &from : nullptr, op.flags | DDBLT_WAIT, &fx);
+        target->SetClipper(nullptr);
+        int wrong = 0, wrongX = 0, wrongY = 0;
+        DWORD got = 0, wanted = 0;
+        DDSURFACEDESC2 l = {};
+        l.dwSize = sizeof(l);
+        if (FAILED(target->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) { error = "Lock"; return false; }
+        for (int y = 0; y < kSize; y++)
+          for (int x = 0; x < kSize; x++) {
+            DWORD expected = pattern(1, x, y);
+            bool inside = SUCCEEDED(op.result) && x >= to.left && x < to.right && y >= to.top && y < to.bottom;
+            if (op.clips == 2) inside = inside && (x < 20 || x >= 36);
+            if (inside && op.underKey) inside = expected == key;
+            if (inside) {
+              const int u = (op.effects & lr) ? to.right - 1 - x : x - to.left, v = (op.effects & ud) ? to.bottom - 1 - y : y - to.top;
+              const DWORD texel = op.rop == BLACKNESS ? 0 : op.rop == WHITENESS ? mask : (op.flags & DDBLT_COLORFILL) ? 0x1234
+                : pattern(0, from.left + u, from.top + v);
+              if (!op.key || texel != key)
+                expected = texel;
+            }
+            DWORD value = 0;
+            std::memcpy(&value, static_cast<const BYTE*>(l.lpSurface) + y * l.lPitch + x * bits / 8, size_t(bits / 8));
+            if ((value & mask) != (expected & mask) && !wrong++) {
+              wrongX = x; wrongY = y; got = value & mask; wanted = expected & mask;
+            }
+          }
+        target->Unlock(nullptr);
+        if (hr != op.result || wrong) {
+          error = format("%s, %d bits, %s memory: hr 0x%08lx (0x%08lx), %d pixels wrong, first %d,%d 0x%06lx, not 0x%06lx", op.name, bits,
+            video ? "video" : "system", hr, op.result, wrong, wrongX, wrongY, got, wanted);
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// A full screen primary drawn onto in small parts (Blt, Lock, GetDC): all of
+// them show, the last ones too when the game handles no messages, and they do
+// not wait for the display one by one. Whole pictures and Flips between them:
+// what is drawn after a Flip goes onto the picture flipped to.
+static bool fullscreenParts(Context&, std::string& error) {
+  if (!runningOnDxup())
+    return true;
+  WNDCLASSA wc = {};
+  wc.lpfnWndProc = DefWindowProcA;
+  wc.hInstance = GetModuleHandleA(nullptr);
+  wc.lpszClassName = "Dx7PartsTest";
+  RegisterClassA(&wc);
+  HWND window = CreateWindowExA(0, "Dx7PartsTest", "dx7 parts", WS_POPUP, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
+  bool ok = false;
+  {
+    Com<IDirectDraw7> dd;
+    Com<IDirectDrawSurface7> primary, back, source;
+    DDSURFACEDESC2 pd = {};
+    pd.dwSize = sizeof(pd);
+    pd.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+    pd.dwBackBufferCount = 1;
+    pd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+    DDSCAPS2 backCaps = {};
+    backCaps.dwCaps = DDSCAPS_BACKBUFFER;
+    DDSURFACEDESC2 sd = {};
+    sd.dwSize = sizeof(sd);
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+    sd.dwWidth = sd.dwHeight = 32;
+    sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;
+    if (FAILED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(dd.put()), IID_IDirectDraw7, nullptr))
+     || FAILED(dd->SetCooperativeLevel(window, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) || FAILED(dd->SetDisplayMode(640, 480, 32, 0, 0))
+     || FAILED(dd->CreateSurface(&pd, primary.put(), nullptr)) || FAILED(primary->GetAttachedSurface(&backCaps, back.put()))
+     || FAILED(dd->CreateSurface(&sd, source.put(), nullptr))) {
+      error = "setup";
+    } else {
+      RECT client = {};
+      GetClientRect(window, &client);
+      HDC windowDc = GetDC(window);
+      HDC memory = CreateCompatibleDC(windowDc);
+      BITMAPINFO info = {};
+      info.bmiHeader.biSize = sizeof(info.bmiHeader);
+      info.bmiHeader.biWidth = client.right;
+      info.bmiHeader.biHeight = -client.bottom;
+      info.bmiHeader.biPlanes = 1;
+      info.bmiHeader.biBitCount = 32;
+      void* bits = nullptr;
+      HBITMAP bitmap = CreateDIBSection(windowDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+      HGDIOBJ old = SelectObject(memory, bitmap);
+      const auto capture = [&] {
+        Sleep(150);   // (no messages meanwhile)
+        PrintWindow(window, memory, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */);
+        GdiFlush();
+      };
+      // The middle of a pixel of the 640x480 picture.
+      const auto shown = [&](int x, int y) {
+        const int wx = (2 * x + 1) * client.right / 1280, wy = (2 * y + 1) * client.bottom / 960;
+        return static_cast<const DWORD*>(bits)[size_t(wy) * client.right + wx] & 0xffffff;
+      };
+      auto close = [](DWORD a, DWORD b) {
+        for (int shift = 0; shift < 24; shift += 8)
+          if (std::abs(int((a >> shift) & 255) - int((b >> shift) & 255)) > 6) return false;
+        return true;
+      };
+      DDBLTFX fx = {};
+      fx.dwSize = sizeof(fx);
+      auto fill = [&](IDirectDrawSurface7* to, const RECT* rect, DWORD color) {
+        fx.dwFillColor = color;
+        return to->Blt(const_cast<RECT*>(rect), nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+      };
+      ok = true;
+      for (int round = 0; round < 4 && ok; round++) {
+        // Whole pictures: onto the primary, by a Flip, and enough of them for
+        // the buffer to be the swap chain's again.
+        const DWORD ground = round == 0 ? 0x000080 : round == 1 ? 0x800000 : round == 2 ? 0x404040 : 0x008000;
+        HRESULT hr = S_OK;
+        if (round & 1) {
+          fill(back.get(), nullptr, ground);
+          hr = primary->Flip(nullptr, DDFLIP_WAIT | DDFLIP_NOVSYNC);
+          // The game goes on with its next picture meanwhile.
+          if (round == 3) fill(back.get(), nullptr, 0x123456);
+        } else {
+          hr = fill(primary.get(), nullptr, ground);
+        }
+        for (int i = 0; round == 2 && i < 250 && SUCCEEDED(hr); i++)
+          hr = fill(primary.get(), nullptr, i == 249 ? ground : DWORD(i));
+        LARGE_INTEGER frequency, start, end;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+        fill(source.get(), nullptr, 0xff8000);
+        const RECT texels = { 0, 0, 8, 8 };
+        for (int i = 0; i < 200 && SUCCEEDED(hr); i++) {
+          const RECT part = { 8 + (i % 40) * 15, 340 + i / 40 * 15, 16 + (i % 40) * 15, 348 + i / 40 * 15 };
+          hr = primary->Blt(const_cast<RECT*>(&part), source.get(), const_cast<RECT*>(&texels), DDBLT_WAIT, nullptr);
+        }
+        QueryPerformanceCounter(&end);
+        const double elapsed = double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+        RECT locked = { 100, 200, 120, 220 };
+        DDSURFACEDESC2 ld = {};
+        ld.dwSize = sizeof(ld);
+        if (SUCCEEDED(hr)) hr = primary->Lock(&locked, &ld, DDLOCK_WAIT, nullptr);
+        if (SUCCEEDED(hr)) {
+          for (int y = 0; y < 20; y++)
+            for (int x = 0; x < 20; x++)
+              reinterpret_cast<DWORD*>(static_cast<BYTE*>(ld.lpSurface) + y * ld.lPitch)[x] = 0x00ffff;
+          hr = primary->Unlock(&locked);
+        }
+        HDC dc = nullptr;
+        if (SUCCEEDED(hr)) hr = primary->GetDC(&dc);
+        if (SUCCEEDED(hr)) {
+          RECT box = { 300, 300, 340, 320 };
+          HBRUSH brush = CreateSolidBrush(RGB(255, 0, 255));
+          FillRect(dc, &box, brush);
+          DeleteObject(brush);
+          hr = primary->ReleaseDC(dc);
+        }
+        const RECT last = { 600, 440, 640, 480 };
+        if (SUCCEEDED(hr)) hr = fill(primary.get(), &last, 0xffff00);
+        capture();
+        // (Not at the top right, where RivaTuner's overlay is by default.)
+        struct { int x, y; DWORD color; const char* what; } checks[] = {
+          { 12, 344, 0xff8000, "first part" }, { 12 + 39 * 15, 344 + 4 * 15, 0xff8000, "last part" }, { 12 + 20 * 15, 344 + 2 * 15, 0xff8000, "part" },
+          { 4, 344, ground, "beside the parts" }, { 320, 240, ground, "ground" }, { 110, 210, 0x00ffff, "locked" }, { 90, 210, ground, "beside the lock" },
+          { 320, 310, 0xff00ff, "GDI" }, { 620, 460, 0xffff00, "last fill" }, { 590, 460, ground, "beside the last fill" },
+        };
+        for (const auto& check : checks) {
+          const DWORD pixel = shown(check.x, check.y);
+          if (ok && !close(pixel, check.color)) {
+            ok = false;
+            error = format("round %d, %s: 0x%06lx, not 0x%06lx (hr 0x%08lx)", round, check.what, pixel, check.color, hr);
+          }
+        }
+        // (The way through d3d11.dll shows each part by itself.)
+        char backend[16] = {};
+        GetEnvironmentVariableA("DXUP_D3D9_BACKEND", backend, sizeof(backend));
+        if (ok && (FAILED(hr) || (std::strcmp(backend, "d3d11") && elapsed > 250.0))) {
+          ok = false;
+          error = format("round %d: hr 0x%08lx, 200 parts took %.1f ms", round, hr, elapsed);
+        }
+      }
+      SelectObject(memory, old);
+      DeleteObject(bitmap);
+      DeleteDC(memory);
+      ReleaseDC(window, windowDc);
+    }
+  }
+  DestroyWindow(window);
+  return ok;
+}
+
 // Runs this program with the argument; its exit code (-1: not started).
 static int runSelf(const char* argument) {
   char exe[MAX_PATH] = {};
@@ -1664,8 +1949,10 @@ int main(int argc, char** argv) {
     { "vertical_blank", verticalBlank },
     { "getdc_alpha", getDcAlpha },
     { "surface_copies", surfaceCopies },
+    { "blt_extras", bltExtras },
     { "palette_entries", paletteEntries },
     { "windowed_primary", windowedPrimary },
+    { "fullscreen_parts", fullscreenParts },
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

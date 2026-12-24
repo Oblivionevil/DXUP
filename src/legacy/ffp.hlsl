@@ -487,6 +487,16 @@ float4 blit_ps(QuadOutput input) : SV_Target {
   return texel;
 }
 
+// Destination color key: drawn only where the target (a copy of it) has the
+// key's color.
+Texture2D blitUnder : register(t2);
+
+float4 blit_under_ps(QuadOutput input) : SV_Target {
+  if (any(abs(blitUnder.Load(int3(input.position.xy, 0)).rgb - quadColor.rgb) >= 0.5f / 255.0f))
+    discard;
+  return blitSource.Sample(blitSampler, input.tex);
+}
+
 // The average of a pixel's depth samples (Device::resolveDepth).
 Texture2DMS<float> depthSamples : register(t0);
 

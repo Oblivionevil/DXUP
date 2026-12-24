@@ -3571,6 +3571,8 @@ namespace dxup::legacy {
           noteWindow();
         if (!m_texture && !createBuffer())
           return E_FAIL;
+        // Parts still waiting to be shown (presentLatest) are in this one.
+        m_pictures.fetch_add(1, std::memory_order_release);
         // dxup_screenshot.txt (util_screenshot.h): taken in preparePresent.
         {
           std::wstring path;
@@ -3623,20 +3625,7 @@ namespace dxup::legacy {
           context->executeOnBackend([this](IBackendContext* backend) { retarget(backend); });
           m_lastResult.store(hr, std::memory_order_release);
         } else {
-          context->executeOnBackend([this, syncInterval, flags](IBackendContext* backend) {
-            preparePresent(backend);
-            backend->waitForQueue();
-            limitPresent();
-            const int64_t start = hitchTraceEnabled() ? hitchTimestamp() : 0;
-            const HRESULT hr = m_real->Present(syncInterval, flags);
-            if (FAILED(hr))
-              logMessage(LogLevel::Error, "d3d9.backend = d3d12: Present failed: hr=0x%08x", unsigned(hr));
-            if (start)
-              notePresentTime(start);
-            m_lastPresentFailed.store(FAILED(hr), std::memory_order_release);
-            retarget(backend);
-            m_lastResult.store(hr, std::memory_order_release);
-          });
+          context->executeOnBackend([this, syncInterval, flags](IBackendContext* backend) { show(backend, syncInterval, flags); });
         }
         context->endFrame();
         // Like a native Present, block while too many frames are queued.
@@ -3645,7 +3634,92 @@ namespace dxup::legacy {
         return m_lastResult.load(std::memory_order_acquire);
       }
 
+      bool keepPicture(bool keep) override {
+        if (keep == m_keepPicture)
+          return false;
+        m_keepPicture = keep;
+        if (keep) {
+          MONITORINFOEXW info = {};
+          info.cbSize = sizeof(info);
+          DEVMODEW mode = {};
+          mode.dmSize = sizeof(mode);
+          DWORD hz = 60;
+          if (GetMonitorInfoW(MonitorFromWindow(m_window, MONITOR_DEFAULTTOPRIMARY), &info)
+           && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+            hz = mode.dmDisplayFrequency;
+          LARGE_INTEGER frequency;
+          QueryPerformanceFrequency(&frequency);
+          m_refreshTicks = frequency.QuadPart / int64_t(hz);
+          if (m_proxy)
+            return false;   // it does already
+        }
+        // As resize: presents queued on the worker still use the buffers.
+        m_device->context()->backend()->waitForQueue();
+        releaseBuffer();
+        return true;
+      }
+
+      HRESULT presentLatest() override {
+        if (FAILED(m_device->backend()->lostReason()))
+          return DXGI_ERROR_DEVICE_REMOVED;
+        if (!m_texture && !createBuffer())
+          return E_FAIL;
+        IBackendContext* context = m_device->context()->backend();
+        const UserOverrides& overrides = UserOverrides::get();
+        const UINT syncInterval = overrides.syncInterval >= 0 ? UINT(overrides.syncInterval) : 0u;
+        const UINT flags = !syncInterval && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        const uint64_t picture = m_pictures.fetch_add(1, std::memory_order_release) + 1;
+        context->executeOnBackend([this, picture, syncInterval, flags](IBackendContext* backend) {
+          m_picturesDone.store(picture, std::memory_order_release);
+          // A newer one is recorded already and comes right after.
+          if (m_pictures.load(std::memory_order_acquire) != picture && hitchTimestamp() - m_shownAt < m_refreshTicks)
+            return;
+          show(backend, syncInterval, flags);
+        });
+        // The worker may wait for the display meanwhile: not too far ahead.
+        if (picture - m_picturesDone.load(std::memory_order_acquire) > kMaxPicturesAhead)
+          context->waitForWorker();
+        // What goes with a frame, once per refresh.
+        if (const int64_t now = hitchTimestamp(); now - m_partsNoted >= m_refreshTicks) {
+          m_partsNoted = now;
+          if (!(++m_presents & 127))
+            noteWindow();
+          headless::releaseCursorClip(m_window);
+          if (headless::enabled())
+            headless::answerForeground(m_window, m_presents);
+          m_device->context()->noteFramePresented();
+        }
+        return m_lastResult.load(std::memory_order_acquire);
+      }
+
     private:
+      // On the thread that records.
+      void show(IBackendContext* backend, UINT syncInterval, UINT flags) {
+        preparePresent(backend);
+        backend->waitForQueue();
+        limitPresent();
+        const int64_t start = hitchTraceEnabled() ? hitchTimestamp() : 0;
+        const HRESULT hr = m_real->Present(syncInterval, flags);
+        if (FAILED(hr))
+          logMessage(LogLevel::Error, "d3d9.backend = d3d12: Present failed: hr=0x%08x", unsigned(hr));
+        if (start)
+          notePresentTime(start);
+        m_lastPresentFailed.store(FAILED(hr), std::memory_order_release);
+        retarget(backend);
+        m_lastResult.store(hr, std::memory_order_release);
+        m_shownAt = hitchTimestamp();
+      }
+
+      // keepPicture, presentLatest. m_pictures: the latest one handed in;
+      // m_shownAt: the thread that records.
+      static constexpr uint64_t kMaxPicturesAhead = 256;
+      bool                  m_keepPicture = false;
+      std::atomic<uint64_t> m_pictures{0};
+      std::atomic<uint64_t> m_picturesDone{0};
+      int64_t               m_refreshTicks = 0;
+      int64_t               m_shownAt = 0;
+      int64_t               m_partsNoted = 0;
+
       // dxgi.frameLimiter = smooth: the frame goes out at its step.
       d3d12::FrameLimiter m_presentLimiter{ d3d12::smoothFrameRate, d3d12::kPresentLimiterShortestStep };
       void limitPresent() {
@@ -3671,9 +3745,9 @@ namespace dxup::legacy {
         const D3D12_RESOURCE_DESC real = m_buffers[0]->GetDesc();
         // Drawn into a texture of its own and copied, scaled or sharpened at
         // Present (dxgi.directBackBuffer = false, dxgi.upscale,
-        // dxgi.renderScale, dxgi.sharpen), or into the real buffer Present
-        // shows next.
-        if (m_appWidth || !UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f)
+        // dxgi.renderScale, dxgi.sharpen, keepPicture), or into the real
+        // buffer Present shows next.
+        if (m_keepPicture || m_appWidth || !UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f)
           return createProxy(real);
         D3D11_TEXTURE2D_DESC texture = {};
         texture.Width = UINT(real.Width);

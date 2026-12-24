@@ -796,6 +796,8 @@ namespace dxup::d3d9 {
     HRESULT STDMETHODCALLTYPE SetDepthStencilSurface(IDirect3DSurface9* surface) override;
     HRESULT STDMETHODCALLTYPE GetDepthStencilSurface(IDirect3DSurface9** surface) override;
     HRESULT STDMETHODCALLTYPE BeginScene() override;
+    // Whether a scene began since the last call.
+    bool takeScene() { return std::exchange(m_sceneSinceShown, false); }
     HRESULT STDMETHODCALLTYPE EndScene() override;
     HRESULT STDMETHODCALLTYPE Clear(DWORD count, const D3DRECT* rects, DWORD flags, D3DCOLOR color, float z, DWORD stencil) override;
     HRESULT STDMETHODCALLTYPE SetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix) override;
@@ -1027,6 +1029,7 @@ namespace dxup::d3d9 {
     INT                             m_gpuThreadPriority = 0;
     UINT                            m_maximumFrameLatency = 3;
     bool                            m_inScene = false;
+    bool                            m_sceneSinceShown = false;
     std::array<std::array<float, 4>, 6> m_clipPlanes = {};
     // Cursor
     HCURSOR                         m_cursor = nullptr;

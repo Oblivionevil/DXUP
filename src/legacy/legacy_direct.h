@@ -54,6 +54,13 @@ namespace dxup::legacy {
     // Nothing may hold the buffer's views. appWidth: see directScaledSize.
     virtual HRESULT resize(UINT width, UINT height, UINT appWidth, UINT appHeight) = 0;
     virtual HRESULT present(UINT syncInterval) = 0;
+    // For pictures that change in small parts (DirectDraw games drawing onto
+    // the screen itself): the buffer keeps its contents over a Present. True:
+    // it is another one now. Nothing may hold its views.
+    virtual bool keepPicture(bool keep) = 0;
+    // Shows the picture without holding the caller up: at most once per
+    // refresh of the display while newer ones follow, and always the last.
+    virtual HRESULT presentLatest() = 0;
   };
 
   HRESULT createDirectSwapChain(ID3D11Device* device, HWND window, UINT width, UINT height, UINT appWidth, UINT appHeight,
