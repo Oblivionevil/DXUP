@@ -1,4 +1,5 @@
 #include "util_menu.h"
+#include "util_menu_input.h"
 #include "util_live.h"
 #include "util_config.h"
 #include "util_paths.h"
@@ -435,6 +436,13 @@ namespace dxup {
 
     UINT g_menuModifiers = 0, g_menuKey = 0;
     HHOOK g_hook = nullptr;
+    HWND g_window = nullptr;      // the swap chain's
+    // The menu's keys (menu_input::kKeys), of the menu's thread only (the
+    // hook's calls come through it too): those whose press the hook kept
+    // from the system, and what polling saw.
+    bool g_swallowed[menu_input::kKeyCount] = {};
+    struct PolledKey { bool down = false; uint64_t repeatAt = 0; };
+    PolledKey g_polled[menu_input::kKeyCount];
 
     bool gameIsForeground() {
       DWORD process = 0;
@@ -496,17 +504,23 @@ namespace dxup {
 
     // While the menu is open: its keys go to the menu, not to the game
     // (also not as raw input). Only cheap work here (Windows drops slow hooks).
+    // Not called in every game: see pollKeys and util_menu_input.h.
     LRESULT CALLBACK keyboardHook(int code, WPARAM message, LPARAM data) {
-      if (code == HC_ACTION && isOpen() && gameIsForeground()) {
+      if (code == HC_ACTION && gameIsForeground()) {
         const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
-        switch (key->vkCode) {
-          case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
-          case VK_RETURN: case VK_SPACE: case VK_ESCAPE: case VK_BACK:
-            if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+        const int index = menu_input::keyIndex(key->vkCode);
+        if (index >= 0) {
+          if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+            g_swallowed[index] = true;
+            if (isOpen())
               act(key->vkCode);
             return 1;
-          default:
-            break;
+          }
+          // The release of a press the game saw goes to the game.
+          if (g_swallowed[index]) {
+            g_swallowed[index] = false;
+            return 1;
+          }
         }
       }
       return CallNextHookEx(nullptr, code, message, data);
@@ -522,10 +536,39 @@ namespace dxup {
           && bool(g_menuModifiers & MOD_SHIFT) == down(VK_SHIFT);
     }
 
+    // The menu's keys by polling, as the menu key: presses the hook did not
+    // get (one it got never shows in GetAsyncKeyState). With key repeat.
+    void pollKeys(bool foreground) {
+      const uint64_t now = GetTickCount64();
+      for (int i = 0; i < menu_input::kKeyCount; i++) {
+        PolledKey& key = g_polled[i];
+        const bool isDown = foreground && down(int(menu_input::kKeys[i]));
+        if (isDown && !key.down) {
+          key.repeatAt = now + 400;
+          if (isOpen())
+            act(menu_input::kKeys[i]);
+        } else if (isDown && now >= key.repeatAt && i < 4) {   // the arrows
+          key.repeatAt = now + 60;
+          if (isOpen())
+            act(menu_input::kKeys[i]);
+        }
+        key.down = isDown;
+      }
+    }
+
+    bool menuKeysHeld() {
+      for (int i = 0; i < menu_input::kKeyCount; i++)
+        if (g_swallowed[i] || g_polled[i].down)
+          return true;
+      return false;
+    }
+
     // Polls the menu key (no hook, no global hotkey while the menu is
-    // closed) and holds the hook while it is open.
+    // closed) and holds the hooks while it is open, and after it until its
+    // keys are released (the Esc that closed it is not the game's).
     DWORD WINAPI menuThread(void*) {
-      bool wasDown = false, wasForeground = false;
+      bool wasDown = false, wasForeground = false, active = false;
+      uint64_t closedAt = 0;
       for (;;) {
         const bool foreground = gameIsForeground();
         const bool keyDown = foreground && menuKeyDown();
@@ -537,14 +580,33 @@ namespace dxup {
         if (isOpen() && wasForeground && !foreground)
           setOpen(false);
         wasForeground = foreground;
-        if (isOpen() && !g_hook)
+        if (isOpen() && !active) {
+          active = true;
+          // Keys held already are the game's until pressed again.
+          for (int i = 0; i < menu_input::kKeyCount; i++) {
+            g_swallowed[i] = false;
+            g_polled[i].down = down(int(menu_input::kKeys[i]));
+            g_polled[i].repeatAt = UINT64_MAX;
+          }
+          menu_input::start(g_window);
           g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleW(nullptr), 0);
-        else if (!isOpen() && g_hook) {
-          UnhookWindowsHookEx(g_hook);
-          g_hook = nullptr;
+        }
+        if (active) {
+          pollKeys(foreground);
+          const uint64_t now = GetTickCount64();
+          if (isOpen())
+            closedAt = now;
+          // (A release may get lost, with the session locked: 2 seconds.)
+          else if (!foreground || !menuKeysHeld() || now - closedAt > 2000) {
+            active = false;
+            menu_input::stop();
+            if (g_hook)
+              UnhookWindowsHookEx(g_hook);
+            g_hook = nullptr;
+          }
         }
         // The hook's calls come through this thread's messages.
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, g_hook ? 10 : 30, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, active ? 10 : 30, QS_ALLINPUT);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
           TranslateMessage(&msg);
@@ -582,6 +644,7 @@ namespace dxup {
       g_menuModifiers = 0;
       g_menuKey = VK_HOME;
     }
+    g_window = window;
     // The thread runs code of this DLL: it stays loaded.
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

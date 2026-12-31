@@ -29763,6 +29763,89 @@ void main(uint2 id : SV_DispatchThreadID) {
   // The in-game menu's child: "live" opens the menu through the shared block
   // and sets a limit of 40 fps there, then takes it away; "saved" has the
   // limit from games.user.cfg. Average Present intervals checked.
+  // A keyboard that holds every key: DirectInput's own functions replaced for
+  // the test (no key is really pressed), below what DXUP puts on top.
+  using MenuStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, void*);
+  using MenuDataFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, void*, DWORD*, DWORD);
+  HRESULT STDMETHODCALLTYPE menuAllKeysState(void*, DWORD size, void* data) {
+    std::memset(data, 0x80, size);
+    return S_OK;
+  }
+  struct MenuKeyEvent { DWORD ofs, data, time, sequence; UINT_PTR app; };
+  HRESULT STDMETHODCALLTYPE menuThreeEvents(void*, DWORD, void* data, DWORD* count, DWORD) {
+    auto* events = static_cast<MenuKeyEvent*>(data);
+    events[0] = { 0xC8, 0x80, 0, 1, 0 };   // up pressed
+    events[1] = { 0x11, 0x80, 0, 2, 0 };   // W pressed
+    events[2] = { 0xC8, 0x00, 0, 3, 0 };   // up released
+    *count = 3;
+    return S_OK;
+  }
+
+  // The open menu's keys do not reach the game through DirectInput or its
+  // window's messages; closed, they do (0: right).
+  int checkMenuKeys(HWND window, const std::function<void(bool)>& open) {
+    HMODULE module = LoadLibraryW(L"dinput8.dll");
+    using CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
+    const auto create = module ? reinterpret_cast<CreateFn>(GetProcAddress(module, "DirectInput8Create")) : nullptr;
+    const GUID input8W = { 0xBF798031, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 } };
+    const GUID keyboard = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+    void** input = nullptr;
+    void** device = nullptr;
+    if (!create || FAILED(create(GetModuleHandleW(nullptr), 0x0800, input8W, reinterpret_cast<void**>(&input), nullptr)))
+      return 20;
+    using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, void**, IUnknown*);
+    if (FAILED(reinterpret_cast<CreateDeviceFn>((*reinterpret_cast<void***>(input))[3])(input, keyboard, reinterpret_cast<void**>(&device), nullptr)))
+      return 21;
+    void** table = *reinterpret_cast<void***>(device);
+    DWORD protection = 0;
+    if (!VirtualProtect(table, 11 * sizeof(void*), PAGE_READWRITE, &protection))
+      return 22;
+    table[9] = reinterpret_cast<void*>(&menuAllKeysState);
+    table[10] = reinterpret_cast<void*>(&menuThreeEvents);
+    auto keys = [&](bool& up, bool& w, DWORD& events) {
+      BYTE state[256] = {};
+      reinterpret_cast<MenuStateFn>(table[9])(device, sizeof(state), state);
+      up = state[0xC8] != 0;
+      w = state[0x11] != 0;
+      MenuKeyEvent list[8] = {};
+      events = 8;
+      reinterpret_cast<MenuDataFn>(table[10])(device, sizeof(MenuKeyEvent), list, &events, 0);
+    };
+    auto messageArrives = [&](WPARAM key) {
+      PostMessageW(window, WM_KEYDOWN, key, 1);
+      bool seen = false;
+      MSG message;
+      while (PeekMessageW(&message, window, 0, 0, PM_REMOVE))
+        seen |= message.message == WM_KEYDOWN && message.wParam == key;
+      return seen;
+    };
+    bool up, w;
+    DWORD events;
+    int result = 0;
+    open(true);
+    for (int i = 0; i < 200 && table[10] == reinterpret_cast<void*>(&menuThreeEvents); i++)
+      Sleep(10);
+    Sleep(50);
+    keys(up, w, events);
+    if (up || !w || events != 2) {
+      std::printf("menu open: DirectInput up %d (0), W %d (1), %lu events (2)\n", up, w, events);
+      result = 23;
+    } else if (messageArrives(VK_UP) || !messageArrives('W')) {
+      std::printf("menu open: WM_KEYDOWN of the arrows arrives or that of W does not\n");
+      result = 24;
+    }
+    open(false);
+    for (int i = 0; i < 200 && table[9] != reinterpret_cast<void*>(&menuAllKeysState); i++)
+      Sleep(10);
+    Sleep(50);
+    keys(up, w, events);
+    if (!result && (!up || !w || events != 3 || !messageArrives(VK_UP))) {
+      std::printf("menu closed: DirectInput up %d, W %d, %lu events (3), or no WM_KEYDOWN\n", up, w, events);
+      result = 25;
+    }
+    return result;
+  }
+
   int runMenuChild(const char* mode) {
     WNDCLASSA windowClass = {};
     windowClass.lpfnWndProc = DefWindowProcA;
@@ -29830,6 +29913,11 @@ void main(uint2 id : SV_DispatchThreadID) {
       std::printf("saved limit: %.2f ms a frame\n", ms);
       return ms >= 22.0 ? 0 : 6;
     }
+    if (const int code = checkMenuKeys(window, [&](bool open) {
+          block->menuOpen.store(open ? 1u : 0u);
+          block->version.fetch_add(1);
+        }))
+      return code;
     block->menuOpen.store(1);
     block->version.fetch_add(1);
     const double open = interval(20);
