@@ -1957,6 +1957,13 @@ namespace dxup::d3d12 {
     DXGI_ADAPTER_DESC1 adapterDesc = {};
     if (m_adapter && SUCCEEDED(m_adapter->GetDesc1(&adapterDesc)))
       m_vendorId = adapterDesc.VendorId;
+      m_texturePlacement = texturePlacement(adapterDesc.VendorId, adapterDesc.DeviceId);
+      // DXUP_TEST_GPU=8086:3e92: this GPU's ways on any other (tests).
+      unsigned vendor = 0, device = 0;
+      if (const char* gpu = std::getenv("DXUP_TEST_GPU"); gpu && sscanf_s(gpu, "%x:%x", &vendor, &device) == 2)
+        m_texturePlacement = texturePlacement(vendor, device);
+      if (!m_texturePlacement.textures2D)
+        logMessage(LogLevel::Warn, "textures get memory of their own (Intel graphics %04x)", device ? device : adapterDesc.DeviceId);
     {
       D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
       if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))) {
@@ -3587,7 +3594,9 @@ namespace dxup::d3d12 {
         && !(resourceDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         && resourceDesc.SampleDesc.Count == 1
         && !(desc.miscFlags & kSharedMisc)
-        && !m_gpuSyncValidationEnabled;
+        && !m_gpuSyncValidationEnabled
+        && (resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+         || (resourceDesc.DepthOrArraySize > 1 ? m_texturePlacement.arrays2D : m_texturePlacement.textures2D));
       if (placeable && m_textureAllocator->createPlaced(m_device.Get(), resourceDesc, initialState, clearValue, resource,
             desc.initialData ? UINT64_MAX : kMaxPlacedUnfilled))
         hr = S_OK;

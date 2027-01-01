@@ -25,6 +25,7 @@
 #include "../util/com_ptr.h"
 #include "d3d12_placed_allocator.h"
 #include "d3d12_reflex.h"
+#include "d3d12_gpu_quirks.h"
 #include "d3d12_image_recycler.h"
 #include "d3d12_initial_copy.h"
 #include "d3d12_submit_queue.h"
@@ -1606,6 +1607,7 @@ namespace dxup::d3d12 {
 #endif
     bool acceptsAdapter(const DXGI_ADAPTER_DESC1& desc) const;
     uint32_t m_vendorId = 0;
+    TexturePlacement m_texturePlacement;
 #ifdef _WIN32
     std::shared_ptr<Reflex> m_reflex;
     std::vector<std::shared_ptr<Reflex>> m_formerReflex;

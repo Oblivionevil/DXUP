@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
+#include "../d3d12/d3d12_gpu_quirks.h"
 #include "../util/util_headless.h"
 #include <windows.h>
 #include <d3d11_4.h>
@@ -388,6 +389,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"copy_region_and_update_subresource", &Dx11TestApp::testCopyRegionAndUpdateSubresource},
         {"new_texture_contents", &Dx11TestApp::testNewTextureContents},
         {"new_texture_after_target", &Dx11TestApp::testNewTextureAfterTarget},
+        {"texture_placement_gpus", &Dx11TestApp::testTexturePlacementGpus},
         {"small_texture_reuse", &Dx11TestApp::testSmallTextureReuse},
         {"small_texture_threads", &Dx11TestApp::testSmallTextureThreads},
         {"generate_mips", &Dx11TestApp::testGenerateMips},
@@ -2864,6 +2866,25 @@ PSOutput main(float4 position : SV_Position) {
               return false;
             }
           }
+        }
+      }
+      return true;
+    }
+
+    // The GPUs whose textures do not share heaps (d3d12_gpu_quirks.h). With
+    // DXUP_TEST_GPU=8086:3e92 the other tests run as on such a one.
+    bool testTexturePlacementGpus(std::string& error) {
+      struct Gpu { const char* name; uint32_t vendor, device; bool textures, arrays; };
+      const Gpu gpus[] = {
+        { "UHD 620", 0x8086, 0x5917, false, false }, { "UHD 630", 0x8086, 0x3e92, false, false }, { "UHD 630 (Comet Lake)", 0x8086, 0x9bc5, false, false },
+        { "Iris Plus (Ice Lake)", 0x8086, 0x8a52, false, false }, { "HD 530 (Skylake)", 0x8086, 0x1912, true, true },
+        { "Iris Xe (Tiger Lake)", 0x8086, 0x9a49, true, false }, { "UHD 770 (Raptor Lake)", 0x8086, 0xa780, true, false },
+        { "Arc A770", 0x8086, 0x56a0, true, true }, { "RTX 5090", 0x10de, 0x2b85, true, true }, { "RX 9070 XT", 0x1002, 0x7550, true, true } };
+      for (const Gpu& gpu : gpus) {
+        const auto placement = dxup::d3d12::texturePlacement(gpu.vendor, gpu.device);
+        if (placement.textures2D != gpu.textures || placement.arrays2D != gpu.arrays) {
+          error = formatString("%s: textures %d, arrays %d", gpu.name, int(placement.textures2D), int(placement.arrays2D));
+          return false;
         }
       }
       return true;
