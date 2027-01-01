@@ -2853,6 +2853,11 @@ namespace dxup::d3d12 {
   // State
   // ============================================================
 
+#ifdef _WIN32
+  // Null views, not a null pointer: the debug layer takes that as no change.
+  static const D3D12_STREAM_OUTPUT_BUFFER_VIEW kNoStreamOutputTargets[4] = {};
+#endif
+
   void D3D12BackendContext::clearState() {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
@@ -2876,7 +2881,7 @@ namespace dxup::d3d12 {
       m_cmdList->IASetIndexBuffer(nullptr);
 
     if (m_soBufferCount)
-      m_cmdList->SOSetTargets(0, 0, nullptr);
+      m_cmdList->SOSetTargets(0, m_soBufferCount, kNoStreamOutputTargets);
 
     bool omSetSucceeded = true;
     if (m_trackedRTVCount || m_trackedDSVBound)
@@ -2890,13 +2895,14 @@ namespace dxup::d3d12 {
     if (!m_deviceRemoved && !m_closedForSubmission)
       ensureDescriptorHeapSpace();
     initNullDescriptorsAndRootTables();
-    // The next draw sets the root CBVs of its stages, reading zeros where
-    // nothing is bound: right after a submission nothing has set them yet, and
-    // a shader reading a constant buffer the application never bound hung the
-    // GPU on AMD.
-    m_cbvDirtyStages = (1u << kShaderStages) - 1u;
-    m_cbvTableDirtyStages = m_cbvDirtyStages;
-    m_descriptorDirtyStageMask |= m_cbvDirtyStages;
+    // The next draw sets the root CBVs and tables of its stages, reading zeros
+    // where nothing is bound: right after a submission nothing has set the
+    // CBVs yet, and a shader reading a constant buffer the application never
+    // bound hung the GPU on AMD. Behind the one null descriptor of the tables
+    // set above lie those of other draws, which shaders reading further
+    // unbound registers got (a deferred context's lists the immediate
+    // context's textures).
+    markAllDescriptorStagesDirty();
 #endif
   }
 
@@ -3719,6 +3725,7 @@ namespace dxup::d3d12 {
     if (m_deviceRemoved)
       return;
 
+    const uint32_t before = m_soBufferCount;
     m_soBufferCount = std::min<uint32_t>(count, 4);
 
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER counterWrites[4] = {};
@@ -3769,12 +3776,16 @@ namespace dxup::d3d12 {
     }
 
     flushBarriers();
-    m_cmdList->SOSetTargets(0, m_soBufferCount, m_soBufferCount > 0 ? m_soViews : nullptr);
+    if (m_soBufferCount)
+      m_cmdList->SOSetTargets(0, m_soBufferCount, m_soViews);
+    // The slots behind them: a call for none of them leaves them as they are.
+    if (before > m_soBufferCount)
+      m_cmdList->SOSetTargets(m_soBufferCount, before - m_soBufferCount, kNoStreamOutputTargets);
 #endif
   }
 
 #ifdef _WIN32
-  bool D3D12BackendContext::writeDrawAutoArguments(D3D12BackendBuffer* buffer, uint32_t stride, uint64_t& offset) {
+  bool D3D12BackendContext::writeDrawAutoArguments(D3D12BackendBuffer* buffer, uint32_t stride, uint32_t offset, uint64_t& arguments) {
     if (m_drawAutoFailed)
       return false;
     if (!m_drawAutoPso) {
@@ -3784,7 +3795,7 @@ namespace dxup::d3d12 {
       params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
       params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
       params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-      params[2].Constants.Num32BitValues = 1;
+      params[2].Constants.Num32BitValues = 2;
       D3D12_ROOT_SIGNATURE_DESC desc = {};
       desc.NumParameters = 3;
       desc.pParameters = params;
@@ -3794,17 +3805,17 @@ namespace dxup::d3d12 {
         hr = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&m_drawAutoRootSignature));
       D3D12_HEAP_PROPERTIES heap = {};
       heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-      D3D12_RESOURCE_DESC arguments = {};
-      arguments.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-      arguments.Width = kDrawAutoSlots * sizeof(D3D12_DRAW_ARGUMENTS);
-      arguments.Height = 1;
-      arguments.DepthOrArraySize = 1;
-      arguments.MipLevels = 1;
-      arguments.SampleDesc.Count = 1;
-      arguments.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-      arguments.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      D3D12_RESOURCE_DESC slots = {};
+      slots.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      slots.Width = kDrawAutoSlots * sizeof(D3D12_DRAW_ARGUMENTS);
+      slots.Height = 1;
+      slots.DepthOrArraySize = 1;
+      slots.MipLevels = 1;
+      slots.SampleDesc.Count = 1;
+      slots.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      slots.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
       if (SUCCEEDED(hr))
-        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &arguments, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &slots, D3D12_RESOURCE_STATE_COMMON, nullptr,
           IID_PPV_ARGS(&m_drawAutoArguments));
       if (SUCCEEDED(hr)) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
@@ -3820,12 +3831,13 @@ namespace dxup::d3d12 {
       m_drawAutoFailed = false;
     }
 
+    const QueryPause queries(*this, true);
     ID3D12Resource* counter = buffer->streamOutputCounter();
     transitionStreamOutputCounter(buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     holdBatchResource(counter);
     holdBatchResource(m_drawAutoArguments.Get());
     flushBarriers();
-    offset = uint64_t(m_drawAutoSlot) * sizeof(D3D12_DRAW_ARGUMENTS);
+    arguments = uint64_t(m_drawAutoSlot) * sizeof(D3D12_DRAW_ARGUMENTS);
     m_drawAutoSlot = (m_drawAutoSlot + 1) % kDrawAutoSlots;
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3839,8 +3851,9 @@ namespace dxup::d3d12 {
     m_cmdList->SetComputeRootSignature(m_drawAutoRootSignature.Get());
     m_cmdList->SetPipelineState(m_drawAutoPso.Get());
     m_cmdList->SetComputeRootShaderResourceView(0, counter->GetGPUVirtualAddress());
-    m_cmdList->SetComputeRootUnorderedAccessView(1, m_drawAutoArguments->GetGPUVirtualAddress() + offset);
-    m_cmdList->SetComputeRoot32BitConstants(2, 1, &stride, 0);
+    m_cmdList->SetComputeRootUnorderedAccessView(1, m_drawAutoArguments->GetGPUVirtualAddress() + arguments);
+    const uint32_t vertex[2] = { stride, offset };
+    m_cmdList->SetComputeRoot32BitConstants(2, 2, vertex, 0);
     m_cmdList->Dispatch(1, 1, 1);
     resumePredication(paused);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -3918,7 +3931,7 @@ namespace dxup::d3d12 {
 #endif
   }
 
-  void D3D12BackendContext::drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride) {
+  void D3D12BackendContext::drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride, uint32_t offset) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
     if (accessTracking())
@@ -3936,7 +3949,7 @@ namespace dxup::d3d12 {
     if (m_graphicsPipelineFailed)
       return m_device->noteFailedPipelineDraw();
     uint64_t arguments = 0;
-    if (writeDrawAutoArguments(d3d12Buffer, stride, arguments)) {
+    if (writeDrawAutoArguments(d3d12Buffer, stride, offset, arguments)) {
       if (m_drawCapture)
         captureDraw(false, 0, 0, 0, 0, 0);   // (not drawn again: the arguments are the GPU's)
       commitDescriptorBindings();
@@ -3949,12 +3962,13 @@ namespace dxup::d3d12 {
     }
     // Without the pass: read back how much stream output wrote.
     const uint64_t filledSize = getStreamOutputFilledSize(vertexBuffer);
-    const uint32_t vertexCount = static_cast<uint32_t>(filledSize / stride);
+    const uint32_t vertexCount = filledSize > offset ? static_cast<uint32_t>((filledSize - offset) / stride) : 0;
     if (vertexCount)
       draw(vertexCount, 1, 0, 0);
 #else
     (void)vertexBuffer;
     (void)stride;
+    (void)offset;
 #endif
   }
 
@@ -6896,10 +6910,8 @@ namespace dxup::d3d12 {
         if (q->getType() == QueryType::Occlusion && q->getDesc().binary) {
           q->m_predicateValid = q->m_segments == 1;
           if (q->m_predicateValid) {
-            if (m_predicate == q && m_predicationApplied) {
-              m_cmdList->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-              m_predicationApplied = false;
-            }
+            // (Also not skipped by another predicate.)
+            const bool paused = pausePredication();
             if (ID3D12Resource* buffer = q->predicateBuffer()) {
               transitionPredicateBuffer(q, D3D12_RESOURCE_STATE_COPY_DEST);
               const D3D12QuerySlot& slot = q->m_slots[0];
@@ -6907,6 +6919,8 @@ namespace dxup::d3d12 {
             } else {
               q->m_predicateValid = false;
             }
+            if (m_predicate != q)
+              resumePredication(paused);
           }
           if (m_predicate == q)
             applyPredication();
@@ -7487,9 +7501,29 @@ namespace dxup::d3d12 {
 
 #ifdef _WIN32
   void D3D12BackendContext::suspendActiveQueries() {
-    for (auto* query : m_activeQueries)
-      query->endSegment(&m_cmdList, m_pendingQueryResolves);
+    if (!m_queriesPaused)
+      for (auto* query : m_activeQueries)
+        query->endSegment(&m_cmdList, m_pendingQueryResolves);
     resolvePendingQueries();
+  }
+
+  D3D12BackendContext::QueryPause::QueryPause(D3D12BackendContext& context, bool compute)
+  : m_context(context)
+  , m_paused(!context.m_queriesPaused && std::any_of(context.m_activeQueries.begin(), context.m_activeQueries.end(),
+      [&](const D3D12BackendQuery* query) { return !compute || query->getType() == QueryType::PipelineStatistics; })) {
+    if (!m_paused)
+      return;
+    for (auto* query : context.m_activeQueries)
+      query->endSegment(&context.m_cmdList, context.m_pendingQueryResolves);
+    context.m_queriesPaused = true;
+  }
+
+  D3D12BackendContext::QueryPause::~QueryPause() {
+    if (!m_paused)
+      return;
+    m_context.m_queriesPaused = false;
+    if (!m_context.m_deviceRemoved)
+      m_context.resumeActiveQueries();
   }
 
   void D3D12BackendContext::resolvePendingQueries() {
@@ -7501,6 +7535,9 @@ namespace dxup::d3d12 {
       if (a.type != b.type) return a.type < b.type;
       return a.index < b.index;
     });
+    // Whatever the application's predicate, which would skip them: the
+    // results were those of the last time the slots were used.
+    const bool paused = pausePredication();
     // One resolve per run of consecutive slots of a heap; their readback
     // offsets are consecutive as well.
     size_t start = 0;
@@ -7520,10 +7557,13 @@ namespace dxup::d3d12 {
         first.readback, first.readbackOffset);
       start = end;
     }
+    resumePredication(paused);
     resolves.clear();
   }
 
   void D3D12BackendContext::resumeActiveQueries() {
+    if (m_queriesPaused)
+      return;   // (QueryPause begins them)
     for (auto* query : m_activeQueries)
       query->beginSegment(&m_cmdList);
   }
@@ -9014,6 +9054,7 @@ namespace dxup::d3d12 {
     mipCount = (std::min)(mipCount, imageDesc.mipLevels - baseMip);
     if (mipCount <= 1) return;
 
+    const QueryPause queries(*this);
     initMipGenResources();
     if (!m_mipGenRootSignature) return;
 
@@ -9254,6 +9295,7 @@ namespace dxup::d3d12 {
       return;
     // Its descriptors before any state is set (see ensureDescriptorHeapSpace).
     ensureDescriptorHeapSpace();
+    const QueryPause queries(*this);
     const auto& dstDesc = dst->getDesc();
     const auto& srcDesc = src->getDesc();
     ID3D12PipelineState* pso = getOrCreateMsaaPassPso(pass, format, dstDesc.sampleCount ? dstDesc.sampleCount : 1u,
@@ -9630,8 +9672,10 @@ namespace dxup::d3d12 {
     m_cmdList.drain();
     device->CreateDepthStencilView(dst->getResource(), &dsvDesc, m_msaaPassDsv);
     m_cmdList->OMSetRenderTargets(0, nullptr, FALSE, &m_msaaPassDsv);
-    // DXUP's own copy of the plane: whatever the application's predicate.
+    // DXUP's own copy of the plane: whatever the application's predicate,
+    // and nothing its queries count.
     const bool paused = pausePredication();
+    const QueryPause queries(*this);
     m_cmdList->ClearDepthStencilView(m_msaaPassDsv, D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
 
     m_cmdList->SetGraphicsRootSignature(m_mipGenRootSignature.Get());

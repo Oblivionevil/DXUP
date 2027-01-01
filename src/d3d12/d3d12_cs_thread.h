@@ -290,7 +290,7 @@ namespace dxup {
 
     void bindStreamOutputTargets(uint32_t count, IBackendBuffer** buffers, const uint32_t* offsets) override;
     uint64_t getStreamOutputFilledSize(IBackendBuffer* buffer) override;
-    void drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride) override;
+    void drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride, uint32_t offset) override;
 
     void bindRenderTargets(uint32_t count, IBackendImageView** rtvs, IBackendImageView* dsv) override;
     bool outputMergerStateNeedsRebind() const override { return false; }

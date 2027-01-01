@@ -158,6 +158,19 @@ namespace dxup::legacy {
     // 188, not 128), all other formats as they are.
     DXGI_FORMAT resolveFormat() const { return hasSrgbViews() ? m_srgbFormat : m_dxgiFormat; }
     bool hasSrgbViews() const { return m_srgbFormat != DXGI_FORMAT_UNKNOWN; }
+    // How a border color's channels lie for the texture's view, which reads
+    // them from other channels than Direct3D 9's.
+    enum class BorderOrder : uint8_t { Same, AlphaInGreen, SwapRedBlue, SwapRedGreen };
+    BorderOrder borderOrder() const {
+      if (m_convert || m_swapRedBlue)
+        return BorderOrder::Same;
+      switch (m_desc.format) {
+        case FormatA8L8:        return BorderOrder::AlphaInGreen;
+        case FormatA2R10G10B10: return BorderOrder::SwapRedBlue;
+        case FormatATI2:        return BorderOrder::SwapRedGreen;
+        default:                return BorderOrder::Same;
+      }
+    }
     // Whether the GPU can copy texels between the two as they are.
     bool sameTexels(const Texture& other) const {
       return m_dxgiFormat == other.m_dxgiFormat && m_swapRedBlue == other.m_swapRedBlue;
@@ -659,6 +672,10 @@ namespace dxup::legacy {
     ID3D11SamplerState*      d3dSampler(uint32_t sampler, bool compare);
     void bindTargets();
     void bindViewport();
+    void updateFogDepth();
+    bool preTransformed() const { return (m_ffpFvf & FvfPositionMask) == FvfXyzRhw; }
+    // Pre-transformed vertices and a part of the depth range (bindViewport).
+    bool needsWholeDepth() const { return preTransformed() && (m_viewport.minZ != 0.0f || m_viewport.maxZ != 1.0f); }
     void bindTextures();
     // Whether the depth buffer is bound read-only: a depth texture a sampler
     // has, with neither depth nor stencil written.
@@ -800,6 +817,7 @@ namespace dxup::legacy {
     uint64_t                        m_ffpPixelSetup = 0;
     Ref<ID3D11VertexShader>         m_quadVs;
     Ref<ID3D11PixelShader>          m_clearPs;
+    Ref<ID3D11PixelShader>          m_clearTargetsPs;   // into every target
     Ref<ID3D11PixelShader> m_depthResolvePs;
     Ref<ID3D11DepthStencilState> m_depthResolveState;
     Ref<ID3D11PixelShader>          m_blitPs;
@@ -1046,6 +1064,7 @@ namespace dxup::legacy {
     uint32_t m_shadowMask = 0;              // samplers with depth textures compared
     uint32_t m_fetch4Asked = 0;             // samplers with 'GET4' set (updateFetch4)
     uint32_t m_fetch4Mask = 0;              // and those of them fetching four texels
+    uint32_t m_borderMask = 0;              // samplers with a border address mode: their state depends on the texture
 
     // What changed since the last draw: draws set only that on D3D11.
     enum Dirty : uint32_t {
@@ -1058,6 +1077,9 @@ namespace dxup::legacy {
       DirtyAll        = 0x3fu,
     };
     uint32_t m_dirty = DirtyAll;
+    bool m_drawsLines = false;     // the draw's primitives (rasterizerState)
+    bool m_fogOfDepth = true;      // table fog takes the depth, not w (updateFogDepth)
+    bool m_boundWholeDepth = false; // the viewport for pre-transformed vertices (bindViewport)
     uint32_t m_textureDirtyMask = 0xfffff;
     uint32_t m_samplerDirtyMask = 0xfffff;
     // Samplers whose texture is a bound target: bound again each draw

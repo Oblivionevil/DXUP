@@ -11,6 +11,7 @@ foreach shader : [
     ['ffp_flat_ps', 'ps_5_0', 'ps_main', '/DFFP_FLAT=1'],
     ['quad_vs', 'vs_5_0', 'quad_vs'],
     ['clear_ps', 'ps_5_0', 'clear_ps'],
+    ['clear_targets_ps', 'ps_5_0', 'clear_targets_ps'],
     ['blit_ps', 'ps_5_0', 'blit_ps'],
     ['blit_under_ps', 'ps_5_0', 'blit_under_ps'],
     ['depth_resolve_ps', 'ps_5_0', 'depth_resolve_ps'],

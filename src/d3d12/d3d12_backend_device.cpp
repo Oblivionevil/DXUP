@@ -1729,12 +1729,17 @@ namespace dxup::d3d12 {
     for (uint32_t i = 0; i < perSegment; i++)
       list->BeginQuery(m_slots[first + i].heap, gpuQueryType(i), m_slots[first + i].index);
     m_segments++;
+    m_segmentOpen = true;
     return true;
   }
 
   void D3D12BackendQuery::endSegment(CommandListRecorder* list, std::vector<D3D12QueryResolve>& resolves) {
-    if (!m_segments)
+    // Ended already: between two command lists, or while DXUP draws for
+    // itself. A query the application drops meanwhile was ended again, on a
+    // closed list.
+    if (!m_segments || !m_segmentOpen)
       return;
+    m_segmentOpen = false;
     const uint32_t perSegment = slotsPerSegment();
     const uint32_t first = (m_segments - 1) * perSegment;
     for (uint32_t i = 0; i < perSegment; i++) {
@@ -4483,6 +4488,17 @@ namespace dxup::d3d12 {
       }
     }
 
+    // Whether the first target blends with both of the pixel shader's outputs.
+    bool dualSourceBlending(const GraphicsPipelineDesc& desc) {
+      const RenderTargetBlendDesc& first = desc.blendState.renderTargets[0];
+      auto dualSource = [](BlendFactor factor) {
+        return factor == BlendFactor::Src1Color || factor == BlendFactor::InvSrc1Color
+          || factor == BlendFactor::Src1Alpha || factor == BlendFactor::InvSrc1Alpha;
+      };
+      return first.blendEnable && (dualSource(first.srcBlend) || dualSource(first.dstBlend)
+        || dualSource(first.srcBlendAlpha) || dualSource(first.dstBlendAlpha));
+    }
+
     // What of each pixel shader output (o0-o7) reaches its target: the
     // format's channels the write mask lets through, alpha also when the
     // blend or alpha to coverage reads it; nothing without a target (depth
@@ -4491,15 +4507,10 @@ namespace dxup::d3d12 {
     // (dual-source blending reads o1 whole).
     bool pixelOutputMasks(const GraphicsPipelineDesc& desc, uint8_t masks[8]) {
       const RenderTargetBlendDesc& first = desc.blendState.renderTargets[0];
-      auto dualSource = [](BlendFactor factor) {
-        return factor == BlendFactor::Src1Color || factor == BlendFactor::InvSrc1Color
-          || factor == BlendFactor::Src1Alpha || factor == BlendFactor::InvSrc1Alpha;
-      };
       auto readsAlpha = [](BlendFactor factor) {
         return factor == BlendFactor::SrcAlpha || factor == BlendFactor::InvSrcAlpha || factor == BlendFactor::SrcAlphaSat;
       };
-      if (first.blendEnable && (dualSource(first.srcBlend) || dualSource(first.dstBlend)
-       || dualSource(first.srcBlendAlpha) || dualSource(first.dstBlendAlpha)))
+      if (dualSourceBlending(desc))
         return false;
       bool any = false;
       for (uint32_t i = 0; i < 8; i++) {
@@ -5201,8 +5212,12 @@ namespace dxup::d3d12 {
       desc.numRenderTargets > 2 ? static_cast<uint32_t>(desc.rtvFormats[2]) : 0u,
       desc.numRenderTargets > 3 ? static_cast<uint32_t>(desc.rtvFormats[3]) : 0u);
     // Render targets
-    psoDesc.NumRenderTargets = desc.numRenderTargets;
-    for (uint32_t i = 0; i < desc.numRenderTargets; i++)
+    // Dual source blending takes one target. A game that leaves others bound
+    // gets the first drawn, as with Direct3D 11's drivers (the rest is
+    // undefined there); Direct3D 12 makes no pipeline of several.
+    const uint32_t targetCount = dualSourceBlending(desc) ? (std::min)(desc.numRenderTargets, 1u) : desc.numRenderTargets;
+    psoDesc.NumRenderTargets = targetCount;
+    for (uint32_t i = 0; i < targetCount; i++)
       psoDesc.RTVFormats[i] = desc.rtvFormats[i];
     psoDesc.DSVFormat = desc.dsvFormat;
 

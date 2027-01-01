@@ -28,11 +28,13 @@ namespace dxup::vblank {
     using OpenAdapterFn = LONG (APIENTRY*)(OpenAdapter*);
     using WaitFn = LONG (APIENTRY*)(const WaitVerticalBlank*);
     using ScanLineFn = LONG (APIENTRY*)(ScanLine*);
+    using CloseAdapterFn = LONG (APIENTRY*)(const Handle*);   // (a structure of the handle alone)
 
     struct Kernel {
       OpenAdapterFn open = nullptr;
       WaitFn        wait = nullptr;
       ScanLineFn    scanLine = nullptr;
+      CloseAdapterFn close = nullptr;
       std::mutex    mutex;
       std::unordered_map<HMONITOR, OpenAdapter> displays;   // adapter 0: not to be had
     };
@@ -43,6 +45,7 @@ namespace dxup::vblank {
           k->open = reinterpret_cast<OpenAdapterFn>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromGdiDisplayName"));
           k->wait = reinterpret_cast<WaitFn>(GetProcAddress(gdi, "D3DKMTWaitForVerticalBlankEvent"));
           k->scanLine = reinterpret_cast<ScanLineFn>(GetProcAddress(gdi, "D3DKMTGetScanLine"));
+          k->close = reinterpret_cast<CloseAdapterFn>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
         }
         return k;
       }();
@@ -74,11 +77,17 @@ namespace dxup::vblank {
       return display.adapter != 0;
     }
 
-    // The mode or the adapter changed: opened again for the next call.
-    void forget(HMONITOR monitor) {
+    // The mode or the adapter changed, or the display is off: opened again
+    // for the next call. (A game may ask all the time meanwhile.)
+    void forget(HMONITOR monitor, Handle adapter) {
       Kernel& k = kernel();
       std::lock_guard<std::mutex> lock(k.mutex);
-      k.displays.erase(monitor);
+      const auto it = k.displays.find(monitor);
+      if (it == k.displays.end() || it->second.adapter != adapter)
+        return;   // another thread did
+      k.displays.erase(it);
+      if (k.close)
+        k.close(&adapter);
     }
   }
 
@@ -90,7 +99,7 @@ namespace dxup::vblank {
     const WaitVerticalBlank args = { display.adapter, 0, display.source };
     if (kernel().wait(&args) >= 0)
       return true;
-    forget(monitor);
+    forget(monitor, display.adapter);
     return false;
   }
 
@@ -101,7 +110,7 @@ namespace dxup::vblank {
       return false;
     ScanLine args = { display.adapter, display.source, FALSE, 0 };
     if (kernel().scanLine(&args) < 0) {
-      forget(monitor);
+      forget(monitor, display.adapter);
       return false;
     }
     inVerticalBlank = args.inVerticalBlank != FALSE;

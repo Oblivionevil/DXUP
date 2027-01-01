@@ -1274,6 +1274,11 @@ namespace dxup {
       if (m_state.rs.numScissorRects == NumRects
        && (!NumRects || std::memcmp(m_state.rs.scissorRects, pRects, sizeof(D3D11_RECT) * NumRects) == 0))
         return;
+      // Nor any of them with one inside out: the rects before stay (interfaces
+      // clip what is scrolled out of sight so; an empty one draws nothing).
+      for (UINT i = 0; i < NumRects; i++)
+        if (pRects[i].left > pRects[i].right || pRects[i].top > pRects[i].bottom)
+          return;
 
       m_state.rs.numScissorRects = NumRects;
       if (pRects && NumRects > 0) {
@@ -1513,7 +1518,7 @@ namespace dxup {
       if (!prepareRecorded(RecordOp::DrawAuto, 0, 1, 0, 0)) return;
       flushPendingBufferUpdates();
       rebindGraphicsDrawState();
-      m_backendCtx->drawAuto(vertexBuffer, stride);
+      m_backendCtx->drawAuto(vertexBuffer, stride, m_state.ia.vertexOffsets[0]);
     }
 
     void STDMETHODCALLTYPE DrawInstancedIndirect(

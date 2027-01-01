@@ -4528,6 +4528,514 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     }
   }
 
+  // ---- Rules found by comparing random states with Windows' drivers ----
+
+  // Cells of 4x4 pixels, 16 to a row (up to 192), each a small question.
+  void cellViewport(IDirect3DDevice9* d, int cell, float minZ = 0.0f, float maxZ = 1.0f) {
+    const D3DVIEWPORT9 v = { DWORD(cell % 16) * 4, DWORD(cell / 16) * 4, 4, 4, minZ, maxZ };
+    d->SetViewport(&v);
+  }
+
+  void setFloat(IDirect3DDevice9* d, D3DRENDERSTATETYPE state, float value) {
+    DWORD bits;
+    std::memcpy(&bits, &value, 4);
+    d->SetRenderState(state, bits);
+  }
+
+  // Only the color of one argument, as it is.
+  void showArgument(IDirect3DDevice9* d, DWORD argument) {
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, argument);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, argument);
+    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+  }
+
+  // Lines and wireframe triangles are one pixel wide (DXUP drew them as
+  // rectangles 1.4 pixels wide), into multisampled targets too when
+  // D3DRS_MULTISAMPLEANTIALIAS is off (on, they are smooth).
+  bool sceneLineWidth(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    const auto lines = [&] {
+      TLVertex v[16];
+      for (int i = 0; i < 8; i++) {
+        const float angle = 0.21f + float(i) * 0.39f;
+        v[i * 2] = { 16.3f, 12.4f, 0.5f, 1.0f, 0xffffffffu };
+        v[i * 2 + 1] = { 16.3f + 11.0f * std::cos(angle), 12.4f + 11.0f * std::sin(angle), 0.5f, 1.0f, 0xff40ff80u };
+      }
+      d->DrawPrimitiveUP(D3DPT_LINELIST, 8, v, sizeof(TLVertex));
+      const TLVertex triangle[3] = { { 2.2f, 26.1f, 0.5f, 1.0f, 0xffff8040u }, { 29.6f, 31.7f, 0.5f, 1.0f, 0xffff8040u }, { 9.4f, 45.3f, 0.5f, 1.0f, 0xffff8040u } };
+      d->SetRenderState(D3DRS_FILLMODE, D3DFILL_WIREFRAME);
+      d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(TLVertex));
+      d->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+      d->DrawPrimitiveUP(D3DPT_LINESTRIP, 2, triangle, sizeof(TLVertex));
+    };
+    lines();
+    IDirect3DSurface9 *samples = nullptr, *back = nullptr;
+    if (SUCCEEDED(d->CreateRenderTarget(kWidth / 2, kHeight, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_4_SAMPLES, 0, FALSE, &samples, nullptr))
+     && SUCCEEDED(d->GetRenderTarget(0, &back))) {
+      IDirect3DSurface9* depth = nullptr;
+      d->GetDepthStencilSurface(&depth);
+      d->SetDepthStencilSurface(nullptr);
+      d->SetRenderTarget(0, samples);
+      d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+      d->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, FALSE);
+      lines();
+      d->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, TRUE);
+      d->SetRenderTarget(0, back);
+      d->SetDepthStencilSurface(depth);
+      const RECT right = { LONG(kWidth / 2), 0, LONG(kWidth), LONG(kHeight) };
+      d->StretchRect(samples, nullptr, back, &right, D3DTEXF_NONE);
+      if (depth) depth->Release();
+    }
+    if (samples) samples->Release();
+    if (back) back->Release();
+    return samples != nullptr;
+  }
+
+  // Clears of a part (viewport, scissor, rectangles) reach every bound
+  // target; sRGB writing counts for the first only, in clears and draws; and
+  // 16-bit targets keep the upper bits of a clear's color.
+  bool sceneClearTargets(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const auto code = compile("struct O { float4 a : COLOR0; float4 b : COLOR1; }; O main() { O o; o.a = o.b = float4(0.2, 0.5, 0.8, 1); return o; }", "ps_2_0");
+    IDirect3DPixelShader9* shader = nullptr;
+    IDirect3DSurface9 *back = nullptr, *depth = nullptr;
+    if (code.empty() || FAILED(d->CreatePixelShader(code.data(), &shader)))
+      return false;
+    d->GetRenderTarget(0, &back);
+    d->GetDepthStencilSurface(&depth);
+    d->SetDepthStencilSurface(nullptr);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    int column = 0;
+    const auto show = [&](IDirect3DTexture9* texture) {
+      IDirect3DSurface9* surface = nullptr;
+      texture->GetSurfaceLevel(0, &surface);
+      const RECT to = { (column % 4) * 16, (column / 4) * 16, (column % 4) * 16 + 16, (column / 4) * 16 + 16 };
+      d->StretchRect(surface, nullptr, back, &to, D3DTEXF_NONE);
+      surface->Release();
+      column++;
+    };
+    IDirect3DTexture9* targets[2] = {};
+    IDirect3DSurface9* surfaces[2] = {};
+    for (int i = 0; i < 2; i++) {
+      if (FAILED(d->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &targets[i], nullptr)))
+        return false;
+      targets[i]->GetSurfaceLevel(0, &surfaces[i]);
+    }
+    for (DWORD srgb = 0; srgb < 2; srgb++) {
+      d->SetRenderTarget(0, surfaces[0]);
+      d->SetRenderTarget(1, surfaces[1]);
+      d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+      d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff203040u, 1.0f, 0);
+      d->SetRenderState(D3DRS_SRGBWRITEENABLE, srgb);
+      const D3DRECT rects[2] = { { 1, 1, 5, 6 }, { 7, 2, 11, 5 } };
+      d->Clear(2, rects, D3DCLEAR_TARGET, 0xff804020u, 1.0f, 0);
+      const D3DVIEWPORT9 part = { 2, 8, 6, 5, 0.0f, 1.0f }, whole = { 0, 0, 16, 16, 0.0f, 1.0f };
+      d->SetViewport(&part);
+      d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff40a060u, 1.0f, 0);
+      d->SetViewport(&whole);
+      const RECT scissor = { 9, 7, 13, 11 };
+      d->SetScissorRect(&scissor);
+      d->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+      d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff6080e0u, 1.0f, 0);
+      d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+      d->SetPixelShader(shader);
+      d->SetFVF(D3DFVF_XYZRHW);
+      const float v[4][4] = { { 9.5f, 12.5f, 0.5f, 1 }, { 15.5f, 12.5f, 0.5f, 1 }, { 9.5f, 15.5f, 0.5f, 1 }, { 15.5f, 15.5f, 0.5f, 1 } };
+      d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, 16);
+      d->SetPixelShader(nullptr);
+      d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+      d->SetRenderTarget(1, nullptr);
+      show(targets[0]);
+      show(targets[1]);
+    }
+    for (D3DFORMAT format : { D3DFMT_R5G6B5, D3DFMT_A1R5G5B5, D3DFMT_X1R5G5B5 }) {
+      IDirect3DTexture9* sixteen = nullptr;
+      if (FAILED(d->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &sixteen, nullptr))) {
+        column++;
+        continue;
+      }
+      IDirect3DSurface9* surface = nullptr;
+      sixteen->GetSurfaceLevel(0, &surface);
+      d->SetRenderTarget(0, surface);
+      d->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff4cc05cu, 1.0f, 0);
+      const D3DRECT rect = { 0, 0, 16, 5 };
+      d->Clear(1, &rect, D3DCLEAR_TARGET, 0xffc05cdcu, 1.0f, 0);
+      const RECT fill = { 0, 10, 16, 16 };
+      d->ColorFill(surface, &fill, 0xff5cdc4cu);
+      surface->Release();
+      show(sixteen);
+      sixteen->Release();
+    }
+    d->SetRenderTarget(0, back);
+    d->SetDepthStencilSurface(depth);
+    for (int i = 0; i < 2; i++) {
+      surfaces[i]->Release();
+      targets[i]->Release();
+    }
+    shader->Release();
+    if (depth) depth->Release();
+    back->Release();
+    return true;
+  }
+
+  // The specular color the texture stages see: with lighting its alpha is the
+  // material source's, without D3DRS_SPECULARENABLE the vertex's color stays.
+  bool sceneSpecularColor(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const D3DMATRIX one = identity();
+    for (D3DTRANSFORMSTATETYPE t : { D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION })
+      d->SetTransform(t, &one);
+    D3DMATERIAL9 material = { { 0.5f, 0.4f, 0.3f, 0.2f }, { 0.1f, 0.2f, 0.3f, 0.6f }, { 0.7f, 0.6f, 0.5f, 0.9f }, { 0.05f, 0.1f, 0.15f, 0.35f }, 4.0f };
+    d->SetMaterial(&material);
+    D3DLIGHT9 light = {};
+    light.Type = D3DLIGHT_DIRECTIONAL;
+    light.Diffuse = light.Specular = { 0.5f, 0.5f, 0.5f, 0.5f };
+    light.Direction = { 0.0f, 0.0f, 1.0f };
+    d->SetLight(0, &light);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_AMBIENT, 0x20202020u);
+    d->SetRenderState(D3DRS_TEXTUREFACTOR, 0xffffffffu);
+    struct Full { float p[3], n[3]; DWORD c, s; };
+    struct Part { float p[3], n[3]; DWORD c; };
+    int cell = 0;
+    for (int part = 0; part < 2; part++)
+      for (int lit = 0; lit < 3; lit++)
+        for (DWORD enable = 0; enable < 2; enable++)
+          for (DWORD source = 0; source < 3; source++)
+            for (DWORD op : { DWORD(D3DTOP_SELECTARG1), DWORD(D3DTOP_MODULATEALPHA_ADDCOLOR) }) {   // color, color + alpha
+              Full v[4];
+              Part w[4];
+              for (int i = 0; i < 4; i++) {
+                v[i] = { { i & 1 ? 1.0f : -1.0f, i & 2 ? 1.0f : -1.0f, 0.5f }, { 0, 0, -1 }, 0x40302010u, 0x80604020u };
+                std::memcpy(&w[i], &v[i], sizeof(Part));
+              }
+              d->SetRenderState(D3DRS_LIGHTING, lit > 0);
+              d->LightEnable(0, lit == 2);
+              d->SetRenderState(D3DRS_SPECULARENABLE, enable);
+              d->SetRenderState(D3DRS_SPECULARMATERIALSOURCE, source);
+              showArgument(d, D3DTA_SPECULAR);
+              d->SetTextureStageState(0, D3DTSS_COLOROP, op);
+              d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+              cellViewport(d, cell++);
+              d->SetFVF(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | (part ? 0 : D3DFVF_SPECULAR));
+              d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, part ? static_cast<const void*>(w) : v, part ? sizeof(Part) : sizeof(Full));
+            }
+    // The stages' result plus the specular color is clamped as a whole.
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_SPECULARENABLE, TRUE);
+    d->SetRenderState(D3DRS_TEXTUREFACTOR, 0xd0c0a0f0u);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    d->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_SPECULAR);
+    for (DWORD op : { DWORD(D3DTOP_SUBTRACT), DWORD(D3DTOP_ADDSIGNED), DWORD(D3DTOP_ADDSIGNED2X), DWORD(D3DTOP_ADD) }) {
+      struct { float p[3]; DWORD c, s; } v[4];
+      for (int i = 0; i < 4; i++)
+        v[i] = { { i & 1 ? 1.0f : -1.0f, i & 2 ? 1.0f : -1.0f, 0.5f }, 0x40103050u, 0x80a0f0c0u };
+      d->SetTextureStageState(0, D3DTSS_COLOROP, op);
+      cellViewport(d, cell++);
+      d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(v[0]));
+    }
+    return true;
+  }
+
+  // Table fog takes w where the projection matrix gives a range of w, else
+  // the depth (in the viewport's range): transformed vertices and vertex
+  // shaders too. (An infinitely far plane gives no range.)
+  bool sceneFogDepth(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const auto vsCode = compile("float4 k : register(c0); struct O { float4 p : POSITION; float4 c : COLOR0; };"
+                                "O main(float4 p : POSITION, float4 c : COLOR0) { O o; o.p = float4(p.xy * k.y, k.x * k.y, k.y); o.c = c; return o; }", "vs_2_0");
+    const auto psCode = compile("float4 main(float4 c : COLOR0) : COLOR { return c; }", "ps_2_0");
+    IDirect3DVertexShader9* vs = nullptr;
+    IDirect3DPixelShader9* ps = nullptr;
+    if (vsCode.empty() || psCode.empty() || FAILED(d->CreateVertexShader(vsCode.data(), &vs)) || FAILED(d->CreatePixelShader(psCode.data(), &ps)))
+      return false;
+    const float k[4] = { 0.25f, 2.0f, 0.0f, 0.0f };
+    d->SetVertexShaderConstantF(0, k, 1);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    d->SetRenderState(D3DRS_FOGENABLE, TRUE);
+    d->SetRenderState(D3DRS_FOGCOLOR, 0);
+    setFloat(d, D3DRS_FOGSTART, 0.0f);
+    setFloat(d, D3DRS_FOGEND, 4.0f);
+    setFloat(d, D3DRS_FOGDENSITY, 0.5f);
+    showArgument(d, D3DTA_DIFFUSE);
+    int cell = 0;
+    for (int projection = 0; projection < 5; projection++) {
+      D3DMATRIX p = {};
+      p._11 = p._22 = 1.0f;
+      float eye = 2.0f, size = 2.0f;
+      if (projection == 0) { p._33 = 0.5f; p._44 = 1.0f; eye = 0.5f; size = 1.0f; }                       // orthographic
+      else if (projection == 1) { p._33 = 1.25f; p._43 = -2.0f; p._34 = 1.0f; }                           // perspective
+      else if (projection == 2) { p._33 = 1.0f; p._43 = -1.5f; p._34 = 1.0f; }                            // infinitely far
+      else if (projection == 3) { p._33 = -0.75f; p._43 = 2.0f; p._34 = 1.0f; }                           // reversed
+      else { p._33 = 0.5f; p._44 = 2.0f; p._11 = p._22 = 2.0f; eye = 1.0f; size = 1.0f; }                 // w 2
+      d->SetTransform(D3DTS_PROJECTION, &p);
+      for (int kind = 0; kind < 3; kind++)
+        for (int shader = 0; shader < 2; shader++)
+          for (DWORD mode : { DWORD(D3DFOG_EXP), DWORD(D3DFOG_EXP2), DWORD(D3DFOG_LINEAR) })
+            for (int range = 0; range < 2; range++) {
+              struct { float x, y, z; DWORD c; } v[4];
+              TLVertex t[4];
+              const float x0 = float(cell % 16) * 4 - 0.5f, y0 = float(cell / 16) * 4 - 0.5f;
+              for (int i = 0; i < 4; i++) {
+                v[i] = { i & 1 ? size : -size, i & 2 ? size : -size, eye, 0xffffffffu };
+                t[i] = { i & 1 ? x0 + 4 : x0, i & 2 ? y0 + 4 : y0, 0.25f, 0.5f, 0xffffffffu };
+              }
+              // (Transformed vertices' own depth, whatever the range: not so here.)
+              cellViewport(d, cell++, range && kind != 1 ? 0.5f : 0.0f);
+              d->SetRenderState(D3DRS_FOGTABLEMODE, mode);
+              d->SetVertexShader(kind == 2 ? vs : nullptr);
+              d->SetPixelShader(shader ? ps : nullptr);
+              d->SetFVF((kind == 1 ? D3DFVF_XYZRHW : D3DFVF_XYZ) | D3DFVF_DIFFUSE);
+              d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, kind == 1 ? static_cast<const void*>(t) : v, kind == 1 ? sizeof(t[0]) : sizeof(v[0]));
+            }
+    }
+    d->SetVertexShader(nullptr);
+    d->SetPixelShader(nullptr);
+    vs->Release();
+    ps->Release();
+    return true;
+  }
+
+  // The depth of transformed vertices is kept within the viewport's range,
+  // not clipped: a HUD at 0.5 drawn after a weapon into depths 0 to 0.1 stays.
+  bool sceneTransformedDepth(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 0.45f, 0);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    int cell = 0;
+    const float ranges[4][2] = { { 0.0f, 1.0f }, { 0.0f, 0.1f }, { 0.5f, 1.0f }, { 0.3f, 0.3f } };
+    for (const auto& range : ranges)
+      for (DWORD func : { DWORD(D3DCMP_ALWAYS), DWORD(D3DCMP_LESS), DWORD(D3DCMP_GREATER) })
+        for (float z : { -0.3f, 0.05f, 0.2f, 0.5f, 0.95f, 1.4f }) {
+          const float x0 = float(cell % 16) * 4 - 0.5f, y0 = float(cell / 16) * 4 - 0.5f;
+          TLVertex t[4];
+          for (int i = 0; i < 4; i++)
+            t[i] = { i & 1 ? x0 + 4 : x0, i & 2 ? y0 + 4 : y0, z, 1.0f, 0xff40c0ffu };
+          cellViewport(d, cell++, range[0], range[1]);
+          d->SetRenderState(D3DRS_ZFUNC, func);
+          d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, t, sizeof(TLVertex));
+        }
+    return true;
+  }
+
+  // The minification filter counts without a mip filter too: point beside
+  // linear, textures drawn smaller and larger.
+  bool sceneFilterWithoutMips(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    IDirect3DTexture9* texture = nullptr;
+    if (FAILED(d->CreateTexture(64, 64, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr)))
+      return false;
+    D3DLOCKED_RECT rect;
+    texture->LockRect(0, &rect, nullptr, 0);
+    for (int y = 0; y < 64; y++)
+      for (int x = 0; x < 64; x++)
+        reinterpret_cast<DWORD*>(static_cast<BYTE*>(rect.pBits) + y * rect.Pitch)[x] = 0xff000000u | (x * 4) << 16 | (y * 4) << 8 | ((x ^ y) & 1 ? 0xf0u : 0x10u);
+    texture->UnlockRect(0);
+    d->SetTexture(0, texture);
+    showArgument(d, D3DTA_TEXTURE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    const float scales[4] = { 0.31f, 0.83f, 1.27f, 1.9f };
+    for (int i = 0; i < 16; i++) {
+      d->SetSamplerState(0, D3DSAMP_MAGFILTER, i & 4 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+      d->SetSamplerState(0, D3DSAMP_MINFILTER, i & 8 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+      const float x = float(i % 4) * 16 - 0.5f, y = float(i / 4) * 12 - 0.5f, u = 16 * scales[i % 4] / 64, w = 12 * scales[i % 4] / 64;
+      const float v[4][6] = { { x, y, 0.5f, 1, 0.1f, 0.1f }, { x + 16, y, 0.5f, 1, 0.1f + u, 0.1f }, { x, y + 12, 0.5f, 1, 0.1f, 0.1f + w }, { x + 16, y + 12, 0.5f, 1, 0.1f + u, 0.1f + w } };
+      d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, 24);
+    }
+    d->SetTexture(0, nullptr);
+    texture->Release();
+    return true;
+  }
+
+  // Texture coordinates of the fixed vertex stage: components neither given
+  // nor made are 0, a transform keeps as many as it counts, projected ones
+  // have the last in w; transformed vertices pass their own sets on, whatever
+  // the stages generate (a HUD after reflections); sphere maps. Into pixel
+  // shaders (first half: xy, second: zw), and a second scene through the
+  // fixed pixel stages.
+  bool coordinateCells(IDirect3DDevice9* d, bool fixedPixels) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    IDirect3DPixelShader9* shaders[2] = {};
+    IDirect3DTexture9* ramp = nullptr;
+    if (fixedPixels) {
+      if (FAILED(d->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &ramp, nullptr)))
+        return false;
+      D3DLOCKED_RECT rect;
+      ramp->LockRect(0, &rect, nullptr, 0);
+      for (DWORD y = 0; y < 256; y++)
+        for (DWORD x = 0; x < 256; x++)
+          reinterpret_cast<DWORD*>(static_cast<BYTE*>(rect.pBits) + y * rect.Pitch)[x] = 0xff000000u | x << 16 | y << 8;
+      ramp->UnlockRect(0);
+      d->SetTexture(0, ramp);
+      showArgument(d, D3DTA_TEXTURE);
+      for (D3DSAMPLERSTATETYPE s : { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV })
+        d->SetSamplerState(0, s, D3DTADDRESS_CLAMP);
+    } else {
+      const char* const sources[2] = { "float4 main(float4 t : TEXCOORD0) : COLOR { return float4(t.xy * 0.4 + 0.3, 0, 1); }",
+                                       "float4 main(float4 t : TEXCOORD0) : COLOR { return float4(t.zw * 0.4 + 0.3, 1, 1); }" };
+      for (int i = 0; i < 2; i++) {
+        const auto code = compile(sources[i], "ps_2_0");
+        if (code.empty() || FAILED(d->CreatePixelShader(code.data(), &shaders[i])))
+          return false;
+      }
+    }
+    const D3DMATRIX one = identity();
+    for (D3DTRANSFORMSTATETYPE t : { D3DTS_WORLD, D3DTS_VIEW, D3DTS_PROJECTION })
+      d->SetTransform(t, &one);
+    D3DMATRIX m = identity();
+    m._31 = 0.1f; m._32 = 0.2f; m._41 = 0.05f; m._42 = 0.06f; m._43 = 0.7f; m._34 = 0.1f; m._44 = 0.9f;
+    d->SetTransform(D3DTS_TEXTURE0, &m);
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    int cell = 0;
+    const DWORD sizes[4] = { D3DFVF_TEXCOORDSIZE1(0), D3DFVF_TEXCOORDSIZE2(0), D3DFVF_TEXCOORDSIZE3(0), D3DFVF_TEXCOORDSIZE4(0) };
+    const auto draw = [&](bool transformed, int size, DWORD flags, DWORD index) {
+      for (int half = 0; half < (fixedPixels ? 1 : 2); half++) {
+        const float x0 = float(cell % 16) * 4 - 0.5f, y0 = float(cell / 16) * 4 - 0.5f;
+        std::vector<float> v;
+        for (int i = 0; i < 4; i++) {
+          const float x = i & 1 ? 1.0f : -1.0f, y = i & 2 ? 1.0f : -1.0f;
+          if (transformed)
+            for (float f : { x0 + (x + 1) * 2, y0 + (y + 1) * 2, 0.5f, 1.0f }) v.push_back(f);
+          else
+            for (float f : { x, y, 0.5f, 0.6f, 0.0f, 0.8f }) v.push_back(f);
+          for (int c = 0; c < size; c++) v.push_back(0.2f + float(c) * 0.15f);
+        }
+        cellViewport(d, cell++);
+        d->SetPixelShader(fixedPixels ? nullptr : shaders[half]);
+        d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, flags);
+        d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, index);
+        d->SetFVF((transformed ? D3DFVF_XYZRHW : D3DFVF_XYZ | D3DFVF_NORMAL) | D3DFVF_TEX1 | sizes[size - 1]);
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v.data(), UINT(v.size()));
+      }
+    };
+    const DWORD P = D3DTTFF_PROJECTED;
+    for (int size = 1; size <= 4; size++)
+      for (DWORD flags : { DWORD(D3DTTFF_DISABLE), DWORD(D3DTTFF_COUNT2), DWORD(D3DTTFF_COUNT3), DWORD(D3DTTFF_COUNT4), D3DTTFF_COUNT2 | P, D3DTTFF_COUNT3 | P, D3DTTFF_COUNT4 | P }) {
+        // (A single coordinate transformed has q 0 here: no result.)
+        if (size > 1 || !(flags & P))
+          draw(false, size, flags, 0);
+        if (size == 3)
+          draw(true, size, flags, 0);
+      }
+    for (DWORD index : { DWORD(D3DTSS_TCI_CAMERASPACENORMAL), DWORD(D3DTSS_TCI_CAMERASPACEPOSITION), DWORD(D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR), DWORD(D3DTSS_TCI_SPHEREMAP) }) {
+      draw(false, 2, D3DTTFF_DISABLE, index);
+      draw(false, 2, D3DTTFF_COUNT3, index);
+      draw(true, 2, D3DTTFF_DISABLE, index);
+      draw(true, 2, D3DTTFF_COUNT2, index);
+    }
+    d->SetPixelShader(nullptr);
+    d->SetTexture(0, nullptr);
+    for (auto* shader : shaders)
+      if (shader) shader->Release();
+    if (ramp) ramp->Release();
+    return true;
+  }
+  bool sceneCoordinatesShader(IDirect3DDevice9* d) { return coordinateCells(d, false); }
+  bool sceneCoordinatesFixed(IDirect3DDevice9* d) { return coordinateCells(d, true); }
+
+  // D3DSAMP_SRGBTEXTURE of volume textures (color tables), by format.
+  bool sceneSrgbVolume(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const auto code = compile("sampler3D s : register(s0); float4 main(float2 t : TEXCOORD0) : COLOR { return tex3D(s, float3(t, 0.5)); }", "ps_2_0");
+    IDirect3DPixelShader9* shader = nullptr;
+    if (code.empty() || FAILED(d->CreatePixelShader(code.data(), &shader)))
+      return false;
+    d->SetPixelShader(shader);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    int cell = 0;
+    for (D3DFORMAT format : { D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8, D3DFMT_DXT1, D3DFMT_DXT5, D3DFMT_L8 }) {
+      IDirect3DVolumeTexture9* texture = nullptr;
+      if (FAILED(d->CreateVolumeTexture(4, 4, 4, 1, 0, format, D3DPOOL_MANAGED, &texture, nullptr))) {
+        cell += 2;
+        continue;
+      }
+      const bool block = format == D3DFMT_DXT1 || format == D3DFMT_DXT5;
+      const UINT row = format == D3DFMT_DXT1 ? 8 : block || format != D3DFMT_L8 ? 16 : 4;
+      D3DLOCKED_BOX box;
+      texture->LockBox(0, &box, nullptr, 0);
+      for (UINT z = 0; z < 4; z++)
+        for (UINT y = 0; y < (block ? 1u : 4u); y++)
+          for (UINT x = 0; x < row; x++)
+            static_cast<BYTE*>(box.pBits)[z * box.SlicePitch + y * box.RowPitch + x] = block ? BYTE(x % 8 < 4 ? 0x5a : 0) : BYTE(0x30 + x * 4);
+      texture->UnlockBox(0);
+      d->SetTexture(0, texture);
+      for (DWORD srgb = 0; srgb < 2; srgb++) {
+        d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, srgb);
+        const float x = float(cell % 16) * 4 - 0.5f, y = float(cell / 16) * 4 - 0.5f;
+        const float v[4][6] = { { x, y, 0.5f, 1, 0, 0 }, { x + 4, y, 0.5f, 1, 1, 0 }, { x, y + 4, 0.5f, 1, 0, 1 }, { x + 4, y + 4, 0.5f, 1, 1, 1 } };
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, 24);
+        cell++;
+      }
+      d->SetTexture(0, nullptr);
+      texture->Release();
+    }
+    d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+    d->SetPixelShader(nullptr);
+    shader->Release();
+    return true;
+  }
+
+  // D3DSAMP_BORDERCOLOR as shaders read it, by the texture's format (those
+  // DXUP's views read from other channels), the texture changed alone.
+  bool sceneBorderFormats(IDirect3DDevice9* d) {
+    d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
+    const auto code = compile("sampler2D s : register(s0); float4 k : register(c0); float4 main(float2 t : TEXCOORD0) : COLOR { float4 c = tex2D(s, t); return k.x > 0 ? c.aaaa : c; }", "ps_2_0");
+    IDirect3DPixelShader9* shader = nullptr;
+    if (code.empty() || FAILED(d->CreatePixelShader(code.data(), &shader)))
+      return false;
+    d->SetPixelShader(shader);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_BORDER);
+    d->SetSamplerState(0, D3DSAMP_BORDERCOLOR, 0xc0402080u);
+    int cell = 0;
+    for (D3DFORMAT format : { D3DFMT_A8R8G8B8, D3DFMT_A8L8, D3DFMT_L8, D3DFMT_A8, D3DFMT_A2R10G10B10, D3DFMT_R5G6B5, D3DFMT_A1R5G5B5,
+                              D3DFMT_G16R16, D3DFMT_DXT1, D3DFMT_DXT5, D3DFMT_A8L8, D3DFMT_A8R8G8B8 }) {
+      IDirect3DTexture9* texture = nullptr;
+      if (FAILED(d->CreateTexture(4, 4, 1, 0, format, D3DPOOL_MANAGED, &texture, nullptr))) {
+        cell += 2;
+        continue;
+      }
+      D3DLOCKED_RECT rect;
+      texture->LockRect(0, &rect, nullptr, 0);
+      std::memset(rect.pBits, 0x5a, size_t(rect.Pitch) * (format == D3DFMT_DXT1 || format == D3DFMT_DXT5 ? 1 : 4));
+      texture->UnlockRect(0);
+      d->SetTexture(0, texture);
+      for (int alpha = 0; alpha < 2; alpha++, cell++) {
+        const float k[4] = { float(alpha), 0, 0, 0 };
+        d->SetPixelShaderConstantF(0, k, 1);
+        const float x = float(cell % 16) * 4 - 0.5f, y = float(cell / 16) * 4 - 0.5f;
+        const float v[4][6] = { { x, y, 0.5f, 1, 1.5f, 1.5f }, { x + 4, y, 0.5f, 1, 2, 1.5f }, { x, y + 4, 0.5f, 1, 1.5f, 2 }, { x + 4, y + 4, 0.5f, 1, 2, 2 } };
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, 24);
+      }
+      d->SetTexture(0, nullptr);
+      texture->Release();
+    }
+    d->SetPixelShader(nullptr);
+    shader->Release();
+    return true;
+  }
+
   // What each state block type holds: stage and sampler states (of stage
   // and sampler 1) in pixel, vertex and ALL blocks; lights of any index,
   // those that exist (captured again by Capture, never made by Apply); and
@@ -4913,6 +5421,16 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     { "ffp_add_ops", sceneFfpAddOps, 3 },
     { "state_block_contents", sceneStateBlockContents },
     { "getdc_alpha", sceneGetDcAlpha },
+    { "line_width", sceneLineWidth, 8 },
+    { "clear_targets", sceneClearTargets },
+    { "specular_color", sceneSpecularColor },
+    { "fog_depth", sceneFogDepth, 3 },
+    { "transformed_depth", sceneTransformedDepth },
+    { "filter_without_mips", sceneFilterWithoutMips, 3 },
+    { "coordinates_shader", sceneCoordinatesShader },
+    { "coordinates_fixed", sceneCoordinatesFixed },
+    { "srgb_volume", sceneSrgbVolume },
+    { "border_formats", sceneBorderFormats },
     { "reset_same_chain", sceneResetSameChain },
     { "constant_ranges", sceneConstantRanges },
     { "shaders_mt", sceneShaders, 2, D3DCREATE_MULTITHREADED },
@@ -5052,7 +5570,12 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
 
   // ---- Running ----
 
+  // (What reportCrash names.)
+  const char *g_running = nullptr, *g_runningOn = "";
+
   bool run(Runtime& runtime, const Scene& scene, std::vector<DWORD>& pixels, std::string& error) {
+    g_running = scene.name;
+    g_runningOn = runtime.name;
     IDirect3D9* d3d = runtime.create(D3D_SDK_VERSION);
     if (!d3d) { error = "Direct3DCreate9 failed"; return false; }
     HWND window = createWindow();
@@ -7190,7 +7713,51 @@ static int driverAnisotropy() {
   return degree > 1 ? (std::min)(degree, 16) : 0;
 }
 
+// Where a crash happened (modules and offsets), printed before the program
+// ends: children of the test run without a debugger.
+static LONG WINAPI reportCrash(EXCEPTION_POINTERS* info) {
+  static volatile LONG reported = 0;
+  if (InterlockedExchange(&reported, 1))
+    return EXCEPTION_CONTINUE_SEARCH;
+  auto print = [](const char* what, DWORD64 address) {
+    HMODULE module = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(uintptr_t(address)), &module))
+      GetModuleFileNameA(module, path, MAX_PATH);
+    const char* name = std::strrchr(path, '\\');
+    std::printf("  %s %s+0x%llx\n", what, name ? name + 1 : path,
+                static_cast<unsigned long long>(address - (module ? DWORD64(reinterpret_cast<uintptr_t>(module)) : 0)));
+  };
+  const EXCEPTION_RECORD& record = *info->ExceptionRecord;
+  std::printf("CRASH 0x%08lx in thread %lu%s%s", record.ExceptionCode, GetCurrentThreadId(),
+              record.NumberParameters >= 2 ? (record.ExceptionInformation[0] ? ", writing " : ", reading ") : "",
+              record.NumberParameters >= 2 ? "" : "\n");
+  if (record.NumberParameters >= 2)
+    std::printf("0x%llx\n", static_cast<unsigned long long>(record.ExceptionInformation[1]));
+  if (g_running)
+    std::printf("  scene %s (%s)\n", g_running, g_runningOn);
+  print("at", DWORD64(reinterpret_cast<uintptr_t>(record.ExceptionAddress)));
+#ifdef _M_X64
+  CONTEXT context = *info->ContextRecord;
+  for (int frame = 0; frame < 32 && context.Rip; frame++) {
+    DWORD64 base = 0, established = 0;
+    void* handler = nullptr;
+    if (PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &base, nullptr)) {
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &handler, &established, nullptr);
+    } else {   // A leaf.
+      context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+      context.Rsp += 8;
+    }
+    if (context.Rip)
+      print("from", context.Rip);
+  }
+#endif
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char** argv) {
+  SetUnhandledExceptionFilter(reportCrash);
   // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
   dxup::headless::installForThisThread();
   setvbuf(stdout, nullptr, _IONBF, 0);
@@ -7210,6 +7777,7 @@ int main(int argc, char** argv) {
   const char* benchShadersPath = nullptr;
   size_t benchShadersLimit = 0;
   bool childLoading = false, childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false, childWorkerSwitch = false;
+  int childRounds = 1;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
   UINT presentBack[2] = {}, presentDump = 0;
@@ -7250,6 +7818,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--selftest-child") == 0) childSelfTest = true;
     else if (std::strcmp(argv[i], "--dxup-only") == 0) dxupOnly = true;
     else if (std::strcmp(argv[i], "--worker-child") == 0) childWorker = true;
+    else if (std::strcmp(argv[i], "--rounds") == 0 && i + 1 < argc) childRounds = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--variant-child") == 0 && i + 1 < argc) variantNonce = unsigned(std::strtoul(argv[++i], nullptr, 10));
     else if (std::strcmp(argv[i], "--bench") == 0 && i + 2 < argc) { benchFrames = std::atoi(argv[i + 1]); benchDraws = std::atoi(argv[i + 2]); i += 2; }
     else if (std::strcmp(argv[i], "--bench-shaders") == 0 && i + 1 < argc) {
@@ -7374,9 +7943,20 @@ int main(int argc, char** argv) {
   // the number of scenes not as Windows draws them.
   if (childWorker) {
     int failing = 0;
+    for (int round = 0; round < childRounds; round++)
     for (const Scene& scene : kScenes) {
+      if (filter && !std::strstr(scene.name, filter))
+        continue;
       std::vector<DWORD> reference, result;
       std::string error;
+      // (With --dxup-only: crashes and hangs alone.)
+      if (dxupOnly) {
+        if (!run(dxup, scene, result, error)) {
+          std::printf("FAIL %-20s %s\n", scene.name, error.c_str());
+          failing++;
+        }
+        continue;
+      }
       if (!run(windows, scene, reference, error) || !run(dxup, scene, result, error)) {
         std::printf("FAIL %-20s %s\n", scene.name, error.c_str());
         failing++;

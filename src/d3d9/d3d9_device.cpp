@@ -1041,6 +1041,7 @@ namespace dxup::d3d9 {
       desc.volume = true;
       desc.levels = levels;
       desc.format = legacy::Format(format);
+      desc.srgb = true;
       desc.systemMemory = pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH;
       auto shared_ = makeTexture(desc);
       if (!shared_->valid())

@@ -438,6 +438,11 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"large_constant_buffer", &Dx11TestApp::testLargeConstantBuffer},
         {"tbuffer_read", &Dx11TestApp::testTbufferRead},
         {"query_released_while_active", &Dx11TestApp::testQueryReleasedWhileActive},
+        {"inverted_scissor", &Dx11TestApp::testInvertedScissor},
+        {"dual_source_alpha", &Dx11TestApp::testDualSourceAlpha},
+        {"queries_count_own_work_only", &Dx11TestApp::testQueriesCountOwnWorkOnly},
+        {"cleared_state_unbinds", &Dx11TestApp::testClearedStateUnbinds},
+        {"in_place_uav", &Dx11TestApp::testInPlaceUav},
         {"dxgi_object_identity", &Dx11TestApp::testDxgiObjectIdentity},
         {"geometry_stream_output_draw_auto", &Dx11TestApp::testGeometryStreamOutputDrawAuto},
         {"draw_auto_particles", &Dx11TestApp::testDrawAutoParticles},
@@ -6666,6 +6671,13 @@ float4 main(float4 position : SV_Position) : SV_Target { return float4(1.0f, 1.0
     // Occlusion queries released between Begin and End; the next ones work.
     bool testQueryReleasedWhileActive(std::string& error) {
       D3D11_QUERY_DESC desc = { D3D11_QUERY_OCCLUSION, 0 };
+      // The work around them is done all the same.
+      TextureTarget before, after;
+      if (!createColorTarget(8, 8, D3D11_BIND_RENDER_TARGET, before, error)
+       || !createColorTarget(8, 8, D3D11_BIND_RENDER_TARGET, after, error))
+        return false;
+      const float green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
+      m_context->ClearRenderTargetView(before.rtv.Get(), green);
       for (int i = 0; i < 8; i++) {
         ComPtr<ID3D11Query> dropped;
         if (FAILED(m_device->CreateQuery(&desc, dropped.GetAddressOf()))) {
@@ -6675,6 +6687,10 @@ float4 main(float4 position : SV_Position) : SV_Target { return float4(1.0f, 1.0
         m_context->Begin(dropped.Get());
       }
       m_context->Flush();
+      m_context->ClearRenderTargetView(after.rtv.Get(), blue);
+      if (!expectTexturePixel(before.texture.Get(), 4, 4, Rgba8{0, 255, 0, 255}, 0, error)
+       || !expectTexturePixel(after.texture.Get(), 4, 4, Rgba8{0, 0, 255, 255}, 0, error))
+        return false;
       ComPtr<ID3D11Query> query;
       if (FAILED(m_device->CreateQuery(&desc, query.GetAddressOf()))) {
         error = "CreateQuery failed";
@@ -6692,6 +6708,342 @@ float4 main(float4 position : SV_Position) : SV_Target { return float4(1.0f, 1.0
       if (hr != S_OK || samples != 0) {
         error = formatString("the next query: hr %s, %llu samples", formatHResult(hr).c_str(),
           static_cast<unsigned long long>(samples));
+        return false;
+      }
+      return true;
+    }
+
+    // A pixel shader for a triangle over the whole target.
+    bool wholeTarget(const char* pixel, ComPtr<ID3D11VertexShader>& vs, ComPtr<ID3D11PixelShader>& ps, std::string& error) {
+      static const char* kWhole = "float4 main(uint i : SV_VertexID) : SV_Position { return float4(float2(i & 2, (i << 1) & 2) * 2.0f - 1.0f, 0.5f, 1.0f); }";
+      ComPtr<ID3DBlob> code;
+      return createVertexShader(kWhole, "main", vs, code, error) && createPixelShader(pixel, "main", ps, error);
+    }
+    void drawWhole(ID3D11DeviceContext* context, ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11RenderTargetView* rtv, UINT size) {
+      const D3D11_VIEWPORT viewport = { 0, 0, float(size), float(size), 0, 1 };
+      context->OMSetRenderTargets(1, &rtv, nullptr);
+      context->RSSetViewports(1, &viewport);
+      context->IASetInputLayout(nullptr);
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      context->VSSetShader(vs, nullptr, 0);
+      context->GSSetShader(nullptr, nullptr, 0);
+      context->PSSetShader(ps, nullptr, 0);
+      context->Draw(3, 0);
+    }
+
+    // The runtime takes no scissor rectangle that is inside out, nor the rest
+    // of its call: the ones before stay.
+    bool testInvertedScissor(std::string& error) {
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      TextureTarget target;
+      if (!wholeTarget("float4 main() : SV_Target { return float4(0, 1, 0, 1); }", vs, ps, error)
+       || !createColorTarget(32, 32, D3D11_BIND_RENDER_TARGET, target, error))
+        return false;
+      D3D11_RASTERIZER_DESC desc = { D3D11_FILL_SOLID, D3D11_CULL_NONE };
+      desc.DepthClipEnable = desc.ScissorEnable = TRUE;
+      ComPtr<ID3D11RasterizerState> scissored;
+      if (FAILED(m_device->CreateRasterizerState(&desc, scissored.GetAddressOf()))) { error = "CreateRasterizerState"; return false; }
+      const float black[4] = { 0, 0, 0, 1 };
+      m_context->ClearRenderTargetView(target.rtv.Get(), black);
+      m_context->RSSetState(scissored.Get());
+      const D3D11_RECT half = { 0, 0, 16, 32 }, wrong[2] = { { 0, 0, 32, 32 }, { 9, 9, 3, 12 } };
+      m_context->RSSetScissorRects(1, &half);
+      m_context->RSSetScissorRects(2, wrong);
+      m_context->RSSetScissorRects(1, &wrong[1]);
+      UINT count = 16;
+      D3D11_RECT now[16] = {};
+      m_context->RSGetScissorRects(&count, now);
+      drawWhole(m_context.Get(), vs.Get(), ps.Get(), target.rtv.Get(), 32);
+      m_context->RSSetState(nullptr);
+      if (count != 1 || now[0].right != 16) {
+        error = formatString("%u rectangles, the first to %ld", count, now[0].right);
+        return false;
+      }
+      return expectTexturePixel(target.texture.Get(), 8, 16, Rgba8{ 0, 255, 0, 255 }, 0, error)
+          && expectTexturePixel(target.texture.Get(), 24, 16, Rgba8{ 0, 0, 0, 255 }, 0, error);
+    }
+
+    // The pixel shader's second output as a factor, its alpha alone too; a
+    // second target left bound does not keep the first from being drawn.
+    bool testDualSourceAlpha(std::string& error) {
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      if (!wholeTarget("struct O { float4 a : SV_Target0; float4 b : SV_Target1; };\n"
+                       "O main() { O o; o.a = float4(1, 0.5f, 0.25f, 1); o.b = float4(0, 0.2f, 1, 0.5f); return o; }", vs, ps, error))
+        return false;
+      struct { D3D11_BLEND source, destination; Rgba8 expected; } cases[] = {
+        { D3D11_BLEND_SRC1_ALPHA, D3D11_BLEND_ZERO, { 128, 64, 32, 128 } },
+        { D3D11_BLEND_SRC1_ALPHA, D3D11_BLEND_INV_SRC1_ALPHA, { 128, 64, 159, 255 } },
+        { D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC1_ALPHA, { 255, 128, 191, 255 } },
+        { D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_ZERO, { 128, 64, 32, 128 } },
+      };
+      for (const auto& c : cases) {
+        for (UINT targets = 1; targets <= 2; targets++) {
+          TextureTarget first, second;
+          if (!createColorTarget(8, 8, D3D11_BIND_RENDER_TARGET, first, error)
+           || !createColorTarget(8, 8, D3D11_BIND_RENDER_TARGET, second, error))
+            return false;
+          D3D11_BLEND_DESC desc = {};
+          desc.RenderTarget[0] = { TRUE, c.source, c.destination, D3D11_BLEND_OP_ADD, c.source, c.destination, D3D11_BLEND_OP_ADD, 15 };
+          ComPtr<ID3D11BlendState> blend;
+          if (FAILED(m_device->CreateBlendState(&desc, blend.GetAddressOf()))) { error = "CreateBlendState"; return false; }
+          const float blue[4] = { 0, 0, 1, 1 }, half[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+          m_context->ClearRenderTargetView(first.rtv.Get(), blue);
+          ID3D11RenderTargetView* rtvs[2] = { first.rtv.Get(), second.rtv.Get() };
+          const D3D11_VIEWPORT viewport = { 0, 0, 8, 8, 0, 1 };
+          m_context->OMSetRenderTargets(targets, rtvs, nullptr);
+          m_context->OMSetBlendState(blend.Get(), half, 0xffffffffu);
+          m_context->RSSetViewports(1, &viewport);
+          m_context->RSSetState(nullptr);
+          m_context->IASetInputLayout(nullptr);
+          m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+          m_context->VSSetShader(vs.Get(), nullptr, 0);
+          m_context->PSSetShader(ps.Get(), nullptr, 0);
+          m_context->Draw(3, 0);
+          m_context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+          if (!expectTexturePixel(first.texture.Get(), 4, 4, c.expected, 1, error)) {
+            error = formatString("factors %d and %d, %u targets: ", c.source, c.destination, targets) + error;
+            return false;
+          }
+        }
+      }
+      // What the runtime refuses.
+      auto refused = [&](const char* what, auto change) {
+        D3D11_BLEND_DESC desc = {};
+        desc.IndependentBlendEnable = TRUE;
+        for (auto& target : desc.RenderTarget)
+          target = { FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, 15 };
+        desc.RenderTarget[0].BlendEnable = TRUE;
+        desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC1_COLOR;
+        change(desc);
+        ComPtr<ID3D11BlendState> blend;
+        const HRESULT hr = m_device->CreateBlendState(&desc, blend.GetAddressOf());
+        if (hr != E_INVALIDARG)
+          error = formatString("%s: %s", what, formatHResult(hr).c_str());
+        return hr == E_INVALIDARG;
+      };
+      return refused("the maximum", [](D3D11_BLEND_DESC& d) { d.RenderTarget[0].BlendOp = D3D11_BLEND_OP_MAX; })
+          && refused("another blending target", [](D3D11_BLEND_DESC& d) { d.RenderTarget[1].BlendEnable = TRUE; })
+          && refused("the second target", [](D3D11_BLEND_DESC& d) { std::swap(d.RenderTarget[0], d.RenderTarget[1]); });
+    }
+
+    // What the application's queries count: not DXUP's own draws and
+    // dispatches, and also when the list goes to the GPU under a predicate.
+    bool testQueriesCountOwnWorkOnly(std::string& error) {
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      TextureTarget target;
+      if (!wholeTarget("float4 main() : SV_Target { return 1; }", vs, ps, error)
+       || !createColorTarget(32, 32, D3D11_BIND_RENDER_TARGET, target, error))
+        return false;
+      D3D11_TEXTURE2D_DESC desc = { 64, 64, 0, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, D3D11_RESOURCE_MISC_GENERATE_MIPS };
+      ComPtr<ID3D11Texture2D> mipped;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11Query> occlusion, statistics;
+      ComPtr<ID3D11Predicate> predicate;
+      const D3D11_QUERY_DESC predicateDesc = { D3D11_QUERY_OCCLUSION_PREDICATE, 0 };
+      if (FAILED(m_device->CreateTexture2D(&desc, nullptr, mipped.GetAddressOf()))
+       || FAILED(m_device->CreateShaderResourceView(mipped.Get(), nullptr, srv.GetAddressOf()))
+       || FAILED(m_device->CreatePredicate(&predicateDesc, predicate.GetAddressOf()))) {
+        error = "setup";
+        return false;
+      }
+      if (!createQueryObject(D3D11_QUERY_OCCLUSION, occlusion, error) || !createQueryObject(D3D11_QUERY_PIPELINE_STATISTICS, statistics, error))
+        return false;
+      // A predicate that skips.
+      m_context->Begin(predicate.Get());
+      m_context->End(predicate.Get());
+      m_context->Begin(occlusion.Get());
+      m_context->Begin(statistics.Get());
+      drawWhole(m_context.Get(), vs.Get(), ps.Get(), target.rtv.Get(), 32);
+      m_context->GenerateMips(srv.Get());
+      m_context->SetPredication(predicate.Get(), FALSE);
+      drawWhole(m_context.Get(), vs.Get(), ps.Get(), target.rtv.Get(), 32);
+      m_context->Flush();
+      m_context->SetPredication(nullptr, FALSE);
+      m_context->End(statistics.Get());
+      m_context->End(occlusion.Get());
+      UINT64 samples = 0;
+      D3D11_QUERY_DATA_PIPELINE_STATISTICS counted = {};
+      if (!waitForQueryData(occlusion.Get(), samples, "OCCLUSION", error) || !waitForQueryData(statistics.Get(), counted, "PIPELINE_STATISTICS", error))
+        return false;
+      if (samples != 32 * 32 || counted.IAPrimitives != 1 || counted.CSInvocations) {
+        error = formatString("%llu samples, %llu primitives, %llu dispatched threads", samples, counted.IAPrimitives, counted.CSInvocations);
+        return false;
+      }
+      return true;
+    }
+
+    // Registers nothing is bound to read zero, also right after the state was
+    // cleared, as a deferred context's lists begin: not what the context
+    // that runs them has there. Stream output targets go with the state.
+    bool testClearedStateUnbinds(std::string& error) {
+      ComPtr<ID3D11VertexShader> vs, streamVs;
+      ComPtr<ID3D11PixelShader> ps;
+      ComPtr<ID3DBlob> streamCode;
+      if (!wholeTarget("Texture2D t[8] : register(t0); Buffer<float4> b : register(t9);\n"
+                       "float4 main(float4 p : SV_Position) : SV_Target { float4 v = b[0]; for (int i = 0; i < 8; i++) v += t[i].Load(int3(0, 0, 0)); return float4(v.rgb, 1); }",
+             vs, ps, error))
+        return false;
+      const UINT32 white = 0xffffffffu;
+      D3D11_TEXTURE2D_DESC desc = { 1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE };
+      const D3D11_SUBRESOURCE_DATA data = { &white, 4 };
+      ComPtr<ID3D11Texture2D> texture;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11DeviceContext> deferred;
+      TextureTarget target;
+      if (FAILED(m_device->CreateTexture2D(&desc, &data, texture.GetAddressOf()))
+       || FAILED(m_device->CreateShaderResourceView(texture.Get(), nullptr, srv.GetAddressOf()))
+       || FAILED(m_device->CreateDeferredContext(0, deferred.GetAddressOf()))) {
+        error = "setup";
+        return false;
+      }
+      if (!createColorTarget(8, 8, D3D11_BIND_RENDER_TARGET, target, error))
+        return false;
+      ID3D11ShaderResourceView* all[10];
+      std::fill(std::begin(all), std::end(all), srv.Get());
+      all[8] = all[9] = nullptr;
+      for (int way = 0; way < 2; way++) {
+        m_context->PSSetShaderResources(0, 10, all);
+        drawWhole(m_context.Get(), vs.Get(), ps.Get(), target.rtv.Get(), 8);
+        if (!expectTexturePixel(target.texture.Get(), 4, 4, Rgba8{ 255, 255, 255, 255 }, 0, error))
+          return false;
+        if (way) {
+          m_context->ClearState();
+          drawWhole(m_context.Get(), vs.Get(), ps.Get(), target.rtv.Get(), 8);
+        } else {
+          ComPtr<ID3D11CommandList> list;
+          drawWhole(deferred.Get(), vs.Get(), ps.Get(), target.rtv.Get(), 8);
+          if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) { error = "FinishCommandList"; return false; }
+          m_context->ExecuteCommandList(list.Get(), TRUE);
+        }
+        if (!expectTexturePixel(target.texture.Get(), 4, 4, Rgba8{ 0, 0, 0, 255 }, 0, error)) {
+          error = (way ? "after ClearState: " : "on a deferred context: ") + error;
+          return false;
+        }
+      }
+
+      // Streamed into the target, then with none any more.
+      static const char* kStream = "float4 main(uint i : SV_VertexID) : POSITION { return i + 1; }";
+      if (!createVertexShader(kStream, "main", streamVs, streamCode, error))
+        return false;
+      const D3D11_SO_DECLARATION_ENTRY entry = { 0, "POSITION", 0, 0, 4, 0 };
+      const UINT stride = 16;
+      ComPtr<ID3D11GeometryShader> stream;
+      ComPtr<ID3D11Buffer> streamed, read;
+      D3D11_BUFFER_DESC streamDesc = { 256, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT };
+      D3D11_BUFFER_DESC readDesc = { 256, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ };
+      const float zeros[64] = {};
+      const D3D11_SUBRESOURCE_DATA init = { zeros };
+      if (FAILED(m_device->CreateGeometryShaderWithStreamOutput(streamCode->GetBufferPointer(), streamCode->GetBufferSize(), &entry, 1,
+            &stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, stream.GetAddressOf()))
+       || FAILED(m_device->CreateBuffer(&streamDesc, &init, streamed.GetAddressOf()))
+       || FAILED(m_device->CreateBuffer(&readDesc, nullptr, read.GetAddressOf()))) {
+        error = "stream output setup";
+        return false;
+      }
+      const auto draw = [&](ID3D11DeviceContext* context) {
+        context->IASetInputLayout(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+        context->VSSetShader(streamVs.Get(), nullptr, 0);
+        context->GSSetShader(stream.Get(), nullptr, 0);
+        context->PSSetShader(nullptr, nullptr, 0);
+        context->Draw(2, 0);
+      };
+      for (int way = 0; way < 3; way++) {
+        m_context->UpdateSubresource(streamed.Get(), 0, nullptr, zeros, 0, 0);
+        ID3D11Buffer* target0 = streamed.Get();
+        const UINT offset = 32;
+        m_context->SOSetTargets(1, &target0, &offset);
+        draw(m_context.Get());
+        const UINT start = 0;
+        m_context->SOSetTargets(1, &target0, &start);
+        if (way == 0) {
+          m_context->SOSetTargets(0, nullptr, nullptr);
+          draw(m_context.Get());
+        } else if (way == 1) {
+          m_context->ClearState();
+          draw(m_context.Get());
+        } else {
+          ComPtr<ID3D11CommandList> list;
+          draw(deferred.Get());
+          if (FAILED(deferred->FinishCommandList(FALSE, list.GetAddressOf()))) { error = "FinishCommandList"; return false; }
+          m_context->ExecuteCommandList(list.Get(), FALSE);
+        }
+        m_context->GSSetShader(nullptr, nullptr, 0);
+        m_context->SOSetTargets(0, nullptr, nullptr);
+        m_context->CopyResource(read.Get(), streamed.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(m_context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &mapped))) { error = "Map"; return false; }
+        const float* values = static_cast<const float*>(mapped.pData);
+        const float unbound = values[0], bound = values[8];
+        m_context->Unmap(read.Get(), 0);
+        if (unbound != 0.0f || bound != 1.0f) {
+          error = formatString("stream output, way %d: %g without a target, %g with one", way, unbound, bound);
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Typeless textures of 32 bits changed in place through an unordered
+    // access view of one value a texel, as their own formats cannot be read
+    // there; and a read-only stencil of a format without one is refused.
+    bool testInPlaceUav(std::string& error) {
+      ComPtr<ID3D11ComputeShader> cs;
+      if (!createComputeShader("RWTexture2D<uint> u : register(u0);\n"
+                               "[numthreads(4, 4, 1)] void main(uint3 id : SV_DispatchThreadID) { u[id.xy] = u[id.xy] ^ 0x00ff00ffu; }", "main", cs, error))
+        return false;
+      const DXGI_FORMAT formats[] = { DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+                                      DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R32_TYPELESS };
+      for (DXGI_FORMAT format : formats) {
+        std::vector<UINT32> texels(16, 0x80402010u);
+        D3D11_TEXTURE2D_DESC desc = { 4, 4, 1, 1, format, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS };
+        const D3D11_SUBRESOURCE_DATA data = { texels.data(), 16 };
+        D3D11_UNORDERED_ACCESS_VIEW_DESC viewDesc = {};
+        viewDesc.Format = DXGI_FORMAT_R32_UINT;
+        viewDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11Texture2D> texture, read;
+        ComPtr<ID3D11UnorderedAccessView> uav;
+        HRESULT hr = m_device->CreateTexture2D(&desc, &data, texture.GetAddressOf());
+        if (SUCCEEDED(hr)) hr = m_device->CreateUnorderedAccessView(texture.Get(), &viewDesc, uav.GetAddressOf());
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(hr)) hr = m_device->CreateTexture2D(&desc, nullptr, read.GetAddressOf());
+        if (FAILED(hr)) {
+          error = formatString("format %d: %s", format, formatHResult(hr).c_str());
+          return false;
+        }
+        m_context->CSSetShader(cs.Get(), nullptr, 0);
+        m_context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+        m_context->Dispatch(1, 1, 1);
+        ID3D11UnorderedAccessView* none = nullptr;
+        m_context->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
+        m_context->CopyResource(read.Get(), texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(m_context->Map(read.Get(), 0, D3D11_MAP_READ, 0, &mapped))) { error = "Map"; return false; }
+        const UINT32 value = *static_cast<const UINT32*>(mapped.pData);
+        m_context->Unmap(read.Get(), 0);
+        if (value != (0x80402010u ^ 0x00ff00ffu)) {
+          error = formatString("format %d: 0x%08x", format, value);
+          return false;
+        }
+      }
+      D3D11_TEXTURE2D_DESC depthDesc = { 4, 4, 1, 1, DXGI_FORMAT_D32_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL };
+      D3D11_DEPTH_STENCIL_VIEW_DESC depthView = {};
+      depthView.Format = DXGI_FORMAT_D32_FLOAT;
+      depthView.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+      depthView.Flags = D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL;
+      ComPtr<ID3D11Texture2D> depth;
+      ComPtr<ID3D11DepthStencilView> dsv;
+      if (FAILED(m_device->CreateTexture2D(&depthDesc, nullptr, depth.GetAddressOf()))) { error = "depth"; return false; }
+      const HRESULT hr = m_device->CreateDepthStencilView(depth.Get(), &depthView, dsv.GetAddressOf());
+      if (hr != E_INVALIDARG || FAILED(m_device->GetDeviceRemovedReason())) {
+        error = formatString("read-only stencil of D32_FLOAT: %s, device %s", formatHResult(hr).c_str(),
+          formatHResult(m_device->GetDeviceRemovedReason()).c_str());
         return false;
       }
       return true;
@@ -8477,12 +8829,11 @@ float4 main(VSInput input) : SV_Position { return input.position; }
       if (!createColorTarget(64, 64, D3D11_BIND_RENDER_TARGET, target, error))
         return false;
 
-      auto drawAutoVertices = [&](ID3D11Buffer* source, UINT64& vertices) {
+      auto drawAutoVertices = [&](ID3D11Buffer* source, UINT64& vertices, UINT offset = 0) {
         ComPtr<ID3D11Query> stats;
         if (!createQueryObject(D3D11_QUERY_PIPELINE_STATISTICS, stats, error))
           return false;
         UINT stride = sizeof(StreamedVertex);
-        UINT offset = 0;
         ID3D11RenderTargetView* rtv = target.rtv.Get();
         m_context->OMSetRenderTargets(1, &rtv, nullptr);
         setViewport(64, 64);
@@ -8512,6 +8863,18 @@ float4 main(VSInput input) : SV_Position { return input.position; }
       if (vertices != 9) {
         error = formatString("DrawAuto of buffer A drew %llu vertices, expected 9", vertices);
         return false;
+      }
+      // Bound with an offset: the vertices behind it.
+      const struct { UINT offset; UINT64 vertices; } offsets[] = {
+        { 3 * sizeof(StreamedVertex), 6 }, { sizeof(StreamedVertex) / 2, 8 }, { 9 * sizeof(StreamedVertex), 0 }, { 12 * sizeof(StreamedVertex), 0 },
+      };
+      for (const auto& bound : offsets) {
+        if (!drawAutoVertices(bufferA.Get(), vertices, bound.offset))
+          return false;
+        if (vertices != bound.vertices) {
+          error = formatString("DrawAuto of buffer A at %u drew %llu vertices, expected %llu", bound.offset, vertices, bound.vertices);
+          return false;
+        }
       }
       if (!drawAutoVertices(bufferB.Get(), vertices))
         return false;

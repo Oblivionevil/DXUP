@@ -1493,17 +1493,20 @@ namespace dxup::legacy {
         if (major < 3 && options.fog) {
           // Fixed-function fog: the vertex's or by depth.
           readInput(slotRegister(kSlotFog), 3);
+          readInput(0, 4);
           const Op fog = inputReg(slotRegister(kSlotFog));
-          const uint32_t f = scratch(), t = scratch();
+          const uint32_t f = scratch(), t = scratch(), depth = scratch();
           emit(DxIf, { scalar(cbuf(1, 3), 0) }, kTestNonzero);
+          // Of the depth, or w.
+          emit(DxMovC, { tempDst(depth, 1), scalar(cbuf(1, 3), 3), comp(inputReg(0), 2), comp(fog, 1) });
           // x = depth * density; f = mode 0: vertex fog; 3: (end - depth) / (end - start); else exp(-x or -x^2).
-          emit(DxMul, { tempDst(t, 1), comp(fog, 1), comp(cbuf(1, 2), 2) });
+          emit(DxMul, { tempDst(t, 1), comp(temp(depth), 0), comp(cbuf(1, 2), 2) });
           emit(DxIEq, { tempDst(t, 2), scalar(cbuf(1, 3), 1), immU(2) });
           emit(DxMul, { tempDst(t, 4), comp(temp(t), 0), comp(temp(t), 0) });
           emit(DxMovC, { tempDst(t, 1), comp(temp(t), 1), comp(temp(t), 2), comp(temp(t), 0) });
           emit(DxMul, { tempDst(t, 1), comp(temp(t), 0), immF(-1.44269502f) });
           emit(DxExp, { tempDst(f, 1), comp(temp(t), 0) });
-          emit(DxAdd, { tempDst(t, 1), comp(cbuf(1, 2), 1), neg(comp(fog, 1)) });
+          emit(DxAdd, { tempDst(t, 1), comp(cbuf(1, 2), 1), neg(comp(temp(depth), 0)) });
           emit(DxMul, { tempDst(t, 1), comp(temp(t), 0), comp(cbuf(1, 2), 3) });
           emit(DxIEq, { tempDst(t, 2), scalar(cbuf(1, 3), 1), immU(3) });
           emit(DxMovC, { tempDst(f, 1), comp(temp(t), 1), comp(temp(t), 0), comp(temp(f), 0) });

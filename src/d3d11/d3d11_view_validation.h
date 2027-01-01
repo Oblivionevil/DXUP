@@ -559,6 +559,11 @@ namespace dxup {
     if (FAILED(resolveViewFormat(info, out.Format))
      || !(formatSupport(out.Format) & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL))
       return E_INVALIDARG;
+    // A read-only stencil of a format without one: Direct3D 12 would remove
+    // the device for it.
+    if ((out.Flags & D3D11_DSV_READ_ONLY_STENCIL) && out.Format != DXGI_FORMAT_D24_UNORM_S8_UINT
+     && out.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+      return E_INVALIDARG;
 
     const bool is1D = info.dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D;
     switch (out.ViewDimension) {
@@ -586,6 +591,17 @@ namespace dxup {
   }
 
   // ---- Unordered access views ----
+
+  // Typeless textures of 32 bits a texel may be written (and read) as one
+  // 32-bit value: images games change in place, as their own formats could
+  // not be read through a UAV. Direct3D 12 has the same rule.
+  inline bool isWholeTexelUav(DXGI_FORMAT texture, DXGI_FORMAT view) {
+    if (view != DXGI_FORMAT_R32_UINT && view != DXGI_FORMAT_R32_SINT && view != DXGI_FORMAT_R32_FLOAT)
+      return false;
+    return texture == DXGI_FORMAT_R8G8B8A8_TYPELESS || texture == DXGI_FORMAT_B8G8R8A8_TYPELESS
+      || texture == DXGI_FORMAT_B8G8R8X8_TYPELESS || texture == DXGI_FORMAT_R10G10B10A2_TYPELESS
+      || texture == DXGI_FORMAT_R16G16_TYPELESS;
+  }
 
   inline HRESULT resolveUavDesc(const ViewResourceInfo& info, const D3D11_UNORDERED_ACCESS_VIEW_DESC* pDesc,
                                 const FormatSupportQuery& formatSupport, D3D11_UNORDERED_ACCESS_VIEW_DESC& out) {
@@ -662,7 +678,7 @@ namespace dxup {
       out = *pDesc;
     }
 
-    if (FAILED(resolveViewFormat(info, out.Format))
+    if ((!isWholeTexelUav(info.format, out.Format) && FAILED(resolveViewFormat(info, out.Format)))
      || !(formatSupport(out.Format) & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
       return E_INVALIDARG;
 

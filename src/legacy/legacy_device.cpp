@@ -17,6 +17,7 @@
 #include "ffp_source.h"
 #include "quad_vs.h"
 #include "clear_ps.h"
+#include "clear_targets_ps.h"
 #include "blit_ps.h"
 #include "blit_under_ps.h"
 #include "gamma_ps.h"
@@ -142,6 +143,18 @@ namespace dxup::legacy {
       out[1] = float((argb >> 8) & 255) / 255.0f;
       out[2] = float(argb & 255) / 255.0f;
       out[3] = float(argb >> 24) / 255.0f;
+    }
+
+    // A color fills keep the upper bits of in 16-bit formats, as Windows'
+    // drivers do (0xc0 is 24 of 31, rounded it would be 23).
+    void fillToFloats(uint32_t argb, Format format, float* out) {
+      colorToFloats(argb, out);
+      const bool r5g6b5 = format == FormatR5G6B5, r5g5b5 = format == FormatA1R5G5B5 || format == FormatX1R5G5B5;
+      if (!r5g6b5 && !r5g5b5)
+        return;
+      out[0] = float((argb >> 19) & 31) / 31.0f;
+      out[1] = r5g6b5 ? float((argb >> 10) & 63) / 63.0f : float((argb >> 11) & 31) / 31.0f;
+      out[2] = float((argb >> 3) & 31) / 31.0f;
     }
 
     void identity(float* m) {
@@ -1501,7 +1514,7 @@ namespace dxup::legacy {
     // DLL, records of hash, size and DXBC appended as they compile.
     // Changes whenever the translator's output changes (the HLSL path's;
     // DXUP's compiler is not cached, it is faster than reading the cache).
-    constexpr uint64_t kTranslatorVersion = 11;
+    constexpr uint64_t kTranslatorVersion = 12;
 
     // dxup_pso_cache\d3d9_shaders.bin: fxc's code of translated variants. A
     // header with the translator version (another one: started anew), then
@@ -2295,7 +2308,7 @@ namespace dxup::legacy {
     float    alphaTest[4];   // reference, function, enabled
     float    fogColor[4];
     float    fogParams[4];   // start, end, density, 1 / (end - start)
-    uint32_t flags[4];       // fog enabled, fog table mode, alpha test (comparisons passing | 0x10)
+    uint32_t flags[4];       // fog enabled, fog table mode, alpha test (comparisons passing | 0x10), table fog of the depth
     float    bumpMatrix[8][4];
     float    bumpLuminance[8][4];
   };
@@ -2477,6 +2490,7 @@ namespace dxup::legacy {
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_ffp_flat_ps, sizeof(g_ffp_flat_ps), nullptr, m_ffpFlatPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreateVertexShader(g_quad_vs, sizeof(g_quad_vs), nullptr, m_quadVs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_clear_ps, sizeof(g_clear_ps), nullptr, m_clearPs.put());
+    if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_clear_targets_ps, sizeof(g_clear_targets_ps), nullptr, m_clearTargetsPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_blit_ps, sizeof(g_blit_ps), nullptr, m_blitPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_blit_under_ps, sizeof(g_blit_under_ps), nullptr, m_blitUnderPs.put());
     if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(g_gamma_ps, sizeof(g_gamma_ps), nullptr, m_gammaPs.put());
@@ -2523,13 +2537,14 @@ namespace dxup::legacy {
     m_indexRingOffset = m_indexRingSize;
 
     // Elements a vertex format leaves out: weights 0, indices 0, normal 0,
-    // diffuse white, specular black with alpha 1 (no fog), texcoords 0;
-    // shader inputs 0 from 64 on.
+    // diffuse white, specular 0, texcoords 0, 0, 0, 1; shader inputs 0 from
+    // 64 on.
     {
       uint8_t defaults[128] = {};
-      const uint32_t white = 0xffffffffu, specular = 0xff000000u;
+      const uint32_t white = 0xffffffffu;
       std::memcpy(defaults + 32, &white, 4);
-      std::memcpy(defaults + 36, &specular, 4);
+      const float one = 1.0f;
+      std::memcpy(defaults + 60, &one, 4);
       D3D11_BUFFER_DESC bd = { sizeof(defaults), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
       D3D11_SUBRESOURCE_DATA init = { defaults, 0, 0 };
       if (FAILED(m_device->CreateBuffer(&bd, &init, m_defaultVertex.put()))) {
@@ -2572,6 +2587,7 @@ namespace dxup::legacy {
     m_pixelStates = 0;
     m_stageStates = {};
     m_samplerStatesValues = {};
+    m_borderMask = 0;
     m_textures = {};
     m_lights.clear();
     m_lightCones.clear();
@@ -2659,6 +2675,7 @@ namespace dxup::legacy {
       identity(world.data());
     identity(m_view.data());
     identity(m_projection.data());
+    m_fogOfDepth = true;
     m_vertexConstantsDirty = m_transformConstantsDirty = m_pixelConstantsDirty = m_shaderFixedDirty = true;
     invalidateBindings();
   }
@@ -2815,11 +2832,18 @@ namespace dxup::legacy {
     return stage < kFixedStages && type < TssCount ? m_stageStates[stage][type] : 0;
   }
 
+  static constexpr uint32_t kAddressBorder = 4;   // D3DTADDRESS_BORDER
+
   void Device::changeSamplerState(uint32_t sampler, uint32_t type, uint32_t value) {
     if (sampler >= kSamplerCount || type >= SampCount || m_samplerStatesValues[sampler][type] == value)
       return;
     m_samplerStatesValues[sampler][type] = value;
     m_samplerDirtyMask |= 1u << sampler;
+    if (type == SampAddressU || type == SampAddressV || type == SampAddressW) {
+      const auto& ss = m_samplerStatesValues[sampler];
+      const bool border = ss[SampAddressU] == kAddressBorder || ss[SampAddressV] == kAddressBorder || ss[SampAddressW] == kAddressBorder;
+      m_borderMask = border ? m_borderMask | (1u << sampler) : m_borderMask & ~(1u << sampler);
+    }
     if (type == SampSrgbTexture)
       m_textureDirtyMask |= 1u << sampler;
     if (type == SampMipMapLodBias && sampler < 16 && (value == kFourCcGet4 || value == kFourCcGet1) && vendorId() == 0x1002) {
@@ -2846,6 +2870,8 @@ namespace dxup::legacy {
   void Device::setTexture(uint32_t stage, Texture* texture) {
     if (stage >= kSamplerCount || m_textures[stage] == texture)
       return;
+    if ((m_borderMask >> stage) & 1)
+      m_samplerDirtyMask |= 1u << stage;
     m_textures[stage] = texture;
     m_textureDirtyMask |= 1u << stage;
     if (texture && texture->pending())
@@ -2894,6 +2920,24 @@ namespace dxup::legacy {
     // Lights are given in view space; projection and texture matrices.
     if (state < TransformWorld)
       m_vertexConstantsDirty = true;
+    if (state == TransformProjection)
+      updateFogDepth();
+  }
+
+  // Table fog is of w where the projection matrix gives a range of w, else of
+  // the depth: Direct3D's runtime tells the drivers so (WINFO), for vertex
+  // shaders and transformed vertices too. A matrix without an end (the far
+  // plane infinitely far) leaves it as the one before said.
+  void Device::updateFogDepth() {
+    const float m33 = m_projection[10], m34 = m_projection[11], m43 = m_projection[14], m44 = m_projection[15];
+    if (m33 == m34 || m33 == 0.0f)
+      return;
+    const float nearW = m44 - m43 / m33 * m34, farW = (m44 - m43) / (m33 - m34) * m34 + m44;
+    const bool depth = nearW == 1.0f && farW == 1.0f;
+    if (depth != m_fogOfDepth) {
+      m_fogOfDepth = depth;
+      m_pixelConstantsDirty = m_shaderFixedDirty = true;
+    }
   }
 
   void Device::getTransform(uint32_t state, float* matrix) const {
@@ -2994,6 +3038,10 @@ namespace dxup::legacy {
       return;
     if (m_renderTargets[index] == target && m_renderTargetSubresources[index] == subresource)
       return;
+    // How wide lines are depends on the target's samples (rasterizerState).
+    const auto samples = [](const Texture* t) { return t ? t->desc().samples : 0u; };
+    if (index == 0 && samples(target) != samples(m_renderTargets[0]))
+      m_dirty |= DirtyRaster;
     m_renderTargets[index] = target;
     m_renderTargetSubresources[index] = subresource;
     // A new first target sets viewport and scissor to itself (Direct3D 9
@@ -3058,6 +3106,10 @@ namespace dxup::legacy {
     // vertex shader only.
     if (!m_vertexShader != !shader)
       m_pixelConstantsDirty = true;
+    // Its stages project by the coordinates the shader writes.
+    if (!m_pixelShader && !m_pixelConstantsDirty)
+      for (const auto& stage : m_stageStates)
+        m_pixelConstantsDirty |= (stage[TssTextureTransformFlags] & 256) != 0;
     m_vertexShader = shader;
     m_dirty |= DirtyShaders | DirtyLayout;   // binds the floats again (bindShaderConstants)
   }
@@ -3068,6 +3120,9 @@ namespace dxup::legacy {
     // Fixed-function and shader pixel stages bind textures differently.
     if (!m_pixelShader != !shader)
       m_textureDirtyMask = m_samplerDirtyMask = (1u << kSamplerCount) - 1;
+    // Which coordinates pre-transformed vertices pass on depends on it.
+    if (!m_pixelShader != !shader && preTransformed())
+      m_vertexConstantsDirty = true;
     m_pixelShader = shader;
     m_dirty |= DirtyShaders | DirtyLayout;
   }
@@ -3426,7 +3481,12 @@ namespace dxup::legacy {
     desc.SlopeScaledDepthBias = std::isfinite(slope) ? slope : 0.0f;
     desc.DepthClipEnable = TRUE;
     desc.ScissorEnable = rs[RsScissorTestEnable] != 0;
-    desc.MultisampleEnable = TRUE;
+    // With this on, lines are smooth rectangles 1.4 pixels wide: as Direct3D
+    // 9 has them on multisampled targets, unless the application turns
+    // multisampling off; else one pixel wide.
+    const Texture* target = m_renderTargets[0] ? m_renderTargets[0] : m_depthStencil;
+    desc.MultisampleEnable = !(m_drawsLines || desc.FillMode == D3D11_FILL_WIREFRAME)
+      || (target && target->desc().samples > 1 && rs[RsMultisampleAntialias]);
     const uint64_t key = hashBytes(desc);
     if (auto* cached = m_rasterCache.find(key))
       return cached;
@@ -3440,11 +3500,15 @@ namespace dxup::legacy {
   ID3D11SamplerState* Device::d3dSampler(uint32_t sampler, bool compare) {
     const auto& ss = m_samplerStatesValues[sampler];
     // Recent samplers by the stage's states, before describing them.
-    const uint64_t recentKey = hashBytes(ss) ^ uint64_t(compare);
+    const auto border = ((m_borderMask >> sampler) & 1) && m_textures[sampler] ? m_textures[sampler]->borderOrder() : Texture::BorderOrder::Same;
+    const uint64_t recentKey = hashBytes(ss) ^ uint64_t(compare) ^ (uint64_t(border) << 1);
     if (auto* cached = m_samplerCache.find(recentKey))
       return cached;
     D3D11_SAMPLER_DESC desc = {};
-    const uint32_t mag = ss[SampMagFilter], min = ss[SampMinFilter], mip = ss[SampMipFilter];
+    const uint32_t min = ss[SampMinFilter], mip = ss[SampMipFilter];
+    // Without a mip filter D3DSAMP_MAXMIPLEVEL still says which of the two
+    // filters counts: from level 1 on the texture is minified.
+    const uint32_t mag = mip == 0 && ss[SampMaxMipLevel] ? min : ss[SampMagFilter];
     const bool anisotropic = mag == 3 || min == 3;
     const auto linear = [](uint32_t f) { return f >= 2 ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT; };
     const D3D11_FILTER_REDUCTION_TYPE reduction = compare ? D3D11_FILTER_REDUCTION_TYPE_COMPARISON
@@ -3464,6 +3528,10 @@ namespace dxup::legacy {
     desc.AddressV = address(ss[SampAddressV]);
     desc.AddressW = address(ss[SampAddressW]);
     colorToFloats(ss[SampBorderColor], desc.BorderColor);
+    if (border == Texture::BorderOrder::AlphaInGreen)
+      desc.BorderColor[1] = desc.BorderColor[3];
+    else if (border != Texture::BorderOrder::Same)
+      std::swap(desc.BorderColor[0], desc.BorderColor[border == Texture::BorderOrder::SwapRedBlue ? 2 : 1]);
     // Direct3D 9 drivers take any bias, NaN as the most detailed level
     // (UE3 games set NaN: The Vanishing of Ethan Carter); D3D11 refuses
     // samplers with NaN or one out of range.
@@ -3473,6 +3541,10 @@ namespace dxup::legacy {
     // filter it does nothing (as Windows' on AMD).
     desc.MinLOD = mip == 0 ? 0.0f : float(ss[SampMaxMipLevel]);
     desc.MaxLOD = mip == 0 || bias != bias ? desc.MinLOD : D3D11_FLOAT32_MAX;
+    // The minification filter counts without mips too: D3D11 takes it from a
+    // level of detail above 0 on, clamped (a quarter still is the first level).
+    if (mip == 0 && !anisotropic && linear(min) != linear(mag))
+      desc.MaxLOD = desc.MinLOD + 0.25f;
     // Shadow maps: 1 where the reference is not farther than the depth.
     desc.ComparisonFunc = compare ? D3D11_COMPARISON_LESS_EQUAL : D3D11_COMPARISON_NEVER;
     const uint64_t key = hashBytes(desc);
@@ -3782,13 +3854,13 @@ namespace dxup::legacy {
 
     // Pre-transformed vertices: window coordinates of the viewport to clip space.
     const float vw = float((std::max)(1u, m_viewport.width)), vh = float((std::max)(1u, m_viewport.height));
-    const float depthRange = m_viewport.maxZ - m_viewport.minZ;
     c->rhwScale[0] = 2.0f / vw;
     c->rhwScale[1] = -2.0f / vh;
-    c->rhwScale[2] = depthRange != 0.0f ? 1.0f / depthRange : 0.0f;
     c->rhwOffset[0] = -1.0f - 2.0f * float(m_viewport.x) / vw;
     c->rhwOffset[1] = 1.0f + 2.0f * float(m_viewport.y) / vh;
-    c->rhwOffset[2] = depthRange != 0.0f ? -m_viewport.minZ / depthRange : 0.0f;
+    // Bound with the whole depth range (bindViewport).
+    c->rhwOffset[2] = (std::min)(m_viewport.minZ, m_viewport.maxZ);
+    c->rhwOffset[3] = (std::max)(m_viewport.minZ, m_viewport.maxZ);
 
     std::memcpy(c->materialDiffuse, &m_material.diffuse, 16);
     std::memcpy(c->materialAmbient, &m_material.ambient, 16);
@@ -3852,7 +3924,8 @@ namespace dxup::legacy {
     c->vertexFlags2[0] = rs[RsSpecularEnable] ? 1 : 0;
     c->vertexFlags2[1] = rs[RsLocalViewer] ? 1 : 0;
     c->vertexFlags2[2] = rs[RsNormalizeNormals] ? 1 : 0;
-    c->vertexFlags2[3] = (fogVertexMode & 0xf) | (rs[RsRangeFogEnable] ? 0x10u : 0u);
+    c->vertexFlags2[3] = (fogVertexMode & 0xf) | (rs[RsRangeFogEnable] ? 0x10u : 0u)
+      | (rs[RsFogEnable] && rs[RsFogTableMode] ? 0x20u : 0u) | (fvf & FvfSpecular ? 0x40u : 0u);
 
     // User clip planes: world space, moved to view space. A point's view
     // position p = w V, so dot(w, n) = dot(p, n (V^-1)^T).
@@ -3874,14 +3947,18 @@ namespace dxup::legacy {
 
     const uint32_t texCount = (std::min)((fvf & FvfTexCountMask) >> FvfTexCountShift, 8u);
     for (uint32_t stage = 0; stage < 8; stage++) {
-      const uint32_t index = m_stageStates[stage][TssTexCoordIndex];
+      // Pre-transformed vertices generate and transform no coordinates (a
+      // HUD after reflections). Into pixel shaders their sets go as they
+      // are, whatever the index says.
+      uint32_t index = m_stageStates[stage][TssTexCoordIndex];
+      if (transformed && (m_pixelShader || index > 0xffff))
+        index = !m_pixelShader && stage < texCount ? index & 0xffff : stage;
       const uint32_t set = index & 0xffff;
-      const uint32_t generation = index >> 16;
-      const uint32_t transform = m_stageStates[stage][TssTextureTransformFlags] & 0xff;
+      const uint32_t transform = m_stageStates[stage][TssTextureTransformFlags] & (!transformed ? 0x1ffu : m_pixelShader ? 0u : 0x100u);
       c->texCoordSetup[stage][0] = set & 7;
-      c->texCoordSetup[stage][1] = generation;
-      c->texCoordSetup[stage][2] = transformed ? 0 : transform;
-      c->texCoordSetup[stage][3] = set < texCount ? texCoordSize(fvf, set) : 4;
+      c->texCoordSetup[stage][1] = index >> 16;
+      c->texCoordSetup[stage][2] = transform;
+      c->texCoordSetup[stage][3] = set < texCount ? texCoordSize(fvf, set) : stage && set < 2 ? 4 : 1;   // missing: as AMD's driver
     }
     writeBuffer(m_vertexConstants.get(), 0, c, sizeof(*c), true);
     m_vertexConstantsDirty = false;
@@ -3931,13 +4008,14 @@ namespace dxup::legacy {
       stageCount = stage + 1;
       if (type == 1 && ((m_shadowMask >> stage) & 1))
         type = 4;   // a depth texture, compared
-      const uint32_t flags = tss[TssTextureTransformFlags];
-      const uint32_t projected = (flags & 256) ? 1u : 0u;
+      // Vertex shaders project by the last coordinate they write.
+      const uint32_t written = m_vertexShader ? m_vertexShader->info().texCoordMasks[stage] : 0xfu;
+      const uint32_t projected = (tss[TssTextureTransformFlags] & 256) && (written & 0xc) ? 1u : 0u;
       c->stageOps[stage][0] = tss[TssColorOp];
       c->stageOps[stage][1] = tss[TssAlphaOp];
       c->stageOps[stage][2] = tss[TssResultArg] == 5 ? 1u : 0u;
       const uint32_t keyed = m_textures[stage] && m_textures[stage]->colorKeyed() ? 1u : 0u;
-      c->stageOps[stage][3] = type | (projected << 4) | ((flags & 0xf) << 8) | (keyed << 12)
+      c->stageOps[stage][3] = type | (projected << 4) | (projected && !(written & 8) ? 0x100u : 0u) | (keyed << 12)
         | (!type && vendorId() == 0x1002 ? 1u << 13 : 0u);
       c->stageArgs[stage][0] = tss[TssColorArg1];
       c->stageArgs[stage][1] = tss[TssColorArg2];
@@ -3962,7 +4040,7 @@ namespace dxup::legacy {
     const uint32_t tableMode = rs[RsFogTableMode] <= 3 ? rs[RsFogTableMode] : 0;
     const bool transformed = (m_ffpFvf & FvfPositionMask) == FvfXyzRhw;
     const uint32_t vertexMode = !m_vertexShader && !transformed && rs[RsFogVertexMode] <= 3 ? rs[RsFogVertexMode] : 0;
-    c->fogTable[3] = float(tableMode ? tableMode : vertexMode);
+    c->fogTable[3] = float(tableMode ? tableMode | (m_fogOfDepth ? 4u : 0u) : vertexMode);
     c->alphaTest[0] = float(rs[RsAlphaRef] & 0xff) / 255.0f;
     c->alphaTest[1] = float(rs[RsAlphaFunc]);
     c->alphaTest[2] = rs[RsAlphaTestEnable] && !m_alphaToCoverage ? 1.0f : 0.0f;
@@ -3970,6 +4048,7 @@ namespace dxup::legacy {
     c->pixelFlags[0] = rs[RsFogEnable] ? 1 : 0;
     c->pixelFlags[1] = stageCount;
     c->pixelFlags[2] = !tableMode && vertexMode && rs[RsRangeFogEnable] ? 1 : 0;
+    c->pixelFlags[3] = rs[RsSpecularEnable] && vendorId() == 0x1002 ? 1 : 0;
     // The shader before the constants: binding it takes a reference, whose
     // locked instruction would wait for the write-combined constants to reach
     // memory (160 ns per draw).
@@ -4077,7 +4156,7 @@ namespace dxup::legacy {
     // Fog and alpha test modes count while they are on.
     const uint32_t stageCount = c.pixelFlags[1];
     uint32_t flags[kFfpSetupWords - 64] = {};
-    flags[0] = c.alphaTest[3] != 0.0f;
+    flags[0] = c.pixelFlags[3] ? 2u : c.alphaTest[3] != 0.0f ? 1u : 0u;
     flags[1] = c.pixelFlags[0];
     if (flags[1]) {
       flags[2] = c.pixelFlags[2];
@@ -4848,6 +4927,7 @@ namespace dxup::legacy {
     c.fogParams[3] = 1.0f / (std::fabs(fogRange) < 1e-6f ? (fogRange < 0.0f ? -1e-6f : 1e-6f) : fogRange);
     c.flags[0] = rs[RsFogEnable] ? 1 : 0;
     c.flags[1] = rs[RsFogTableMode] <= 3 ? rs[RsFogTableMode] : 0;
+    c.flags[3] = c.flags[1] && m_fogOfDepth ? 1 : 0;
     // D3DCMP_NEVER (1) to ALWAYS (8) minus one: less, equal, greater bits;
     // not equal and always pass unordered (NaN) values too.
     const uint32_t func = rs[RsAlphaFunc];
@@ -4892,7 +4972,7 @@ namespace dxup::legacy {
     for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
       Texture* target = m_renderTargets[i];
       if (target && !target->nullTarget())
-        rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb);
+        rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb && i == 0);   // sRGB: the first target only
       if (rtvs[i])
         count = i + 1;
     }
@@ -4961,8 +5041,12 @@ namespace dxup::legacy {
   void Device::bindViewport() {
     // Direct3D 9 samples pixel centers at integer coordinates, D3D11 at
     // half: the viewport moves half a pixel.
+    // Transformed vertices bring their depth, which the vertex stage keeps
+    // within the viewport's range (a HUD after a weapon drawn into a part of
+    // it was clipped).
+    m_boundWholeDepth = needsWholeDepth();
     D3D11_VIEWPORT vp = { float(m_viewport.x) + 0.5f, float(m_viewport.y) + 0.5f, float(m_viewport.width),
-                          float(m_viewport.height), m_viewport.minZ, m_viewport.maxZ };
+                          float(m_viewport.height), m_boundWholeDepth ? 0.0f : m_viewport.minZ, m_boundWholeDepth ? 1.0f : m_viewport.maxZ };
     if (!m_viewportBound || std::memcmp(&vp, &m_boundViewport, sizeof(vp)) != 0) {
       m_context->RSSetViewports(1, &vp);
       m_boundViewport = vp;
@@ -5261,7 +5345,7 @@ namespace dxup::legacy {
       bindTargets();
       m_texturesPending = true;
     }
-    if (m_viewportDirty)
+    if (m_viewportDirty || needsWholeDepth() != m_boundWholeDepth)
       bindViewport();
     // Pixels the application wrote into the targets and textures come
     // before the draw (all bound ones: shaders may change before the next).
@@ -5590,6 +5674,12 @@ namespace dxup::legacy {
     } probeAfter{ this, dumped };
     if (!m_decl)
       return dropDraw(DropDeclaration);
+
+    const bool lines = a.type == PrimitiveLineList || a.type == PrimitiveLineStrip;
+    if (lines != m_drawsLines) {
+      m_drawsLines = lines;
+      m_dirty |= DirtyRaster;
+    }
 
     // Instances: stream 0 counts them, others step per instance.
     uint32_t instances = 1;
@@ -6256,11 +6346,11 @@ namespace dxup::legacy {
       if (!target || target->nullTarget() || !(flags & ClearTarget))
         continue;
       target->flush(false);
-      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb);
+      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb && i == 0);
     }
     ID3D11DepthStencilView* dsv = (flags & (ClearZBuffer | ClearStencil)) && m_depthStencil ? m_depthStencil->dsv() : nullptr;
     float rgba[4];
-    colorToFloats(color, rgba);
+    fillToFloats(color, m_renderTargets[0] ? m_renderTargets[0]->desc().format : FormatUnknown, rgba);
     Rect full = { int32_t(m_viewport.x), int32_t(m_viewport.y), int32_t(m_viewport.x + m_viewport.width),
                   int32_t(m_viewport.y + m_viewport.height) };
     // The scissor rectangle limits clears too (Direct3D 9).
@@ -6281,9 +6371,12 @@ namespace dxup::legacy {
       if (rtvs[i])
         m_renderTargets[i]->markGpuWritten();
     if (whole) {
-      for (auto* rtv : rtvs)
-        if (rtv)
-          m_context->ClearRenderTargetView(rtv, rgba);
+      for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
+        if (!rtvs[i])
+          continue;
+        fillToFloats(color, m_renderTargets[i]->desc().format, rgba);
+        m_context->ClearRenderTargetView(rtvs[i], rgba);
+      }
       if (dsv) {
         UINT dsFlags = 0;
         if (flags & ClearZBuffer) dsFlags |= D3D11_CLEAR_DEPTH;
@@ -6336,7 +6429,7 @@ namespace dxup::legacy {
       ID3D11RenderTargetView* targets[kMaxRenderTargets] = {};
       for (uint32_t t = 0; t < kMaxRenderTargets; t++)
         targets[t] = m_renderTargets[t] && !m_renderTargets[t]->nullTarget()
-          ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb) : nullptr;
+          ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb && t == 0) : nullptr;
       m_context->OMSetRenderTargets(kMaxRenderTargets, targets, view);
       m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
       m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);
@@ -6344,7 +6437,7 @@ namespace dxup::legacy {
       D3D11_RECT scissor = { r.left, r.top, r.right, r.bottom };
       m_context->RSSetScissorRects(1, &scissor);
       const float clip[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
-      drawQuad(m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, QuadTargets | QuadViewport | QuadStates);
+      drawQuad(blendKey > 1 ? m_clearTargetsPs.get() : m_clearPs.get(), clip, nullptr, rgba, z, 0.0f, QuadTargets | QuadViewport | QuadStates);
     }
   }
 
@@ -6973,7 +7066,7 @@ namespace dxup::legacy {
     dst->flush();
     dst->markGpuWritten();
     float rgba[4];
-    colorToFloats(argb, rgba);
+    fillToFloats(argb, dst->desc().format, rgba);
     ID3D11RenderTargetView* rtv = dst->rtv(dstSubresource);
     m_context->OMSetRenderTargets(1, &rtv, nullptr);
     forgetBoundViews(dst);

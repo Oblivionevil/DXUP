@@ -366,8 +366,11 @@ namespace dxup::legacy {
             colorOutputMask |= 1u << (op.index & 1);
             return "oD" + str(op.index & 1);
           case RegOutput:
-            if (vertex && major < 3)
+            if (vertex && major < 3) {
               texCoordOutputs |= 1u << (op.index & 7);
+              if (forWrite)
+                info.texCoordMasks[op.index & 7] |= uint8_t(op.mask);
+            }
             if (op.relative)
               return "o[" + relativeOffset(op) + str(op.index) + "]";
             return output(op.index);
@@ -985,7 +988,7 @@ namespace dxup::legacy {
            "  float4 dxup_alphaTest;   // reference, function, enabled\n"
            "  float4 dxup_fogColor;\n"
            "  float4 dxup_fogParams;   // start, end, density, table mode (0 vertex fog, 1 exp, 2 exp2, 3 linear)\n"
-           "  uint4  dxup_flags;       // fog enabled\n"
+           "  uint4  dxup_flags;       // fog enabled, table mode, alpha test, table fog of the depth (not w)\n"
            "  float4 bumpMatrix[8];\n"
            "  float4 bumpLuminance[8];\n"
            "};\n";
@@ -1195,7 +1198,7 @@ namespace dxup::legacy {
       if (info.major < 3 && options.fog) {
         // Fixed-function fog: the vertex's or by depth.
         storeOutputs += "  [branch] if (dxup_flags.x != 0u) {\n"
-                        "    float depth = input.s0.y, x = depth * dxup_fogParams.z;\n"
+                        "    float depth = dxup_flags.w != 0u ? input.position.z : input.s0.y, x = depth * dxup_fogParams.z;\n"
                         "    uint mode = dxup_flags.y;\n"
                         "    float f = mode == 0u ? input.s0.x : mode == 3u ? (dxup_fogParams.y - depth) * dxup_fogParams.w\n"
                         "      : exp(-(mode == 2u ? x * x : x));\n"

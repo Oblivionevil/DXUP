@@ -846,6 +846,9 @@ namespace dxup::ddraw {
       return;
     const LONG width = LONG(m_texture->width(m_subresource)), height = LONG(m_texture->height(m_subresource));
     legacy::Rect part = { 0, 0, width, height };
+    // What Direct3D drew may be anywhere.
+    if (std::exchange(m_drawnOnto, false))
+      changed = nullptr;
     if (changed)
       part = { (std::max)(0L, changed->left), (std::max)(0L, changed->top), (std::min)(width, changed->right), (std::min)(height, changed->bottom) };
     if (part.left >= part.right || part.top >= part.bottom)
@@ -1460,6 +1463,12 @@ namespace dxup::ddraw {
 
   HRESULT Device7::BeginScene() {
     m_dd->noteScene();
+    m_target->drawOnto();
+    return D3D_OK;
+  }
+
+  HRESULT Device7::EndScene() {
+    m_target->showScene();
     return D3D_OK;
   }
 
@@ -1534,6 +1543,7 @@ namespace dxup::ddraw {
   HRESULT Device7::Clear(DWORD count, LPD3DRECT rects, DWORD flags, D3DCOLOR color, D3DVALUE z, DWORD stencil) {
     if (count && !rects)
       return DDERR_INVALIDPARAMS;
+    m_target->drawOnto();
     bindTargets();
     m_device->clear(count, reinterpret_cast<const legacy::Rect*>(rects), flags, color, z, stencil);
     return D3D_OK;

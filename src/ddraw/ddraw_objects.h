@@ -240,6 +240,13 @@ namespace dxup::ddraw {
     // Ours, or null for a surface of another DirectDraw (Windows' own).
     static Surface* fromInterface(IDirectDrawSurface7* surface);
     IDirectDrawSurface* surface1() { return &m_surface1; }
+    // Direct3D draws onto this surface (a scene, a Clear), and is done with a
+    // scene: a full screen primary then shows it.
+    void drawOnto() {
+      if (m_flippedTo) bringFront();
+      m_drawnOnto = true;
+    }
+    void showScene() { showPrimary(nullptr); }
 
   private:
     HRESULT blt(LPRECT dstRect, LPDIRECTDRAWSURFACE7 src, LPRECT srcRect, DWORD flags, LPDDBLTFX fx);
@@ -293,6 +300,7 @@ namespace dxup::ddraw {
     std::unordered_map<std::string, std::vector<uint8_t>> m_privateData;
     Surface* m_flippedTo = nullptr;        // whose picture shows, not copied yet (part of this one's chain)
     bool m_usesFront = false;
+    bool m_drawnOnto = false;              // by Direct3D, not shown yet
     // Between Lock and Unlock: what may be written (empty: only read).
     RECT m_locked = {};
     // Between GetDC and ReleaseDC.
@@ -353,7 +361,7 @@ namespace dxup::ddraw {
     HRESULT STDMETHODCALLTYPE GetCaps(LPD3DDEVICEDESC7 desc) override;
     HRESULT STDMETHODCALLTYPE EnumTextureFormats(LPD3DENUMPIXELFORMATSCALLBACK callback, LPVOID context) override;
     HRESULT STDMETHODCALLTYPE BeginScene() override;
-    HRESULT STDMETHODCALLTYPE EndScene() override { return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE EndScene() override;
     HRESULT STDMETHODCALLTYPE GetDirect3D(LPDIRECT3D7* d3d) override;
     HRESULT STDMETHODCALLTYPE SetRenderTarget(LPDIRECTDRAWSURFACE7 surface, DWORD) override;
     HRESULT STDMETHODCALLTYPE GetRenderTarget(LPDIRECTDRAWSURFACE7* surface) override;

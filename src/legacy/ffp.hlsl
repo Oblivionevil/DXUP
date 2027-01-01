@@ -47,8 +47,8 @@ cbuffer FfpVertex : register(b0) {
   float4   fogVertex;        // power, fog start, fog end, fog density
   uint4    vertexFlags;      // transformed, lighting, blend weights | indexed << 8, light count
   uint4    colorSources;     // diffuse, ambient, specular, emissive: 0 material, 1 color 0, 2 color 1
-  uint4    vertexFlags2;     // specular, local viewer, normalize normals, vertex fog mode | range fog << 4
-  uint4    texCoordSetup[MAX_STAGES];  // source set, generation, transform count, input size
+  uint4    vertexFlags2;     // specular, local viewer, normalize normals, vertex fog mode | range fog << 4 | table fog << 5 | vertices have color 1 << 6
+  uint4    texCoordSetup[MAX_STAGES];  // source set, generation, transform count | projected << 8, input size
   Light    lights[MAX_LIGHTS];
   float4   clipPlanes[6];      // user clip planes in view space
   uint4    clipFlags;          // enabled planes
@@ -122,7 +122,8 @@ VSOutput vs_main(VSInput input) {
   if (transformed) {
     // Window coordinates and 1/w: back to clip space, perspective intact.
     const float w = input.position.w != 0.0f ? 1.0f / input.position.w : 1.0f;
-    const float3 ndc = input.position.xyz * rhwScale.xyz + rhwOffset.xyz;
+    // Their depth stays within the viewport's range (rhwOffset.zw).
+    const float3 ndc = float3(input.position.xy * rhwScale.xy + rhwOffset.xy, clamp(input.position.z, rhwOffset.z, rhwOffset.w));
     output.position = float4(ndc * w, w);
     viewPosition = float3(0.0f, 0.0f, w);
   } else {
@@ -188,22 +189,25 @@ VSOutput vs_main(VSInput input) {
         diffuse += attenuation * lambert * light.diffuse.rgb;
         if (vertexFlags2.x != 0) {
           const float3 halfway = normalize(toLight + toViewer);
-          specular += attenuation * pow(saturate(dot(viewNormal, halfway)), fogVertex.x) * light.specular.rgb;
+          // (Above 1 with normals longer than 1 that are not normalized.)
+          specular += attenuation * pow(max(dot(viewNormal, halfway), 0.0f), fogVertex.x) * light.specular.rgb;
         }
       }
     }
     color0.rgb = saturate(emissiveColor.rgb + ambientColor.rgb * (globalAmbient.rgb + ambient) + diffuseColor.rgb * diffuse);
     color0.a = diffuseColor.a;
-    color1.rgb = vertexFlags2.x != 0 ? saturate(specularColor.rgb * specular) : float3(0.0f, 0.0f, 0.0f);
-    color1.a = 0.0f;
+    // Without specular lighting the vertex's own color stays.
+    if (vertexFlags2.x != 0)
+      color1 = float4(saturate(specularColor.rgb * specular), specularColor.a);
   }
   output.color0 = color0;
   output.color1 = color1;
 
-  // Fog: from the specular alpha when no mode computes it.
+  // Fog: from the specular alpha when no mode computes it. (Vertices without
+  // one are all in the fog on Windows; games that forget it look right here.)
   const uint fogMode = vertexFlags2.w & 0xfu;
   const float fogDistance = (vertexFlags2.w >> 4) != 0 ? length(viewPosition) : abs(viewPosition.z);
-  float fog = input.color1.a;
+  float fog = (vertexFlags2.w & 0x40u) != 0 ? input.color1.a : 1.0f;
   if (!transformed && fogMode == 3)
     fog = saturate((fogVertex.z - fogDistance) / fogRange(fogVertex.y, fogVertex.z));
   else if (!transformed && fogMode == 1)
@@ -211,31 +215,48 @@ VSOutput vs_main(VSInput input) {
   else if (!transformed && fogMode == 2)
     fog = saturate(exp(-(fogDistance * fogVertex.w) * (fogDistance * fogVertex.w)));
   // The factor, and the distances the pixel stage computes fog from (as
-  // NVIDIA's Direct3D 9 does for vertex fog too).
-  output.fog = float4(fog, abs(viewPosition.z), length(viewPosition), input.psize);
+  // NVIDIA's Direct3D 9 does for vertex fog too): table fog takes w.
+  const float fogDepth = (vertexFlags2.w & 0x20u) != 0 ? output.position.w : abs(viewPosition.z);
+  output.fog = float4(fog, fogDepth, length(viewPosition), input.psize);
 
   // Texture coordinates per stage: generated or from a set, transformed.
   [unroll]
   for (uint stage = 0; stage < MAX_STAGES; stage++) {
     const uint4 setup = texCoordSetup[stage];
-    float4 tc;
+    const uint count = setup.z & 0xffu;
+    uint size = 3;
+    float4 tc = 0.0f;
     if (setup.y == 1)
-      tc = float4(viewNormal, 1.0f);
+      tc.xyz = viewNormal;
     else if (setup.y == 2)
-      tc = float4(viewPosition, 1.0f);
+      tc.xyz = viewPosition;
     else if (setup.y == 3)
-      tc = float4(reflect(normalize(viewPosition), viewNormal), 1.0f);
+      tc.xyz = reflect(normalize(viewPosition), viewNormal);
     else if (setup.y == 4) {
       const float3 r = reflect(normalize(viewPosition), viewNormal);
-      const float m = 2.0f * sqrt(r.x * r.x + r.y * r.y + (r.z + 1.0f) * (r.z + 1.0f));
-      tc = float4(r.x / m + 0.5f, r.y / m + 0.5f, 0.0f, 1.0f);
+      // The view looks along +z (OpenGL's formula has r.z + 1).
+      const float m = 2.0f * sqrt(r.x * r.x + r.y * r.y + (r.z - 1.0f) * (r.z - 1.0f));
+      tc.xy = r.xy / m + 0.5f;
+      size = 2;
     } else {
       float4 raw = input.tex[0];
       [unroll] for (uint s = 1; s < 8; s++) { if (setup.x == s) raw = input.tex[s]; }
-      tc = expandTexCoord(raw, setup.w);
+      size = setup.w;
+      tc = float4(raw.x, size > 1 ? raw.y : 0.0f, size > 2 ? raw.z : 0.0f, size > 3 ? raw.w : 0.0f);
     }
-    if (setup.z != 0)
-      tc = mul(tc, textureMatrix[stage]);
+    // As Windows' Direct3D 9 on AMD: components neither given nor made are 0
+    // (w is 1 in pre-transformed vertices), a transform keeps as many as it
+    // counts, projected coordinates have their last one in w.
+    if (count >= 2) {
+      tc = mul(expandTexCoord(tc, size), textureMatrix[stage]);
+      tc.zw = float2(count > 2 ? tc.z : 0.0f, count > 3 ? tc.w : 0.0f);
+    }
+    if ((setup.z & 0x100u) != 0) {
+      const uint last = count >= 2 ? count : size;
+      tc.w = last == 4 ? tc.w : last == 3 ? tc.z : last == 2 ? tc.y : tc.x;
+    }
+    if (transformed && size < 4 && ((setup.z & 0x100u) == 0 || size < 3))
+      tc.w = 1.0f;
     output.tex[stage] = tc;
   }
 
@@ -260,16 +281,16 @@ SamplerState samplers[MAX_STAGES]     : register(s0);
 SamplerComparisonState compareSamplers[MAX_STAGES] : register(s8);
 
 cbuffer FfpPixel : register(b1) {
-  uint4  stageOps[MAX_STAGES];   // color op, alpha op, result (0 current, 1 temp), texture type | projected << 4 | count << 8 | keyed << 12 | no texture reads 0 << 13
+  uint4  stageOps[MAX_STAGES];   // color op, alpha op, result (0 current, 1 temp), texture type | projected << 4 | by the third coordinate << 8 | keyed << 12 | no texture reads 0 << 13
   uint4  stageArgs[MAX_STAGES];  // color arg 1, 2, 0, alpha args 1 | 2 << 8 | 0 << 16
   float4 stageConstant[MAX_STAGES];
   float4 bumpMatrix[MAX_STAGES];
   float4 bumpLuminance[MAX_STAGES];
   float4 textureFactor;
   float4 fogColor;
-  float4 fogTable;               // start, end, density, mode per pixel (0 none, 1 exp, 2 exp2, 3 linear)
+  float4 fogTable;               // start, end, density, mode per pixel (0 none, 1 exp, 2 exp2, 3 linear; + 4: of the depth, not w)
   float4 alphaTest;              // reference, function, enabled, specular enabled
-  uint4  pixelFlags;             // fog enabled, stage count, range fog
+  uint4  pixelFlags;             // fog enabled, stage count, range fog, stages not clamped
 };
 
 #ifdef FFP_STAGE_COUNT
@@ -279,6 +300,7 @@ static const uint4 fixedStageArgs[MAX_STAGES] = { FFP_STAGE_ARGS };
 #define STAGE_ARGS(stage)   fixedStageArgs[stage]
 #define STAGE_COUNT         FFP_STAGE_COUNT
 #define SPECULAR_ENABLED    (FFP_SPECULAR != 0)
+#define STAGES_UNCLAMPED    (FFP_SPECULAR == 2)
 #define FOG_ENABLED         (FFP_FOG != 0)
 #define RANGE_FOG           (FFP_RANGE_FOG != 0)
 #define FOG_MODE            FFP_FOG_MODE
@@ -289,6 +311,7 @@ static const uint4 fixedStageArgs[MAX_STAGES] = { FFP_STAGE_ARGS };
 #define STAGE_ARGS(stage)   stageArgs[stage]
 #define STAGE_COUNT         pixelFlags.y
 #define SPECULAR_ENABLED    (alphaTest.w != 0.0f)
+#define STAGES_UNCLAMPED    (pixelFlags.w != 0)
 #define FOG_ENABLED         (pixelFlags.x != 0)
 #define RANGE_FOG           (pixelFlags.z != 0)
 #define FOG_MODE            ((uint)fogTable.w)
@@ -371,11 +394,10 @@ float4 ps_main(PSInput input) : SV_Target {
     const uint textureType = ops.w & 0xfu;
     float4 tc = input.tex[stage];
     tc.xy += bumpOffset;
-    if ((ops.w >> 4) & 1u) {
-      const uint count = (ops.w >> 8) & 0xfu;
-      const float q = count == 4 ? tc.w : (count == 3 ? tc.z : tc.y);
-      if (q != 0.0f) tc.xyz /= q;
-    }
+    // By the last coordinate the vertices have: the fixed vertex stage puts it
+    // into w, a vertex shader may write three.
+    if ((ops.w >> 4) & 1u)
+      tc.xyz /= ((ops.w >> 8) & 1u) != 0 ? tc.z : tc.w;
     float4 texel = ((ops.w >> 13) & 1u) != 0 ? 0.0f : 1.0f;
     if (textureType == 1)
       texel = textures2d[stage].Sample(samplers[stage], tc.xy);
@@ -422,7 +444,11 @@ float4 ps_main(PSInput input) : SV_Target {
       const float4 a0 = argument((args.w >> 16) & 0xffu, diffuse, current, texel, specular, temp, constant);
       alpha = combine(ops.y, a1, a2, a0, diffuse, texel, current).a;
     }
-    const float4 result = saturate(float4(color.rgb, alpha));
+    // With a specular color to add, AMD's driver clamps nothing before the
+    // sum (stages beyond 1 stay so, a color below 0 takes from the specular).
+    float4 result = float4(color.rgb, alpha);
+    if (!STAGES_UNCLAMPED)
+      result = saturate(result);
     if (ops.z == 1)
       temp = result;
     else
@@ -430,12 +456,12 @@ float4 ps_main(PSInput input) : SV_Target {
   }
 
   if (SPECULAR_ENABLED)
-    current.rgb = saturate(current.rgb + specular.rgb);
+    current = saturate(float4(current.rgb + specular.rgb, current.a));
 
   if (FOG_ENABLED) {
     float fog = input.fog.x;
-    const uint tableMode = FOG_MODE;
-    const float depth = RANGE_FOG ? input.fog.z : input.fog.y;
+    const uint tableMode = FOG_MODE & 3u;
+    const float depth = RANGE_FOG ? input.fog.z : (FOG_MODE & 4u) != 0 ? input.position.z : input.fog.y;
     if (tableMode == 3)
       fog = saturate((fogTable.y - depth) / fogRange(fogTable.x, fogTable.y));
     else if (tableMode == 1)
@@ -474,6 +500,17 @@ QuadOutput quad_vs(uint id : SV_VertexID) {
 
 float4 clear_ps(QuadOutput input) : SV_Target {
   return quadColor;
+}
+
+// The same into every target (clears of parts with several bound).
+struct ClearTargets {
+  float4 color[4] : SV_Target0;
+};
+
+ClearTargets clear_targets_ps(QuadOutput input) {
+  ClearTargets o;
+  o.color[0] = o.color[1] = o.color[2] = o.color[3] = quadColor;
+  return o;
 }
 
 Texture2D    blitSource  : register(t0);

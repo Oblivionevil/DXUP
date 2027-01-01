@@ -33,15 +33,16 @@ float4 mipgen_ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 #endif
 
-// DrawAuto: how many vertices stream output wrote, as the arguments of an
-// indirect draw.
+// DrawAuto: how many vertices stream output wrote behind the offset the
+// buffer is bound with, as the arguments of an indirect draw.
 #ifdef DRAW_AUTO
 ByteAddressBuffer filled : register(t0);
 RWByteAddressBuffer arguments : register(u0);
-cbuffer vertex : register(b0) { uint stride; };
+cbuffer vertex : register(b0) { uint stride; uint offset; };
 
 [numthreads(1, 1, 1)]
 void draw_auto_cs() {
-  arguments.Store4(0, uint4(filled.Load(0) / stride, 1, 0, 0));
+  const uint size = filled.Load(0);
+  arguments.Store4(0, uint4(size > offset ? (size - offset) / stride : 0, 1, 0, 0));
 }
 #endif

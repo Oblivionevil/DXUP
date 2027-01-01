@@ -147,6 +147,7 @@ namespace dxup::d3d12 {
     transitionResource(dst, D3D12_RESOURCE_STATE_RENDER_TARGET);
     flushBarriers();
 
+    const QueryPause queries(*this);
     auto* device = m_device->getDevice();
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
     srvDesc.Format = srcFormat;

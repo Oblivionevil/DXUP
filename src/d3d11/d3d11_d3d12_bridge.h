@@ -467,6 +467,8 @@ namespace dxup {
       auto& src = d3d11Desc->RenderTarget[i];
       auto& dst = state.renderTargets[i];
       dst.blendEnable    = src.BlendEnable;
+      static_assert(int(BlendFactor::BlendFactor) == D3D11_BLEND_BLEND_FACTOR - 1
+        && int(BlendFactor::Src1Color) == D3D11_BLEND_SRC1_COLOR - 1 && int(BlendFactor::InvSrc1Alpha) == D3D11_BLEND_INV_SRC1_ALPHA - 1);
       dst.srcBlend       = static_cast<BlendFactor>(src.SrcBlend - 1);
       dst.dstBlend       = static_cast<BlendFactor>(src.DestBlend - 1);
       dst.blendOp        = static_cast<BlendOp>(src.BlendOp - 1);
@@ -603,6 +605,10 @@ namespace dxup {
     const uint32_t reduction = filter & kReductionBits;
     const uint32_t base = filter & ~kReductionBits;
     if ((base & kMinMagLinear) != kMinMagLinear)
+      return;
+    // One level only (Direct3D 9 without a mip filter): as it is, as AMD's
+    // driver leaves it when anisotropic filtering is forced there.
+    if (desc.maxLod <= desc.minLod)
       return;
     // 0x54 (anisotropic, point mips) keeps its mip filter.
     const bool pointMipAnisotropic = base == 0x54u;

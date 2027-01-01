@@ -571,13 +571,13 @@ namespace dxup {
     return m_real->getStreamOutputFilledSize(buffer);
   }
 
-  void CsThreadContext::drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride) {
+  void CsThreadContext::drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride, uint32_t offset) {
     keep(vertexBuffer);
     // Counts what stream output wrote when the draw is recorded, also for
     // command lists.
     emit([=](CsWorkerState& s) {
       s.rebindOutputMergerIfNeeded();
-      s.ctx->drawAuto(s.resolve(vertexBuffer), stride);
+      s.ctx->drawAuto(s.resolve(vertexBuffer), stride, offset);
     });
   }
 

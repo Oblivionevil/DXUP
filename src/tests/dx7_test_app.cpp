@@ -6,6 +6,7 @@
 #include <ddraw.h>
 #include <d3d.h>
 
+#include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -1864,6 +1866,119 @@ static bool fullscreenParts(Context&, std::string& error) {
   return ok;
 }
 
+// A scene drawn straight onto a full screen primary shows at EndScene, all of
+// it (also after a Flip, on top of the picture flipped to), and a Clear with
+// the next thing shown, however small that is.
+static bool fullscreenScene(Context&, std::string& error) {
+  if (!runningOnDxup())
+    return true;
+  WNDCLASSA wc = {};
+  wc.lpfnWndProc = DefWindowProcA;
+  wc.hInstance = GetModuleHandleA(nullptr);
+  wc.lpszClassName = "Dx7SceneTest";
+  RegisterClassA(&wc);
+  HWND window = CreateWindowExA(0, "Dx7SceneTest", "dx7 scene", WS_POPUP, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
+  bool ok = false;
+  {
+    Com<IDirectDraw7> dd;
+    Com<IDirect3D7> d3d;
+    Com<IDirectDrawSurface7> primary, back;
+    Com<IDirect3DDevice7> device;
+    DDSURFACEDESC2 pd = {};
+    pd.dwSize = sizeof(pd);
+    pd.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+    pd.dwBackBufferCount = 1;
+    pd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX | DDSCAPS_3DDEVICE;
+    DDSCAPS2 backCaps = {};
+    backCaps.dwCaps = DDSCAPS_BACKBUFFER;
+    HRESULT hr = DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(dd.put()), IID_IDirectDraw7, nullptr);
+    if (SUCCEEDED(hr)) hr = dd->SetCooperativeLevel(window, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN);
+    if (SUCCEEDED(hr)) hr = dd->SetDisplayMode(640, 480, 32, 0, 0);
+    if (SUCCEEDED(hr)) hr = dd->CreateSurface(&pd, primary.put(), nullptr);
+    if (SUCCEEDED(hr)) hr = primary->GetAttachedSurface(&backCaps, back.put());
+    if (SUCCEEDED(hr)) hr = dd->QueryInterface(IID_IDirect3D7, reinterpret_cast<void**>(d3d.put()));
+    if (SUCCEEDED(hr)) hr = d3d->CreateDevice(IID_IDirect3DHALDevice, primary.get(), device.put());
+    if (FAILED(hr)) {
+      error = format("setup: 0x%08lx", hr);
+    } else {
+      RECT client = {};
+      GetClientRect(window, &client);
+      HDC windowDc = GetDC(window);
+      HDC memory = CreateCompatibleDC(windowDc);
+      BITMAPINFO info = {};
+      info.bmiHeader.biSize = sizeof(info.bmiHeader);
+      info.bmiHeader.biWidth = client.right;
+      info.bmiHeader.biHeight = -client.bottom;
+      info.bmiHeader.biPlanes = 1;
+      info.bmiHeader.biBitCount = 32;
+      void* bits = nullptr;
+      HBITMAP bitmap = CreateDIBSection(windowDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+      HGDIOBJ old = SelectObject(memory, bitmap);
+      const auto fill = [](IDirectDrawSurface7* to, RECT* rect, DWORD color) {
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        fx.dwFillColor = color;
+        return to->Blt(rect, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+      };
+      const auto scene = [&](float left, float top, float right, float bottom, DWORD color) {
+        struct Vertex { float x, y, z, w; DWORD color; };
+        Vertex quad[4] = { { left, top, 0.5f, 1.0f, color }, { right, top, 0.5f, 1.0f, color },
+                           { left, bottom, 0.5f, 1.0f, color }, { right, bottom, 0.5f, 1.0f, color } };
+        device->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+        device->SetRenderState(D3DRENDERSTATE_ZENABLE, D3DZB_FALSE);
+        device->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+        HRESULT result = device->BeginScene();
+        if (SUCCEEDED(result)) result = device->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, quad, 4, 0);
+        return SUCCEEDED(result) ? device->EndScene() : result;
+      };
+      // The middle of a pixel of the 640x480 picture, each channel within 6.
+      const auto shows = [&](int x, int y, DWORD color) {
+        const int wx = (2 * x + 1) * client.right / 1280, wy = (2 * y + 1) * client.bottom / 960;
+        const DWORD pixel = static_cast<const DWORD*>(bits)[size_t(wy) * client.right + wx];
+        for (int shift = 0; shift < 24; shift += 8)
+          if (std::abs(int((pixel >> shift) & 255) - int((color >> shift) & 255)) > 6) {
+            error += format(" at %d,%d 0x%06lx, not 0x%06lx;", x, y, pixel & 0xffffff, color);
+            return false;
+          }
+        return true;
+      };
+      const auto check = [&](const char* step, std::initializer_list<std::array<int, 3>> pixels) {
+        Sleep(150);
+        PrintWindow(window, memory, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */);
+        GdiFlush();
+        bool good = SUCCEEDED(hr);
+        for (const auto& pixel : pixels)
+          good = shows(pixel[0], pixel[1], DWORD(pixel[2])) && good;
+        if (!good)
+          error = format("%s (hr 0x%08lx):", step, hr) + error;
+        return good;
+      };
+      RECT corner = { 0, 440, 40, 480 };
+      hr = fill(primary.get(), nullptr, 0x000080);
+      if (SUCCEEDED(hr)) hr = fill(primary.get(), &corner, 0xffff00);   // shown in parts from here
+      if (SUCCEEDED(hr)) hr = scene(100, 200, 300, 400, 0xffff8000);
+      ok = check("scene", { { 200, 300, 0xff8000 }, { 400, 300, 0x000080 }, { 20, 460, 0xffff00 } });
+      if (ok) {
+        fill(back.get(), nullptr, 0x008000);
+        hr = primary->Flip(nullptr, DDFLIP_WAIT | DDFLIP_NOVSYNC);
+        if (SUCCEEDED(hr)) hr = scene(100, 200, 300, 400, 0xff00ffff);
+        ok = check("scene after a Flip", { { 200, 300, 0x00ffff }, { 400, 300, 0x008000 }, { 20, 460, 0x008000 } });
+      }
+      if (ok) {
+        hr = device->Clear(0, nullptr, D3DCLEAR_TARGET, 0xff800000, 1.0f, 0);
+        if (SUCCEEDED(hr)) hr = fill(primary.get(), &corner, 0xffff00);
+        ok = check("Clear and a small part", { { 200, 300, 0x800000 }, { 400, 300, 0x800000 }, { 20, 460, 0xffff00 } });
+      }
+      SelectObject(memory, old);
+      DeleteObject(bitmap);
+      DeleteDC(memory);
+      ReleaseDC(window, windowDc);
+    }
+  }
+  DestroyWindow(window);
+  return ok;
+}
+
 // Runs this program with the argument; its exit code (-1: not started).
 static int runSelf(const char* argument) {
   char exe[MAX_PATH] = {};
@@ -1953,6 +2068,7 @@ int main(int argc, char** argv) {
     { "palette_entries", paletteEntries },
     { "windowed_primary", windowedPrimary },
     { "fullscreen_parts", fullscreenParts },
+    { "fullscreen_scene", fullscreenScene },
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

@@ -209,7 +209,7 @@ namespace dxup::d3d12 {
     // IBackendContext - Stream Output
     void bindStreamOutputTargets(uint32_t count, IBackendBuffer** buffers, const uint32_t* offsets) override;
     uint64_t getStreamOutputFilledSize(IBackendBuffer* buffer) override;
-    void drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride) override;
+    void drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride, uint32_t offset) override;
 
     // IBackendContext - State
     void clearState() override;
@@ -535,6 +535,21 @@ namespace dxup::d3d12 {
     void resolvePendingQueries();
     void suspendActiveQueries();
     void resumeActiveQueries();
+    // While DXUP draws for itself (mipmaps, resolves): the application's
+    // queries do not count it.
+    class QueryPause {
+    public:
+      // compute: for a dispatch, which only pipeline statistics count (a
+      // query in several parts is no predicate any more).
+      explicit QueryPause(D3D12BackendContext& context, bool compute = false);
+      ~QueryPause();
+      QueryPause(const QueryPause&) = delete;
+      QueryPause& operator=(const QueryPause&) = delete;
+    private:
+      D3D12BackendContext& m_context;
+      const bool           m_paused;
+    };
+    bool m_queriesPaused = false;
     void applyPredication();
     void transitionPredicateBuffer(D3D12BackendQuery* query, D3D12_RESOURCE_STATES state);
     ID3D12Resource* transitionTiledResource(TiledResourceRef resource, D3D12_RESOURCE_STATES state);
@@ -1800,8 +1815,8 @@ namespace dxup::d3d12 {
     ComPtr<ID3D12Resource> m_soReadback;          // filled size readback
     void transitionStreamOutputCounter(D3D12BackendBuffer* buffer, D3D12_RESOURCE_STATES state);
     // DrawAuto: the vertex count comes out of the filled size on the GPU, in
-    // arguments for ExecuteIndirect (offset in m_drawAutoArguments).
-    bool writeDrawAutoArguments(D3D12BackendBuffer* buffer, uint32_t stride, uint64_t& offset);
+    // arguments for ExecuteIndirect (at arguments in m_drawAutoArguments).
+    bool writeDrawAutoArguments(D3D12BackendBuffer* buffer, uint32_t stride, uint32_t offset, uint64_t& arguments);
     static constexpr uint32_t kDrawAutoSlots = 256;
     ComPtr<ID3D12RootSignature> m_drawAutoRootSignature;
     ComPtr<ID3D12PipelineState> m_drawAutoPso;

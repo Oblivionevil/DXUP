@@ -340,6 +340,8 @@ namespace dxup {
     Decr
   };
 
+  // D3D11_BLEND's values less one, which the state objects are converted by
+  // (12 and 13, Direct3D 9's BOTHSRCALPHA, do not exist there).
   enum class BlendFactor {
     Zero,
     One,
@@ -352,7 +354,7 @@ namespace dxup {
     DstColor,
     InvDstColor,
     SrcAlphaSat,
-    BlendFactor,
+    BlendFactor = 13,
     InvBlendFactor,
     Src1Color,
     InvSrc1Color,
@@ -1033,7 +1035,8 @@ namespace dxup {
     // Bytes stream output wrote into the buffer so far.
     virtual uint64_t getStreamOutputFilledSize(IBackendBuffer* buffer) { (void)buffer; return 0; }
     // Draws the vertices stream output wrote into the buffer.
-    virtual void drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride) { (void)vertexBuffer; (void)stride; }
+    // As many vertices as stream output wrote behind the offset.
+    virtual void drawAuto(IBackendBuffer* vertexBuffer, uint32_t stride, uint32_t offset) { (void)vertexBuffer; (void)stride; (void)offset; }
 
     // Render Targets
     virtual void bindRenderTargets(uint32_t count, IBackendImageView** rtvs, IBackendImageView* dsv) = 0;

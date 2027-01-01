@@ -58,6 +58,7 @@ namespace dxup::legacy {
     std::vector<std::pair<uint32_t, std::array<uint32_t, 4>>> relativeDefs;
     bool     writesDepth = false;
     uint32_t colorOutputs = 0;         // bitmask of oC0-3
+    uint8_t  texCoordMasks[8] = {};    // vertex before 3.0: components of oT0-7 written
     // A def constant read relatively (from the constant buffer, as it is) is
     // NaN or infinite; read directly they are made finite.
     bool     nonFiniteRelativeDefs = false;

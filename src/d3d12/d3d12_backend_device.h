@@ -1187,6 +1187,7 @@ namespace dxup::d3d12 {
     // Recording state, owned by the recording thread.
     std::vector<D3D12QuerySlot> m_slots;
     uint32_t                    m_segments = 0;
+    bool                        m_segmentOpen = false;   // begun on the open command list
     D3D12BackendContext*        m_context = nullptr;  // while active or used as predicate
     ComPtr<ID3D12Resource>      m_predicateBuffer;
     D3D12_RESOURCE_STATES       m_predicateState = D3D12_RESOURCE_STATE_COPY_DEST;

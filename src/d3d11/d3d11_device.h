@@ -4592,6 +4592,11 @@ namespace dxup {
           || factor == D3D11_BLEND_SRC1_COLOR || factor == D3D11_BLEND_INV_SRC1_COLOR;
       };
       auto validOp = [](D3D11_BLEND_OP op) { return op >= D3D11_BLEND_OP_ADD && op <= D3D11_BLEND_OP_MAX; };
+      // Dual source blending: of the first target alone, and not with the
+      // minimum or maximum, which take no factors.
+      auto secondSource = [](D3D11_BLEND factor) { return factor >= D3D11_BLEND_SRC1_COLOR; };
+      auto dualSource = [&](D3D11_BLEND a, D3D11_BLEND b) { return secondSource(a) || secondSource(b); };
+      bool firstDual = false;
       const UINT targets = desc.IndependentBlendEnable ? 8u : 1u;
       for (UINT i = 0; i < targets; i++) {
         const auto& rt = desc.RenderTarget[i];
@@ -4603,6 +4608,11 @@ namespace dxup {
          || !validFactor(rt.SrcBlendAlpha) || !validFactor(rt.DestBlendAlpha) || !validOp(rt.BlendOpAlpha)
          || colorFactor(rt.SrcBlendAlpha) || colorFactor(rt.DestBlendAlpha))
           return E_INVALIDARG;
+        const bool dualColor = dualSource(rt.SrcBlend, rt.DestBlend), dualAlpha = dualSource(rt.SrcBlendAlpha, rt.DestBlendAlpha);
+        if ((dualColor && rt.BlendOp >= D3D11_BLEND_OP_MIN) || (dualAlpha && rt.BlendOpAlpha >= D3D11_BLEND_OP_MIN)
+         || (i && (firstDual || dualColor || dualAlpha)))
+          return E_INVALIDARG;
+        firstDual = firstDual || dualColor || dualAlpha;
       }
       return S_OK;
     }
