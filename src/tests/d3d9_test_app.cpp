@@ -6730,6 +6730,179 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
   // after draws from it: against the rules, but Direct3D 9 keeps the memory
   // where it is, and Crysis does so (its terrain's surface types; other
   // bytes there crash it). 0: what was written, 1: something else.
+  // Hundreds of small textures made, written by locks, drawn and dropped
+  // while frames are on their way (the gradients and glyphs of game
+  // interfaces): each shows its own texels. 0 when all do; the first that
+  // does not is printed. --small-textures [windows]
+  int smallTexturesChild(const Runtime& runtime, int frames) {
+    constexpr UINT kTiles = 16, kTile = 32, kSize = kTiles * kTile, kRing = 3;
+    struct V { float x, y, z, rhw, u, v; };
+    IDirect3D9* d3d = runtime.create(D3D_SDK_VERSION);
+    HWND window = createWindow(kSize, kSize);
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferWidth = kSize;
+    pp.BackBufferHeight = kSize;
+    pp.BackBufferFormat = D3DFMT_A8R8G8B8;
+    pp.hDeviceWindow = window;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    IDirect3DDevice9* device = nullptr;
+    if (!d3d || FAILED(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+          D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED, &pp, &device)))
+      return 2;
+    IDirect3DSurface9* target = nullptr;
+    IDirect3DSurface9* copies[kRing] = {};
+    if (FAILED(device->CreateRenderTarget(kSize, kSize, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)))
+      return 2;
+    for (auto& copy : copies) {
+      if (FAILED(device->CreateOffscreenPlainSurface(kSize, kSize, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, nullptr)))
+        return 2;
+    }
+    struct Live {
+      IDirect3DTexture9*    texture = nullptr;
+      std::vector<uint32_t> shown;
+      uint32_t              made = 0;
+      const char*           how = "";
+    };
+    std::vector<Live> live(kTiles * kTiles);
+    std::vector<uint32_t> expected[kRing];
+    std::vector<std::pair<uint32_t, const char*>> origin[kRing];
+    uint32_t state = 0x2545f491u, made = 0;
+    const auto random = [&] { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+    const auto replace = [&](Live& slot) {
+      if (slot.texture)
+        slot.texture->Release();
+      slot.texture = nullptr;
+      const UINT kind = random() % 8, size = kind == 0 ? 16 : 32;
+      const bool dynamic = random() % 4 == 0;
+      if (FAILED(device->CreateTexture(size, size, 1, dynamic ? D3DUSAGE_DYNAMIC : 0, D3DFMT_A8R8G8B8,
+            dynamic ? D3DPOOL_DEFAULT : D3DPOOL_MANAGED, &slot.texture, nullptr)))
+        return false;
+      std::vector<uint32_t> pixels(size_t(size) * size);
+      const uint32_t look = random() % 4, color = random();
+      for (UINT y = 0; y < size; y++) {
+        for (UINT x = 0; x < size; x++) {
+          const float dx = (float(x) + 0.5f) / float(size) * 2.0f - 1.0f, dy = (float(y) + 0.5f) / float(size) * 2.0f - 1.0f;
+          const float r = std::sqrt(dx * dx + dy * dy);
+          pixels[size_t(y) * size + x] = look == 0 ? color : look == 1 ? ((x == 7 && y == 28) ? color : 0u)
+            : look == 2 ? (r >= 1.0f ? 0u : uint32_t((1.0f - r) * 179.0f) << 24) : random();
+        }
+      }
+      // Whole, in two parts, or whole and then a corner again.
+      const UINT way = random() % 3;
+      const auto write = [&](UINT left, UINT top, UINT right, UINT bottom, bool whole) {
+        const RECT rect = { LONG(left), LONG(top), LONG(right), LONG(bottom) };
+        D3DLOCKED_RECT locked = {};
+        if (FAILED(slot.texture->LockRect(0, &locked, whole ? nullptr : &rect, 0)))
+          return false;
+        for (UINT y = top; y < bottom; y++)
+          std::memcpy(static_cast<uint8_t*>(locked.pBits) + size_t(y - top) * locked.Pitch, pixels.data() + size_t(y) * size + left, size_t(right - left) * 4);
+        return SUCCEEDED(slot.texture->UnlockRect(0));
+      };
+      bool ok = way == 1 ? write(0, 0, size, size / 2, false) && write(0, size / 2, size, size, false) : write(0, 0, size, size, true);
+      if (ok && way == 2) {
+        for (UINT y = size - 4; y < size; y++)
+          for (UINT x = 0; x < 8; x++)
+            pixels[size_t(y) * size + x] = color;
+        if (random() % 2) {
+          device->SetTexture(0, slot.texture);   // uploaded before the corner changes
+          device->SetTexture(0, nullptr);
+        }
+        ok = write(0, size - 4, 8, size, false);
+      }
+      slot.shown.resize(size_t(kTile) * kTile);
+      for (UINT y = 0; y < kTile; y++)
+        for (UINT x = 0; x < kTile; x++)
+          slot.shown[size_t(y) * kTile + x] = pixels[size_t(y * size / kTile) * size + x * size / kTile];
+      slot.made = ++made;
+      slot.how = way == 0 ? "one lock" : way == 1 ? "two locks" : "a lock and a corner's";
+      return ok;
+    };
+    for (auto& slot : live)
+      if (!replace(slot))
+        return 2;
+    size_t wrongTiles = 0, wrongTexels = 0;
+    for (int frame = 0; frame < frames + int(kRing); frame++) {
+      const int ring = frame % int(kRing);
+      if (frame >= int(kRing)) {
+        D3DLOCKED_RECT locked = {};
+        if (FAILED(copies[ring]->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
+          return 2;
+        for (UINT tile = 0; tile < kTiles * kTiles; tile++) {
+          size_t wrong = 0;
+          UINT x0 = kTile, y0 = kTile, x1 = 0, y1 = 0;
+          uint32_t shown = 0;
+          for (UINT y = 0; y < kTile; y++) {
+            const UINT row = tile / kTiles * kTile + y, column = tile % kTiles * kTile;
+            const auto* got = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(locked.pBits) + size_t(row) * locked.Pitch) + column;
+            const uint32_t* want = expected[ring].data() + size_t(row) * kSize + column;
+            for (UINT x = 0; x < kTile; x++) {
+              if (got[x] == want[x])
+                continue;
+              wrong++;
+              shown = got[x];
+              x0 = (std::min)(x0, x); x1 = (std::max)(x1, x); y0 = (std::min)(y0, y); y1 = (std::max)(y1, y);
+            }
+          }
+          if (!wrong)
+            continue;
+          wrongTexels += wrong;
+          if (!wrongTiles++)
+            std::printf("frame %d, texture %u by %s: %zu texels wrong in %u,%u..%u,%u, one is 0x%08x\n", frame - int(kRing), origin[ring][tile].first,
+              origin[ring][tile].second, wrong, x0, y0, x1, y1, shown);
+        }
+        copies[ring]->UnlockRect();
+      }
+      if (frame >= frames)
+        continue;
+      for (int i = 0; i < 48; i++)
+        if (!replace(live[random() % live.size()]))
+          return 2;
+      device->SetRenderTarget(0, target);
+      device->BeginScene();
+      device->SetRenderState(D3DRS_ZENABLE, FALSE);
+      device->SetRenderState(D3DRS_LIGHTING, FALSE);
+      device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+      device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+      device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+      device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+      device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+      device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+      device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+      device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+      device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+      expected[ring].resize(size_t(kSize) * kSize);
+      origin[ring].resize(live.size());
+      for (UINT tile = 0; tile < kTiles * kTiles; tile++) {
+        const float x = float(tile % kTiles * kTile) - 0.5f, y = float(tile / kTiles * kTile) - 0.5f, s = float(kTile);
+        const V quad[4] = { { x, y, 0.5f, 1, 0, 0 }, { x + s, y, 0.5f, 1, 1, 0 }, { x, y + s, 0.5f, 1, 0, 1 }, { x + s, y + s, 0.5f, 1, 1, 1 } };
+        device->SetTexture(0, live[tile].texture);
+        device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(V));
+        for (UINT row = 0; row < kTile; row++)
+          std::memcpy(expected[ring].data() + size_t(tile / kTiles * kTile + row) * kSize + tile % kTiles * kTile,
+            live[tile].shown.data() + size_t(row) * kTile, kTile * sizeof(uint32_t));
+        origin[ring][tile] = { live[tile].made, live[tile].how };
+      }
+      device->SetTexture(0, nullptr);
+      device->EndScene();
+      if (FAILED(device->GetRenderTargetData(target, copies[ring])))
+        return 2;
+      device->Present(nullptr, nullptr, nullptr, nullptr);
+    }
+    std::printf("%s: %u small textures, %zu pictures wrong (%zu texels)\n", runtime.name, made, wrongTiles, wrongTexels);
+    for (auto& slot : live)
+      if (slot.texture)
+        slot.texture->Release();
+    for (auto* copy : copies)
+      copy->Release();
+    target->Release();
+    device->Release();
+    d3d->Release();
+    DestroyWindow(window);
+    return wrongTiles ? 1 : 0;
+  }
+
   int unlockedReadChild(const Runtime& dxup) {
     IDirect3D9* d3d = dxup.create(D3D_SDK_VERSION);
     HWND window = createWindow();
@@ -7798,7 +7971,8 @@ int main(int argc, char** argv) {
   int benchFrames = 0, benchDraws = 0;
   const char* benchShadersPath = nullptr;
   size_t benchShadersLimit = 0;
-  bool childLoading = false, childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false, childWorkerSwitch = false;
+  bool childLoading = false, childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false, childWorkerSwitch = false, smallTexturesOnWindows = false;
+  int childSmallTextures = 0;
   int childRounds = 1;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
@@ -7812,6 +7986,11 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--forced-msaa-child") == 0) childForcedMsaa = true;
     else if (std::strcmp(argv[i], "--direct-child") == 0) childDirect = true;
     else if (std::strcmp(argv[i], "--unlocked-read-child") == 0) childUnlockedRead = true;
+    else if (std::strcmp(argv[i], "--small-textures") == 0) {
+      childSmallTextures = 200;
+      if (i + 1 < argc && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) childSmallTextures = std::atoi(argv[++i]);
+      if (i + 1 < argc && std::strcmp(argv[i + 1], "windows") == 0) { smallTexturesOnWindows = true; i++; }
+    }
     else if (std::strcmp(argv[i], "--loading-child") == 0) childLoading = true;
     else if (std::strcmp(argv[i], "--worker-switch-child") == 0) childWorkerSwitch = true;
     else if (std::strcmp(argv[i], "--raised-msaa-child") == 0) childRaisedMsaa = true;
@@ -7902,6 +8081,8 @@ int main(int argc, char** argv) {
     return loadingChild(dxup);
   if (childUnlockedRead)
     return unlockedReadChild(dxup);
+  if (childSmallTextures)
+    return smallTexturesChild(smallTexturesOnWindows ? windows : dxup, childSmallTextures);
   if (childWorkerSwitch)
     return workerSwitchChild(dxup);
   if (childRaisedMsaa) {
@@ -8131,6 +8312,11 @@ int main(int argc, char** argv) {
   if (!filter || std::strstr("unlocked_read", filter)) {
     const int code = runLarge("--unlocked-read-child");
     std::printf("%s %-20s code %d\n", code == 0 ? "ok  " : "FAIL", "unlocked_read", code);
+    code == 0 ? passed++ : failed++;
+  }
+  if (!filter || std::strstr("small_textures", filter)) {
+    const int code = runSelf("--small-textures 60");
+    std::printf("%s %-20s code %d\n", code == 0 ? "ok  " : "FAIL", "small_textures", code);
     code == 0 ? passed++ : failed++;
   }
   // (Through d3d11.dll the buffers keep nothing: no parts there.)

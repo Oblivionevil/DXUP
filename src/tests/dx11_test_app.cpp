@@ -387,6 +387,9 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"blend_state_and_mrt", &Dx11TestApp::testBlendStateAndMultipleRenderTargets},
         {"copy_region_and_update_subresource", &Dx11TestApp::testCopyRegionAndUpdateSubresource},
         {"new_texture_contents", &Dx11TestApp::testNewTextureContents},
+        {"new_texture_after_target", &Dx11TestApp::testNewTextureAfterTarget},
+        {"small_texture_reuse", &Dx11TestApp::testSmallTextureReuse},
+        {"small_texture_threads", &Dx11TestApp::testSmallTextureThreads},
         {"generate_mips", &Dx11TestApp::testGenerateMips},
         {"generate_mips_arrays_and_state", &Dx11TestApp::testGenerateMipsArraysAndState},
         {"generate_mips_large_array", &Dx11TestApp::testGenerateMipsLargeArray},
@@ -2785,6 +2788,325 @@ PSOutput main(float4 position : SV_Position) {
       if (!expectTexturePixel(target1.texture.Get(), 32, 32, Rgba8{0, 255, 0, 255}, 12, error))
         return false;
 
+      return true;
+    }
+
+    // A texture made with initial data right after a render target of the same
+    // description was drawn and dropped: it keeps its data, also where it
+    // gets the target's memory, whose clears and draws may not have run yet.
+    bool testNewTextureAfterTarget(std::string& error) {
+      const UINT bindings[] = { D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+        D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS, D3D11_BIND_RENDER_TARGET };
+      for (const UINT bind : bindings) {
+        for (const UINT size : { 32u, 512u }) {
+          D3D11_TEXTURE2D_DESC desc = {};
+          desc.Width = desc.Height = size;
+          desc.MipLevels = desc.ArraySize = 1;
+          desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+          desc.SampleDesc.Count = 1;
+          desc.Usage = D3D11_USAGE_DEFAULT;
+          desc.BindFlags = bind;
+          D3D11_TEXTURE2D_DESC stagingDesc = desc;
+          stagingDesc.Usage = D3D11_USAGE_STAGING;
+          stagingDesc.BindFlags = 0;
+          stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          ComPtr<ID3D11Texture2D> staging;
+          if (FAILED(m_device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()))) {
+            error = "CreateTexture2D(staging) failed";
+            return false;
+          }
+          std::vector<uint32_t> pixels(size_t(size) * size);
+          for (uint32_t round = 0; round < 40; round++) {
+            {
+              ComPtr<ID3D11Texture2D> target;
+              ComPtr<ID3D11RenderTargetView> view;
+              if (FAILED(m_device->CreateTexture2D(&desc, nullptr, target.GetAddressOf()))
+               || FAILED(m_device->CreateRenderTargetView(target.Get(), nullptr, view.GetAddressOf()))) {
+                error = "render target setup failed";
+                return false;
+              }
+              const float red[4] = { 0.7f, 0.0f, 0.2f, 0.9f };
+              m_context->ClearRenderTargetView(view.Get(), red);
+              if (round % 3 == 1)
+                m_context->Flush();
+            }
+            // (DXUP's worker thread lets the target go meanwhile.)
+            if (round % 2)
+              Sleep(2);
+            for (size_t i = 0; i < pixels.size(); i++)
+              pixels[i] = 0xff000000u | (round * 7919u + uint32_t(i) * 31u);
+            const D3D11_SUBRESOURCE_DATA data = { pixels.data(), size * 4, 0 };
+            ComPtr<ID3D11Texture2D> texture;
+            if (FAILED(m_device->CreateTexture2D(&desc, &data, texture.GetAddressOf()))) {
+              error = "CreateTexture2D(initial data) failed";
+              return false;
+            }
+            m_context->CopyResource(staging.Get(), texture.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+              error = "Map(staging) failed";
+              return false;
+            }
+            size_t wrong = 0;
+            uint32_t shown = 0;
+            for (UINT y = 0; y < size; y++) {
+              const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch);
+              for (UINT x = 0; x < size; x++) {
+                if (row[x] != pixels[size_t(y) * size + x]) {
+                  shown = row[x];
+                  wrong++;
+                }
+              }
+            }
+            m_context->Unmap(staging.Get(), 0);
+            if (wrong) {
+              error = formatString("bind 0x%x, %ux%u, round %u: %zu texels are not the initial data (one is 0x%08x)", bind, size, size, round, wrong, shown);
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    }
+
+    // Hundreds of small textures made, filled, drawn and dropped while frames
+    // are on their way: each shows its own texels, whatever lay in its memory
+    // before (gradients and glyphs of game interfaces are such textures).
+    bool testSmallTextureReuse(std::string& error) { return smallTextures(false, error); }
+    // The same, made on two other threads (the device is free-threaded) while
+    // the drawing one updates constants for every draw.
+    bool testSmallTextureThreads(std::string& error) { return smallTextures(true, error); }
+
+    bool smallTextures(bool threads, std::string& error) {
+      constexpr UINT kTiles = 16, kTile = 32, kSize = kTiles * kTile, kRing = 3;
+      static const char* const kPixelShader = R"(
+Texture2D<float4> tex : register(t0);
+cbuffer Constants : register(b0) { float4 scale; float4 add[6]; float4 last; };
+float4 main(float4 pos : SV_Position) : SV_Target {
+  uint w, h;
+  tex.GetDimensions(w, h);
+  return tex.Load(int3((uint2(pos.xy) % 32u) % uint2(w, h), 0)) * scale + add[5] + last;
+})";
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      ComPtr<ID3DBlob> vsBlob;
+      TextureTarget target;
+      if (!createVertexShader(kFullscreenTriangleVs, "main", vs, vsBlob, error) || !createPixelShader(kPixelShader, "main", ps, error)
+       || !createColorTarget(kSize, kSize, D3D11_BIND_RENDER_TARGET, target, error))
+        return false;
+      D3D11_TEXTURE2D_DESC stagingDesc = {};
+      target.texture->GetDesc(&stagingDesc);
+      stagingDesc.Usage = D3D11_USAGE_STAGING;
+      stagingDesc.BindFlags = 0;
+      stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      std::array<ComPtr<ID3D11Texture2D>, kRing> staging;
+      for (auto& texture : staging) {
+        if (FAILED(m_device->CreateTexture2D(&stagingDesc, nullptr, texture.GetAddressOf()))) {
+          error = "CreateTexture2D(staging) failed";
+          return false;
+        }
+      }
+
+      struct Live {
+        ComPtr<ID3D11ShaderResourceView> view;
+        std::vector<uint32_t>            shown;   // kTile x kTile
+        uint32_t                         made = 0;
+        const char*                      how = "";
+      };
+      std::array<Live, kTiles * kTiles> live;
+      std::array<std::vector<uint32_t>, kRing> expected;
+      std::array<std::vector<std::pair<uint32_t, const char*>>, kRing> origin;
+      uint32_t drawState = 0x2545f491u;
+      const auto next = [](uint32_t& state) { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+      std::atomic<uint32_t> made{ 0 };
+      const auto make = [&](Live& slot, uint32_t& state, bool immediate) {
+        const auto random = [&]() { return next(state); };
+        slot.view.Reset();
+        D3D11_TEXTURE2D_DESC desc = {};
+        const UINT kind = random() % 8;
+        desc.Width = kind == 0 ? 16 : kind == 1 ? 64 : 32;
+        desc.Height = kind == 2 ? 16 : kind == 1 ? 64 : 32;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = random() % 8 ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        // One colour, nearly empty, a round gradient, or noise.
+        std::vector<uint32_t> pixels(size_t(desc.Width) * desc.Height);
+        const uint32_t look = random() % 4, color = random();
+        for (UINT y = 0; y < desc.Height; y++) {
+          for (UINT x = 0; x < desc.Width; x++) {
+            const float dx = (float(x) + 0.5f) / float(desc.Width) * 2.0f - 1.0f, dy = (float(y) + 0.5f) / float(desc.Height) * 2.0f - 1.0f;
+            const float r = std::sqrt(dx * dx + dy * dy);
+            uint32_t& pixel = pixels[size_t(y) * desc.Width + x];
+            pixel = look == 0 ? color : look == 1 ? ((x == 7 && y == 28) ? color : 0u)
+              : look == 2 ? (r >= 1.0f ? 0u : uint32_t((1.0f - r) * 179.0f) << 24) : random();
+          }
+        }
+        ComPtr<ID3D11Texture2D> texture;
+        const D3D11_SUBRESOURCE_DATA data = { pixels.data(), desc.Width * 4, 0 };
+        const UINT way = desc.Usage == D3D11_USAGE_IMMUTABLE || !immediate ? 0 : random() % 3;
+        HRESULT hr = m_device->CreateTexture2D(&desc, way ? nullptr : &data, texture.GetAddressOf());
+        if (SUCCEEDED(hr) && way == 1) {
+          m_context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), desc.Width * 4, 0);
+        } else if (SUCCEEDED(hr) && way == 2) {
+          const D3D11_BOX upper = { 0, 0, 0, desc.Width, desc.Height / 2, 1 }, lower = { 0, desc.Height / 2, 0, desc.Width, desc.Height, 1 };
+          m_context->UpdateSubresource(texture.Get(), 0, &upper, pixels.data(), desc.Width * 4, 0);
+          m_context->UpdateSubresource(texture.Get(), 0, &lower, pixels.data() + size_t(desc.Width) * (desc.Height / 2), desc.Width * 4, 0);
+        }
+        if (SUCCEEDED(hr))
+          hr = m_device->CreateShaderResourceView(texture.Get(), nullptr, slot.view.GetAddressOf());
+        slot.shown.resize(size_t(kTile) * kTile);
+        for (UINT y = 0; y < kTile; y++)
+          for (UINT x = 0; x < kTile; x++)
+            slot.shown[size_t(y) * kTile + x] = pixels[size_t(y % desc.Height) * desc.Width + x % desc.Width];
+        slot.made = ++made;
+        slot.how = way == 0 ? "initial data" : way == 1 ? "one update" : "two updates";
+        return SUCCEEDED(hr);
+      };
+      for (auto& slot : live) {
+        if (!make(slot, drawState, true)) {
+          error = "texture setup failed";
+          return false;
+        }
+      }
+      ComPtr<ID3D11Buffer> constants;
+      D3D11_BUFFER_DESC constantsDesc = {};
+      constantsDesc.ByteWidth = 128;
+      constantsDesc.Usage = D3D11_USAGE_DYNAMIC;
+      constantsDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      constantsDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      if (FAILED(m_device->CreateBuffer(&constantsDesc, nullptr, constants.GetAddressOf()))) {
+        error = "CreateBuffer(constants) failed";
+        return false;
+      }
+
+      // The makers keep up to 64 textures waiting.
+      std::mutex mutex;
+      std::condition_variable changed;
+      std::vector<Live> waiting;
+      bool stop = false, makersFailed = false;
+      std::vector<std::thread> makers;
+      for (uint32_t i = 0; threads && i < 2; i++) {
+        makers.emplace_back([&, state = 0x9e3779b9u * (i + 1)]() mutable {
+          while (true) {
+            Live one;
+            const bool ok = make(one, state, false);
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return stop || waiting.size() < 64; });
+            makersFailed |= !ok;
+            if (stop)
+              return;
+            waiting.push_back(std::move(one));
+            changed.notify_all();
+          }
+        });
+      }
+      struct MakersEnd {
+        std::mutex& mutex; std::condition_variable& changed; bool& stop; std::vector<std::thread>& makers;
+        ~MakersEnd() {
+          { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+          changed.notify_all();
+          for (auto& maker : makers)
+            maker.join();
+        }
+      } makersEnd{ mutex, changed, stop, makers };
+      const auto replace = [&](Live& slot) {
+        if (!threads)
+          return make(slot, drawState, true);
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return makersFailed || !waiting.empty(); });
+        if (makersFailed)
+          return false;
+        slot = std::move(waiting.back());
+        waiting.pop_back();
+        changed.notify_all();
+        return true;
+      };
+
+      // DXUP_TEST_REUSE_FRAMES: a longer run.
+      const char* wantedFrames = std::getenv("DXUP_TEST_REUSE_FRAMES");
+      const uint32_t frames = wantedFrames && *wantedFrames ? uint32_t(std::atoi(wantedFrames)) : 240u;
+      size_t wrongTexels = 0, wrongTiles = 0;
+      std::string first;
+      for (uint32_t frame = 0; frame < frames + kRing; frame++) {
+        const uint32_t slot = frame % kRing;
+        if (frame >= kRing) {
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          if (FAILED(m_context->Map(staging[slot].Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            error = "Map(staging) failed";
+            return false;
+          }
+          for (UINT tile = 0; tile < kTiles * kTiles; tile++) {
+            size_t wrong = 0;
+            UINT x0 = kTile, y0 = kTile, x1 = 0, y1 = 0;
+            uint32_t shown = 0;
+            for (UINT y = 0; y < kTile; y++) {
+              const UINT row = tile / kTiles * kTile + y, column = tile % kTiles * kTile;
+              const auto* got = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(row) * mapped.RowPitch) + column;
+              const uint32_t* want = expected[slot].data() + size_t(row) * kSize + column;
+              for (UINT x = 0; x < kTile; x++) {
+                if (got[x] == want[x])
+                  continue;
+                wrong++;
+                shown = got[x];
+                x0 = (std::min)(x0, x); x1 = (std::max)(x1, x); y0 = (std::min)(y0, y); y1 = (std::max)(y1, y);
+              }
+            }
+            if (!wrong)
+              continue;
+            wrongTexels += wrong;
+            if (!wrongTiles++)
+              first = formatString("frame %u, texture %u by %s: %zu texels wrong in %u,%u..%u,%u, one is 0x%08x", frame - kRing,
+                origin[slot][tile].first, origin[slot][tile].second, wrong, x0, y0, x1, y1, shown);
+          }
+          m_context->Unmap(staging[slot].Get(), 0);
+        }
+        if (frame >= frames)
+          continue;
+        for (int i = 0; i < 48; i++) {
+          if (!replace(live[next(drawState) % live.size()])) {
+            error = "CreateTexture2D failed";
+            return false;
+          }
+        }
+        ID3D11RenderTargetView* rtv = target.rtv.Get();
+        m_context->OMSetRenderTargets(1, &rtv, nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(vs.Get(), nullptr, 0);
+        m_context->PSSetShader(ps.Get(), nullptr, 0);
+        m_context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
+        expected[slot].resize(size_t(kSize) * kSize);
+        origin[slot].resize(live.size());
+        for (UINT tile = 0; tile < kTiles * kTiles; tile++) {
+          const D3D11_VIEWPORT viewport = { float(tile % kTiles * kTile), float(tile / kTiles * kTile), float(kTile), float(kTile), 0.0f, 1.0f };
+          m_context->RSSetViewports(1, &viewport);
+          m_context->PSSetShaderResources(0, 1, live[tile].view.GetAddressOf());
+          D3D11_MAPPED_SUBRESOURCE mapped = {};
+          if (FAILED(m_context->Map(constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            error = "Map(constants) failed";
+            return false;
+          }
+          float values[32] = { 1.0f, 1.0f, 1.0f, 1.0f };
+          for (UINT i = 4; i < 24; i++)
+            values[i] = float(tile + i);   // not read
+          std::memcpy(mapped.pData, values, sizeof(values));
+          m_context->Unmap(constants.Get(), 0);
+          m_context->Draw(3, 0);
+          for (UINT y = 0; y < kTile; y++)
+            std::memcpy(expected[slot].data() + size_t(tile / kTiles * kTile + y) * kSize + tile % kTiles * kTile,
+              live[tile].shown.data() + size_t(y) * kTile, kTile * sizeof(uint32_t));
+          origin[slot][tile] = { live[tile].made, live[tile].how };
+        }
+        ID3D11ShaderResourceView* none = nullptr;
+        m_context->PSSetShaderResources(0, 1, &none);
+        m_context->CopyResource(staging[slot].Get(), target.texture.Get());
+        m_context->Flush();
+      }
+      if (wrongTiles) {
+        error = formatString("%zu pictures of %u textures wrong (%zu texels); first: ", wrongTiles, made.load(), wrongTexels) + first;
+        return false;
+      }
       return true;
     }
 
