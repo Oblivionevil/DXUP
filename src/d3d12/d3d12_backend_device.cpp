@@ -3622,7 +3622,7 @@ namespace dxup::d3d12 {
       desc,
       (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0);
     image->setCurrentState(recycled ? recycledStates.all : initialState);
-    if (unfilled)
+    if (unfilled || (recycled && (resourceDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
       image->setUnfilled(image->getSubresourceCount());
     for (uint32_t i = 0; i < recycledStates.each.size() && i < image->getSubresourceCount(); i++)
       image->setSubresourceState(i, recycledStates.each[i]);

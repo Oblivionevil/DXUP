@@ -631,7 +631,10 @@ namespace dxup::d3d12 {
     // A large texture made without contents in memory others had before:
     // the subresources nothing was copied into yet. The first use on the
     // frames' queue finds zeros there (D3D12BackendContext::clearUnfilled),
-    // as in the memory of its own Windows' Direct3D 11 gives large ones.
+    // as in the memory of its own Windows' Direct3D 11 gives large ones. Depth
+    // buffers of any size that come back from D3D12ImageRecycler too: with
+    // NVIDIA's D24S8 ones begin at 0 there (color targets keep what lay in
+    // the memory).
     void setUnfilled(uint32_t subresources) { m_unfilled.assign(subresources, 1); m_anyUnfilled = subresources != 0; }
     bool anyUnfilled() const { return m_anyUnfilled; }
     void noteFilled(uint32_t subresource) {
@@ -1605,6 +1608,7 @@ namespace dxup::d3d12 {
     uint32_t m_vendorId = 0;
 #ifdef _WIN32
     std::shared_ptr<Reflex> m_reflex;
+    std::vector<std::shared_ptr<Reflex>> m_formerReflex;
     bool     m_reflexTried = false;
 #endif
   public:
@@ -1615,7 +1619,12 @@ namespace dxup::d3d12 {
     // null without. DLSS frame generation brings its own with the swap chain,
     // which stays for the device's life.
     Reflex* reflex() { return m_reflex.get(); }
-    void setReflex(std::shared_ptr<Reflex> reflex) { m_reflex = std::move(reflex); }
+    void setReflex(std::shared_ptr<Reflex> reflex) {
+      // (Commands on their way to the worker may still name the one before.)
+      if (m_reflex && m_reflex != reflex)
+        m_formerReflex.push_back(std::move(m_reflex));
+      m_reflex = std::move(reflex);
+    }
     void startReflex() {
       const UserOverrides& overrides = UserOverrides::get();
       if (!m_reflex && !m_reflexTried && m_vendorId == 0x10DE && overrides.lowLatency && overrides.reflex != ReflexMode::Off)

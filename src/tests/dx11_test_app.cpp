@@ -386,6 +386,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"texture_sampling", &Dx11TestApp::testTextureSampling},
         {"blend_state_and_mrt", &Dx11TestApp::testBlendStateAndMultipleRenderTargets},
         {"copy_region_and_update_subresource", &Dx11TestApp::testCopyRegionAndUpdateSubresource},
+        {"new_texture_contents", &Dx11TestApp::testNewTextureContents},
         {"generate_mips", &Dx11TestApp::testGenerateMips},
         {"generate_mips_arrays_and_state", &Dx11TestApp::testGenerateMipsArraysAndState},
         {"generate_mips_large_array", &Dx11TestApp::testGenerateMipsLargeArray},
@@ -2784,6 +2785,125 @@ PSOutput main(float4 position : SV_Position) {
       if (!expectTexturePixel(target1.texture.Get(), 32, 32, Rgba8{0, 255, 0, 255}, 12, error))
         return false;
 
+      return true;
+    }
+
+    // DXUP's d3d11.dll lies next to the program.
+    static bool runningOnDxup() {
+      wchar_t exePath[MAX_PATH] = {}, d3d11Path[MAX_PATH] = {};
+      HMODULE d3d11Module = GetModuleHandleW(L"d3d11.dll");
+      const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+      const DWORD d3d11Length = d3d11Module ? GetModuleFileNameW(d3d11Module, d3d11Path, MAX_PATH) : 0;
+      const wchar_t* exeName = std::wcsrchr(exePath, L'\\');
+      const wchar_t* d3d11Name = std::wcsrchr(d3d11Path, L'\\');
+      return exeLength && d3d11Length && exeName && d3d11Name && exeName - exePath == d3d11Name - d3d11Path
+        && !_wcsnicmp(exePath, d3d11Path, size_t(exeName - exePath));
+    }
+
+    // What a texture made without initial data holds where a dropped one of
+    // the same description lay a moment ago. Direct3D 11 leaves it undefined:
+    // Windows' NVIDIA driver shows the old contents, but zeros in a D24S8
+    // depth buffer.
+    bool testNewTextureContents(std::string& error) {
+      struct Kind {
+        const char* name;
+        UINT        width, height, mips;
+        DXGI_FORMAT format;
+        UINT        bind, texel;
+      };
+      const Kind kinds[] = {
+        { "render target 256", 256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 4 },
+        { "render target 1920x1080", 1920, 1080, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 8 },
+        { "render target only", 512, 512, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, 4 },
+        { "unordered access", 256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 4 },
+        { "depth buffer", 512, 512, 1, DXGI_FORMAT_D24_UNORM_S8_UINT, D3D11_BIND_DEPTH_STENCIL, 4 },
+        { "depth buffer with mips", 256, 256, 3, DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL, 4 },
+        { "texture 16", 16, 16, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, 4 },
+        { "texture 256", 256, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, 4 },
+        { "texture 1024 with mips", 1024, 1024, 0, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE, 1 },
+      };
+      constexpr int kCount = 12;
+      std::string report;
+      int failures = 0;
+      for (const Kind& kind : kinds) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = kind.width;
+        desc.Height = kind.height;
+        desc.MipLevels = kind.mips;
+        desc.ArraySize = 1;
+        desc.Format = kind.format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = kind.bind;
+        const std::vector<uint8_t> pattern(size_t(kind.width) * kind.height * kind.texel, 0xb5);
+        int oldContents = 0;
+        for (int round = 0; round < 4; round++) {
+          std::array<ComPtr<ID3D11Texture2D>, kCount> textures;
+          for (auto& texture : textures) {
+            if (FAILED(m_device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf()))) {
+              error = std::string("CreateTexture2D failed: ") + kind.name;
+              return false;
+            }
+          }
+          if (round) {
+            D3D11_TEXTURE2D_DESC stagingDesc = {};
+            textures[0]->GetDesc(&stagingDesc);
+            stagingDesc.Usage = D3D11_USAGE_STAGING;
+            stagingDesc.BindFlags = 0;
+            stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> staging;
+            if (FAILED(m_device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()))) {
+              error = "CreateTexture2D(staging) failed";
+              return false;
+            }
+            for (auto& texture : textures) {
+              m_context->CopyResource(staging.Get(), texture.Get());
+              D3D11_MAPPED_SUBRESOURCE mapped = {};
+              if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                error = "Map(staging) failed";
+                return false;
+              }
+              bool zero = true;
+              for (UINT y = 0; y < kind.height && zero; y++) {
+                const auto* row = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+                zero = std::all_of(row, row + size_t(kind.width) * kind.texel, [](uint8_t value) { return value == 0; });
+              }
+              m_context->Unmap(staging.Get(), 0);
+              oldContents += zero ? 0 : 1;
+            }
+          }
+          for (auto& texture : textures) {
+            if (kind.bind & D3D11_BIND_RENDER_TARGET) {
+              ComPtr<ID3D11RenderTargetView> view;
+              m_device->CreateRenderTargetView(texture.Get(), nullptr, view.GetAddressOf());
+              const float color[4] = { 0.7f, 0.1f, 0.2f, 0.9f };
+              m_context->ClearRenderTargetView(view.Get(), color);
+            } else if (kind.bind & D3D11_BIND_DEPTH_STENCIL) {
+              ComPtr<ID3D11DepthStencilView> view;
+              m_device->CreateDepthStencilView(texture.Get(), nullptr, view.GetAddressOf());
+              m_context->ClearDepthStencilView(view.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.3f, 7);
+            } else {
+              m_context->UpdateSubresource(texture.Get(), 0, nullptr, pattern.data(), kind.width * kind.texel, 0);
+            }
+          }
+          for (auto& texture : textures)
+            texture.Reset();
+          ComPtr<ID3D11Query> event;
+          if (!createQueryObject(D3D11_QUERY_EVENT, event, error))
+            return false;
+          m_context->End(event.Get());
+          m_context->Flush();
+          while (m_context->GetData(event.Get(), nullptr, 0, 0) == S_FALSE)
+            Sleep(0);
+        }
+        failures += oldContents != 0 && (kind.bind & D3D11_BIND_DEPTH_STENCIL);
+        report += std::string(report.empty() ? "" : ", ") + kind.name + " " + std::to_string(oldContents) + "/" + std::to_string(3 * kCount);
+      }
+      std::printf("  old contents in new textures: %s\n", report.c_str());
+      if (failures && runningOnDxup()) {
+        error = "old contents: " + report;
+        return false;
+      }
       return true;
     }
 
@@ -23252,15 +23372,8 @@ float4 main(float4 p : SV_Position) : SV_Target { return value; }
 
       // The same values through an sRGB view are other bits. (Windows' AMD
       // driver leaves this clear out too, comparing the values only: checked
-      // with DXUP's d3d11.dll, next to the program.)
-      wchar_t exePath[MAX_PATH] = {}, d3d11Path[MAX_PATH] = {};
-      HMODULE d3d11Module = GetModuleHandleW(L"d3d11.dll");
-      const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-      const DWORD d3d11Length = d3d11Module ? GetModuleFileNameW(d3d11Module, d3d11Path, MAX_PATH) : 0;
-      const wchar_t* exeName = std::wcsrchr(exePath, L'\\');
-      const wchar_t* d3d11Name = std::wcsrchr(d3d11Path, L'\\');
-      const bool dxupD3d11 = exeLength && d3d11Length && exeName && d3d11Name && exeName - exePath == d3d11Name - d3d11Path
-        && !_wcsnicmp(exePath, d3d11Path, size_t(exeName - exePath));
+      // with DXUP's d3d11.dll.)
+      const bool dxupD3d11 = runningOnDxup();
       const float gray[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
       m_context->ClearRenderTargetView(rtv.Get(), gray);
       m_context->ClearRenderTargetView(srgbRtv.Get(), gray);

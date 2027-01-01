@@ -1033,6 +1033,8 @@ namespace dxup::d3d12 {
       m_device->getDescriptorHeapManager().freeRtv(m_nullRtv);
     if (m_lazyClearRtv.ptr)
       m_device->getDescriptorHeapManager().freeRtv(m_lazyClearRtv);
+    if (m_unfilledDsv.ptr)
+      m_device->getDescriptorHeapManager().freeDsv(m_unfilledDsv);
 
     for (auto* query : m_activeQueries)
       query->m_context = nullptr;
@@ -4482,6 +4484,9 @@ namespace dxup::d3d12 {
     auto* image = static_cast<D3D12BackendImage*>(view->getImage());
     if (!image || image->isStaging())
       return;
+    // (A depth buffer of memory another had waits in any state.)
+    if (image->anyUnfilled())
+      clearUnfilled(image);
     // A depth buffer read by shaders takes the depth read state too: binding
     // it read-only for depth tests next (or again) needs no transition. A
     // plain texture that of copies out of it: games that stream mip levels
@@ -5641,6 +5646,41 @@ namespace dxup::d3d12 {
       return;
     auto* device = m_device->getDevice();
     const D3D12_RESOURCE_DESC desc = image->getTextureDesc();
+    if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+      transitionResource(image, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+      holdBatchResource(image->getResource());
+      flushBarriers();
+      if (!m_unfilledDsv.ptr)
+        m_unfilledDsv = m_device->getDescriptorHeapManager().allocateDsv();
+      const bool paused = pausePredication();
+      for (UINT mip = 0; mip < desc.MipLevels; mip++) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC view = {};
+        switch (desc.Format) {
+          case DXGI_FORMAT_R24G8_TYPELESS:    view.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+          case DXGI_FORMAT_R32G8X24_TYPELESS: view.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT; break;
+          case DXGI_FORMAT_R32_TYPELESS:      view.Format = DXGI_FORMAT_D32_FLOAT; break;
+          case DXGI_FORMAT_R16_TYPELESS:      view.Format = DXGI_FORMAT_D16_UNORM; break;
+          default:                            view.Format = desc.Format; break;
+        }
+        if (desc.SampleDesc.Count > 1) {
+          view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+          view.Texture2DMSArray.ArraySize = desc.DepthOrArraySize;
+        } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+          view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+          view.Texture1DArray = { mip, 0, desc.DepthOrArraySize };
+        } else {
+          view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+          view.Texture2DArray = { mip, 0, desc.DepthOrArraySize };
+        }
+        // The descriptor is read when the clear is recorded: one serves all.
+        m_cmdList.drain();
+        device->CreateDepthStencilView(image->getResource(), &view, m_unfilledDsv);
+        m_cmdList->ClearDepthStencilView(m_unfilledDsv, image->getPlaneCount() > 1
+          ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+      }
+      resumePredication(paused);
+      return;
+    }
     uint64_t largest = 0;
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(unfilled.size());
     for (uint32_t i = 0; i < unfilled.size(); i++) {

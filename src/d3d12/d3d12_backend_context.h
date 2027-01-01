@@ -1713,6 +1713,7 @@ namespace dxup::d3d12 {
     // Reused for every mip: render target views are read when bound.
     D3D12_CPU_DESCRIPTOR_HANDLE m_mipGenRtv = {};
     D3D12_CPU_DESCRIPTOR_HANDLE m_lazyClearRtv = {};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_unfilledDsv = {};
     D3D12_CPU_DESCRIPTOR_HANDLE m_nullRtv = {};   // holes between render targets
     void initMipGenResources();
 

@@ -1563,15 +1563,41 @@ static bool windowedPrimary(Context&, std::string& error) {
       PrintWindow(window, memory, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */);
       GdiFlush();
       const auto at = [&](int x, int y) { return static_cast<const DWORD*>(bits)[y * client.right + x] & 0xffffff; };
+      // (RivaTuner's overlay draws into the window: then one pixel of the same
+      // area with the right colour is enough.)
+      const bool overlay = GetModuleHandleA(sizeof(void*) == 8 ? "RTSSHooks64.dll" : "RTSSHooks.dll") != nullptr;
+      const auto seen = [&](RECT area, int x, int y, DWORD expected) {
+        for (int v = area.top; overlay && v < area.bottom; v++)
+          for (int u = area.left; u < area.right; u++)
+            if (hue(at(u, v), expected))
+              return true;
+        return hue(at(x, y), expected);
+      };
       const DWORD pixels[7] = { at(158, 128), at(198, 128), at(120, 100), at(151, 160), at(178, 160), at(112, 36), at(120, 36) };
+      const bool shown = seen({ 151, 121, 165, 135 }, 158, 128, 0xff00ff) && seen({ 191, 121, 205, 135 }, 198, 128, 0x0000ff)
+        && seen({ 100, 60, 140, 110 }, 120, 100, 0) && seen({ 151, 160, 165, 161 }, 151, 160, 0xff00ff)
+        && seen({ 166, 160, 179, 161 }, 178, 160, 0xff00ff) && seen({ 109, 29, 115, 43 }, 112, 36, 0) && seen({ 117, 29, 123, 43 }, 120, 36, 0xffffff);
+      // DXUP_KEEP_PICTURES: the window's picture in the temporary folder.
+      char keep[8], path[MAX_PATH];
+      if (GetEnvironmentVariableA("DXUP_KEEP_PICTURES", keep, sizeof(keep)) && GetTempPathA(MAX_PATH, path)) {
+        strcat_s(path, "dxup_windowed_primary.bmp");
+        BITMAPFILEHEADER header = { 0x4d42, 0, 0, 0, sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) };
+        const DWORD size = DWORD(client.right * client.bottom * 4);
+        header.bfSize = header.bfOffBits + size;
+        if (FILE* file = nullptr; !fopen_s(&file, path, "wb")) {
+          fwrite(&header, sizeof(header), 1, file);
+          fwrite(&info.bmiHeader, sizeof(BITMAPINFOHEADER), 1, file);
+          fwrite(bits, size, 1, file);
+          fclose(file);
+        }
+      }
       SelectObject(memory, old);
       DeleteObject(bitmap);
       DeleteDC(memory);
       ReleaseDC(window, windowDc);
       // 30 blits take 0.1 ms; waiting for the display each would take 30
       // refreshes. A thread that lost the CPU once may take 12 at 240 Hz.
-      ok = SUCCEEDED(hr) && hue(pixels[0], 0xff00ff) && hue(pixels[1], 0x0000ff) && hue(pixels[2], 0) && hue(pixels[3], 0xff00ff)
-        && hue(pixels[4], 0xff00ff) && hue(pixels[5], 0) && hue(pixels[6], 0xffffff) && elapsed < 20.0 * period;
+      ok = SUCCEEDED(hr) && shown && elapsed < 20.0 * period;
       if (!ok)
         error = format("hr 0x%08lx, pixels 0x%06lx 0x%06lx 0x%06lx, dots 0x%06lx 0x%06lx, keyed 0x%06lx 0x%06lx, 30 blits took %.1f ms (refresh %.1f ms)",
           hr, pixels[0], pixels[1], pixels[2], pixels[3], pixels[4], pixels[5], pixels[6], elapsed, period);
