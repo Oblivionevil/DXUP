@@ -290,12 +290,20 @@
                   <CheckBox x:Name="HdrBox" Margin="0,10,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
                     <TextBlock Text="{DynamicResource Hdr}" TextWrapping="Wrap" />
                   </CheckBox>
-                  <WrapPanel Margin="0,6,0,0" IsEnabled="{Binding IsChecked, ElementName=HdrBox}">
-                    <TextBlock Text="{DynamicResource HdrPaperWhite}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                    <ComboBox x:Name="HdrPaperWhiteBox" Margin="0,0,14,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource HdrPaperWhite}" />
-                    <TextBlock Text="{DynamicResource HdrPeak}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                    <ComboBox x:Name="HdrPeakBox" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource HdrPeak}" />
-                  </WrapPanel>
+                  <Grid Margin="0,6,0,0" HorizontalAlignment="Left" IsEnabled="{Binding IsChecked, ElementName=HdrBox}">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto" />
+                      <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="{DynamicResource HdrPaperWhite}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <ComboBox x:Name="HdrPaperWhiteBox" Grid.Column="1" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource HdrPaperWhite}" />
+                    <TextBlock Grid.Row="1" Text="{DynamicResource HdrPeak}" VerticalAlignment="Center" Margin="0,6,10,0" />
+                    <ComboBox x:Name="HdrPeakBox" Grid.Row="1" Grid.Column="1" Margin="0,6,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource HdrPeak}" />
+                  </Grid>
                   <TextBlock Text="{DynamicResource HdrHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
                 </StackPanel>
                 <TextBlock Grid.Row="6" Text="{DynamicResource AlwaysOnTopCaption}" Style="{StaticResource Caption}" Margin="0,10,12,0" />

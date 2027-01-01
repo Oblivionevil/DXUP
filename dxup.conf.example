@@ -1,0 +1,210 @@
+# DXUP settings for one game: rename to dxup.conf next to the game's
+# d3d11.dll. Remove the # in front of a line to use it.
+# Or keep it anywhere and name it in the environment variable
+# DXUP_CONFIG_FILE (full path), which wins over a dxup.conf next to the DLL.
+
+# Anisotropic filtering: 0 off, 1-16 samples for every sampler.
+# d3d11.samplerAnisotropy = 16
+
+# AMD: anisotropic filtering set up as its Direct3D 11 driver does it, up to
+# twice as fast. auto: Direct3D 10 and 11 on RDNA 4; true: also Direct3D 7-9
+# (whose driver filters fully) and older GPUs; false: full filtering.
+# d3d12.fastAnisotropy = auto
+
+# Texture LOD bias added to every sampler (negative = sharper). Together
+# with sgssaa it can cost the NVIDIA driver many milliseconds per frame.
+# d3d11.samplerLodBias = -0.5
+
+# MSAA sample count (2, 4, 8 or 16) for the game's multisampled render
+# targets; with msaaForce also for its single-sampled ones of the back
+# buffer's size (forced MSAA).
+# d3d11.msaaSamples = 4
+# d3d11.msaaForce = true
+
+# Forced MSAA for depth-tested geometry (geometry) or for every draw (all).
+# d3d11.msaaScope = geometry
+
+# Supersampling with forced MSAA: true shades every sample, alpha only the
+# alpha-tested surfaces that discard pixels (foliage, fences).
+# d3d11.sgssaa = alpha
+
+# VSync: 0 off, 1-4 present every n-th vertical blank.
+# dxgi.syncInterval = 0
+
+# Frames the CPU may prepare ahead of the GPU (1-16).
+# dxgi.maxFrameLatency = 1
+
+# Less input lag (on by default): one pre-rendered frame, and when the GPU
+# limits the frame rate, the game's next frame waits until shortly before the
+# GPU needs it. false: the game's own frame latency (3 unless it sets one).
+# dxgi.lowLatency = false
+
+# NVIDIA GPUs: the driver's Reflex holds the frames back instead: off
+# (default; DXUP's own way measured as fast), on, boost (and the GPU's clock up).
+# dxgi.reflex = on
+
+# Frames per second at most, without RTSS.
+# dxgi.maxFrameRate = 225
+# auto (default): latency, and smooth while the game's frames come unevenly.
+# latency: the game starts each frame on the beat, the least input lag; its
+# long frames show. smooth: even frame times, the game runs a frame ahead and
+# absorbs its long frames, a frame more latency.
+# dxgi.frameLimiter = auto
+
+# Compile shaders in the background instead of stalling the game.
+# d3d11.asyncShaders = true
+
+# Compile the pipelines recorded in earlier runs while the game loads.
+# d3d11.shaderPrecompile = true
+
+# A lower game resolution (borderless window) scaled up to the window size
+# by DXUP (Catmull-Rom and AMD RCAS sharpening) instead of the system's bilinear stretch.
+# dxgi.upscale = spatial
+# dxgi.upscaleSharpness = 0.2
+
+# The game renders at this share of its resolution; DXUP scales up at Present.
+# Only for games that take their size from the swap chain.
+# dxgi.renderScale = 0.75
+
+# Temporal anti-aliasing and upscaling in every game: dlss (NVIDIA RTX), fsr,
+# xess or dxup (DXUP's own, needs no files, also in 32-bit games); off
+# (default). In place of the game's TAA where DXUP finds one, else with DXUP's
+# own jitter and motion vectors. DXUP Manager loads the makers' DLLs ("Get the
+# files"); by hand they go into a folder dxup_upscalers next to the DLLs.
+# d3d11.upscaler = dlss
+# FSR's sharpening, 0-1 (default 0).
+# d3d11.upscalerSharpness = 0.3
+
+# With an upscaler: the scene is drawn smaller (quality 1.5x, balanced 1.7x,
+# performance 2x, ultra 3x per side), the upscaler makes the whole picture of
+# it; the interface stays sharp. native (default): anti-aliasing only.
+# d3d11.upscalerQuality = quality
+
+# Frames generated between the ones drawn, from the inputs DXUP gives its
+# upscaler (needs d3d11.upscaler): fsr (AMD, every GPU, one frame between two)
+# or dlss (NVIDIA Streamline, RTX 40 and 50, Windows' hardware-accelerated GPU
+# scheduling on). With OptiScaler.dll next to the game, OptiScaler takes the
+# calls of fsr and the upscaler's (FGInput=fsrfg in its ini).
+# dxgi.frameGeneration = dlss
+# With dlss, frames shown for each one drawn: 2 (default) to 6 (RTX 50), auto.
+# dxgi.frameGenerationFrames = 4
+
+# AMD FidelityFX RCAS (robust contrast-adaptive sharpening, FSR 1's sharpening
+# pass) on every frame at Present, at the game's own resolution: 0-1, 0 off
+# (default). Not for HDR games; with dxgi.upscale its upscaleSharpness applies.
+# dxgi.sharpen = 0.5
+
+# With Windows HDR on, Windows shows an SDR game through the sRGB curve, so
+# dark areas look brighter and flatter than on an SDR monitor. DXUP shows the
+# picture with this gamma instead (2.2 or 2.4 as most SDR monitors); without
+# HDR nothing changes. Default: srgb (Windows' own mapping).
+# dxgi.sdrGamma = 2.2
+
+# With Windows HDR on, an SDR game shows in HDR: highlights get brighter, the
+# rest of the picture stays. Turn Windows' Auto HDR and RTX HDR off for it.
+# dxgi.hdr = true
+# Nits of the game's white (80-500; auto: Windows' SDR brightness) and of its
+# brightest highlights (400-10000; auto: the monitor's, at most 2.5 times the white).
+# dxgi.hdrPaperWhite = 200
+# dxgi.hdrPeak = 1000
+
+# The game's window stays above all other windows (windowed and borderless
+# games). The hotkey turns that off and on again from any program: ctrl, alt,
+# shift, win and one key (a letter, a digit, f1-f24, space, pause, insert,
+# delete, home, end, pageup, pagedown, scrolllock); "off" for none.
+# dxgi.alwaysOnTop = true
+# dxgi.alwaysOnTopHotkey = ctrl+alt+t
+# With it, the game also takes the keyboard focus back whenever another program
+# gets it (the hotkey turns both off).
+# dxgi.alwaysOnTopFocus = true
+
+# The Windows key (and Ctrl+Esc), and Alt+Tab (and Alt+Esc), do nothing while
+# the game is in the foreground; the always on top hotkey turns them off and on.
+# dxgi.disableWinKey = true
+# dxgi.disableAltTab = true
+
+# High CPU priority for the game and high GPU priority for its rendering.
+# dxgi.highPriority = true
+
+# DXUP's menu in the game (on by default) and the key that opens it.
+# dxgi.menu = false
+# dxgi.menuKey = ctrl+f10
+
+# After two starts in a row that crashed, the next one runs on Windows' own
+# Direct3D (on by default). false: DXUP always runs.
+# dxgi.startGuard = false
+
+# Draws and dispatches of the same pipeline in a row write the same UAVs
+# without barriers between them, as with NVIDIA's/AMD's UAV overlap that
+# some games use natively. On by default for God of War; may cause
+# glitches in games that do not expect it.
+# d3d11.relaxedUavBarriers = true
+
+# The GPU DXUP renders on, whatever the game picks: part of its name
+# ("intel", "uhd 770", "rtx"), or "warp" for Windows' software renderer.
+# dxgi.adapter = intel
+
+# Render targets take video memory only when first written, as Direct3D 11
+# drivers do (auto: on NVIDIA GPUs; true / false).
+# d3d12.lazyTargets = auto
+
+# Flip model games draw straight into the swap chain buffers, as with
+# Direct3D 11 (no copy at Present). false: into a copy DXUP presents.
+# dxgi.directBackBuffer = true
+
+# Shader outputs no render target or pixel shader takes are left out of the
+# shaders, as Direct3D 11 drivers do (default true; false turns it off).
+# d3d12.pixelOutputMasks = true
+
+# Barriers that wait for nothing are made earlier, where the GPU does not
+# stall for them (default true).
+# d3d12.barrierHoisting = false
+
+# Experimental: a second thread makes DXUP's calls on the Direct3D 12
+# command lists while its worker thread prepares the next ones (default
+# false). On an NVIDIA GPU DXUP's own benchmarks ran about 4% slower with
+# it: each call is cheap, and the driver slows the worker down when another
+# thread records. Only worth a try for games DXUP's worker thread limits.
+# d3d12.recordThread = true
+
+# Command lists go to the GPU on a thread of their own while DXUP's worker
+# thread records the next ones (default false). Helps games whose frame
+# rate DXUP's worker limits: draw-heavy benchmarks ran 5-12% faster; Trine 4
+# (limited by the GPU) as fast as without.
+# d3d12.submitThread = true
+
+# Games see a GPU of another maker (nvidia, amd, intel; default off), for
+# games that refuse or misbehave on the real one. DXUP still renders on it.
+# dxgi.spoofVendor = nvidia
+# Or any ids (hexadecimal) and name.
+# dxgi.customVendorId = 10de
+# dxgi.customDeviceId = 2684
+# dxgi.customDeviceDesc = NVIDIA GeForce RTX 4090
+
+# Direct3D 7-9 shaders: 0 times infinity or NaN. auto (default): 0 in the
+# dot products (pixel shaders: of draws that read a NaN or infinite
+# constant), IEEE in mul and mad (as Intel's driver, and DXVK on GPUs
+# without such a multiply). strict: 0 in mul and mad too, as NVIDIA's
+# driver (shaders take nearly twice as long to compile). false: IEEE.
+# d3d9.floatEmulation = auto
+
+# Direct3D 7-9 vertices with a NaN depth. auto (default): as the GPU maker's
+# driver (NVIDIA: not drawn, Intel: drawn at depth 0); discard; zero.
+# d3d9.nanDepth = auto
+
+# Direct3D 7-9 shaders: compiled by DXUP itself, straight to DXBC (dxup,
+# default), or as HLSL through Microsoft's compiler (fxc; much slower).
+# d3d9.shaderCompiler = dxup
+
+# Direct3D 8/9 calls translated on a thread of their own: the game's render
+# thread only records them. auto (default): once a game's draws take long;
+# true: always; false: never.
+# d3d9.workerThread = auto
+
+# What Direct3D 9, 8 and 7 render on: d3d12 (default) straight on DXUP's
+# D3D12 backend, a quarter less work per draw on the game's thread; d3d11
+# through DXUP's d3d11.dll (d3d11.upscalerQuality always does). All settings
+# work on both; d3d12 needs no d3d11.dll in the game's folder.
+# d3d9.backend = d3d11
+# d3d8.backend = d3d11
+# ddraw.backend = d3d11

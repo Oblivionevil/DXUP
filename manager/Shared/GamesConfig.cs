@@ -722,19 +722,32 @@ namespace Dxup.Shared
 
         // What DXUP's in-game menu saved (%LOCALAPPDATA%\DXUP\games.user.cfg:
         // [game] blocks with dir, exe and settings): taken over into the games
-        // of the same folder and executable. The number of games changed.
-        public static string UserSavesPath =>
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DXUP", "games.user.cfg");
+        // of the same folder and executable. The number of games changed; left:
+        // what stays in the file, the blocks of games that are not in the list
+        // (null: nothing). (DXUP_USER_GAMES_FILE: another file, as for DXUP.)
+        public static string UserSavesPath
+        {
+            get
+            {
+                string other = Environment.GetEnvironmentVariable("DXUP_USER_GAMES_FILE");
+                return !string.IsNullOrEmpty(other) ? other
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DXUP", "games.user.cfg");
+            }
+        }
 
-        public static int TakeOverUserSaves(string text, IEnumerable<GameEntry> games)
+        public static int TakeOverUserSaves(string text, IEnumerable<GameEntry> games, out string left)
         {
             int changed = 0;
             string dir = null, exe = null;
             var settings = new List<KeyValuePair<string, string>>();
+            var head = new StringBuilder();
+            var block = new StringBuilder();
+            var kept = new StringBuilder();
             void Apply()
             {
                 if (dir == null || settings.Count == 0)
                     return;
+                int before = changed;
                 foreach (var game in games)
                 {
                     if (!string.Equals(game.Dir.TrimEnd('\\', '/'), dir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
@@ -750,15 +763,22 @@ namespace Dxup.Shared
                     }
                     changed++;
                 }
+                if (changed == before)
+                    kept.Append(kept.Length == 0 ? "" : "\n").Append(block.ToString().TrimEnd()).Append('\n');
             }
             foreach (string raw in text.Replace("\r\n", "\n").Split('\n'))
             {
                 string line = raw.Trim();
+                if (line.StartsWith("["))
+                {
+                    Apply();
+                    block.Clear();
+                }
+                (line.StartsWith("[") || block.Length != 0 ? block : head).Append(raw).Append('\n');
                 if (line.Length == 0 || line[0] == '#')
                     continue;
                 if (line.StartsWith("["))
                 {
-                    Apply();
                     dir = exe = null;
                     settings.Clear();
                     if (line.Equals("[game]", StringComparison.OrdinalIgnoreCase))
@@ -777,6 +797,7 @@ namespace Dxup.Shared
                     settings.Add(new KeyValuePair<string, string>(key, value));
             }
             Apply();
+            left = kept.Length == 0 ? null : head.ToString() + kept;
             return changed;
         }
 

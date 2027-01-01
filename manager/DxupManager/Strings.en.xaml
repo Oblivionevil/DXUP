@@ -160,10 +160,10 @@
   <sys:String x:Key="AlwaysOnTopHotkey">Hotkey to toggle:</sys:String>
   <sys:String x:Key="IngameMenu">DXUP menu in the game</sys:String>
   <sys:String x:Key="IngameMenuKey">Key:</sys:String>
-  <sys:String x:Key="IngameMenuHint">The key opens a menu in the game: upscaler, sharpness, frame generation, sharpening, frame rate limit and FPS display change at once, render resolution and anisotropic filtering at the next start. "Save" keeps the values; the manager takes them over the next time it opens.</sys:String>
+  <sys:String x:Key="IngameMenuHint">The key opens a menu in the game: upscaler, render resolution, sharpness, frame generation, HDR, sharpening, frame rate limit and FPS display change at once, anisotropic filtering (and the render resolution in Direct3D 7 to 9 games) at the next start. "Save" keeps the values; the manager takes them over the next time it opens.</sys:String>
   <sys:String x:Key="AlwaysOnTopHint">The game window stays above all other windows (windowed and borderless). The hotkey turns that (and the key locks) off and on again, also while another program has the focus. Ctrl, Alt, Shift, Win and one key, e.g. ctrl+alt+t; &quot;off&quot; for none.</sys:String>
-  <sys:String x:Key="RenderScale">Render resolution</sys:String>
-  <sys:String x:Key="RenderScaleHint">The game renders at this share of the resolution, DXUP scales up. Only for games that take their size from the swap chain.</sys:String>
+  <sys:String x:Key="RenderScale">Whole picture smaller</sys:String>
+  <sys:String x:Key="RenderScaleHint">The game draws everything, text and menus too, at this share of the resolution, DXUP scales up. Only for games that take their size from the swap chain. An upscaler with "Render resolution" (above) is sharper.</sys:String>
   <sys:String x:Key="AppliesNextStart">Changes are saved right away and apply the next time the game starts.</sys:String>
   <sys:String x:Key="WarnLocalConf">There is a dxup.conf in the game's folder. It takes precedence over these settings.</sys:String>
   <sys:String x:Key="WarnAntiCheat">Anti-cheat software was found in the game ({0}). DXUP can keep the game from starting or get your account banned.</sys:String>

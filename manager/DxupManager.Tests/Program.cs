@@ -1154,10 +1154,16 @@ namespace Dxup.Tests
             back.Set("dxgi.menuKey", "home");
             Check(back.MenuOff && back.MenuKey == null, "the menu's default key is left out");
             string saved = "# saved\r\n[game]\r\ndir = C:\\Games\\Game\\\r\nexe = GAME.exe\r\nd3d11.upscaler = xess\r\ndxgi.maxFrameRate = 90\r\nd3d11.unknownKey = 1\r\n";
-            int changed = GamesConfig.TakeOverUserSaves(saved, new[] { game, other });
+            int changed = GamesConfig.TakeOverUserSaves(saved, new[] { game, other }, out string left);
             Check(changed == 1 && game.Settings.Upscaler == "xess" && game.Settings.MaxFrameRate == 90
                && game.Extra.Exists(e => e.Key == "d3d11.unknownKey") && other.Settings.Upscaler != "xess",
                 "the in-game menu's saves go to the game of the same folder");
+            Check(left == null, "nothing of them stays");
+            string strangers = "# saved\n\n[game]\ndir = C:\\Games\\Unknown\nexe = unknown.exe\nd3d11.upscaler = dlss\n\n[game]\ndir = C:\\Games\\Other\nexe = other.exe\ndxgi.sharpen = 0.5\n";
+            changed = GamesConfig.TakeOverUserSaves(strangers, new[] { game, other }, out left);
+            Check(changed == 1 && left == "# saved\n\n[game]\ndir = C:\\Games\\Unknown\nexe = unknown.exe\nd3d11.upscaler = dlss\n",
+                "the saves of a game that is not in the list stay in their file");
+            Check(GamesConfig.TakeOverUserSaves(left, new GameEntry[0], out string again) == 0 && again == left, "and stay there");
         }
 
         static void OptiScalerIniEdit()

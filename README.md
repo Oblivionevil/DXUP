@@ -102,9 +102,10 @@ foreground: the arrow keys choose a line and change it, Enter acts, Esc
 closes, and the game does not see those keys while the menu is open. The
 upscaler and its sharpness, frame generation, RCAS sharpening, the frame rate
 limit, HDR and the frame rate display change at once (frame generation, RCAS
-and HDR when they were on at the start), the render resolution too (Direct3D 7-9: at
-the next start); anisotropic filtering at the next start. "Save" keeps the values in %LOCALAPPDATA%\DXUP\games.user.cfg,
-which DXUP reads after games.cfg and the DXUP Manager takes over into it.
+and HDR when they were on at the start), the render resolution too (Direct3D
+7-9: at the next start); anisotropic filtering at the next start. "Save" keeps
+the values in %LOCALAPPDATA%\DXUP\games.user.cfg, which DXUP reads after
+games.cfg and the DXUP Manager takes over into it.
 
 With `dxgi.hdr = true` and HDR on in Windows, DXUP shows games made for SDR
 in HDR10. The picture stays as it is up to half of its white (in linear
@@ -132,8 +133,8 @@ what needs a pipeline that is not ready is drawn a few frames later
 instead, and something a game draws only once while it loads can be
 missing until it is drawn again.
 
-The full list with explanations is in `dxup.conf.example` in the portable
-zip and in [`src/util/util_config.h`](src/util/util_config.h).
+The full list with explanations is in [`dxup.conf.example`](dxup.conf.example)
+(also in the portable zip).
 
 ### OptiScaler
 
@@ -160,7 +161,20 @@ through FidelityFX frame generation and hands it the same inputs every
 frame; OptiScaler takes that as the game's FSR frame generation
 (`FGInput=fsrfg` in `OptiScaler.ini`) and can output FSR 4 frame generation
 or XeFG. Without OptiScaler the same works with AMD's own FSR upscaling and
-frame generation (the setup with upscalers brings AMD's DLLs). DXUP takes
+frame generation. The makers' DLLs (AMD's, Intel's, NVIDIA's) are not in
+DXUP's setup: DXUP Manager loads them from the makers' GitHub pages with one
+button (**Load files**) and checks that they are the ones DXUP is tested
+with.
+
+`dxgi.frameGeneration = dlss` is NVIDIA's DLSS frame generation, for GeForce
+RTX 40 (twice the frames) and RTX 50 (`dxgi.frameGenerationFrames = 2` to `6`,
+or `auto`: as many as the display takes), in 64-bit games and with Windows'
+"Hardware-accelerated GPU scheduling" on. DXUP runs it through NVIDIA's
+Streamline, which paces the frames (on RTX 50 cards in the display hardware)
+and brings NVIDIA Reflex. It works in windows and borderless full screen while
+the game is in front, with any of the upscalers.
+
+For frame generation DXUP takes
 the frame before the game's first blended draw into its back buffer as the
 frame without its interface and hands it to frame generation, which keeps
 the interface out of the generated frames.

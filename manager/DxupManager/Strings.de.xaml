@@ -160,10 +160,10 @@
   <sys:String x:Key="AlwaysOnTopHotkey">Hotkey zum Umschalten:</sys:String>
   <sys:String x:Key="IngameMenu">DXUP-Menü im Spiel</sys:String>
   <sys:String x:Key="IngameMenuKey">Taste:</sys:String>
-  <sys:String x:Key="IngameMenuHint">Die Taste öffnet im Spiel ein Menü: Upscaler, Schärfe, Frame Generation, Nachschärfen, Bildraten-Limit und FPS-Anzeige ändern sich sofort, Render-Auflösung und anisotrope Filterung beim nächsten Start. „Speichern“ behält die Werte; der Manager übernimmt sie beim nächsten Öffnen.</sys:String>
+  <sys:String x:Key="IngameMenuHint">Die Taste öffnet im Spiel ein Menü: Upscaler, Render-Auflösung, Schärfe, Frame Generation, HDR, Nachschärfen, Bildraten-Limit und FPS-Anzeige ändern sich sofort, anisotrope Filterung (und in Direct3D-7- bis 9-Spielen die Render-Auflösung) beim nächsten Start. „Speichern“ behält die Werte; der Manager übernimmt sie beim nächsten Öffnen.</sys:String>
   <sys:String x:Key="AlwaysOnTopHint">Das Spielfenster bleibt über allen anderen Fenstern (Fenster- und randloser Modus). Der Hotkey schaltet das (und die Tastensperren) aus und wieder ein, auch wenn ein anderes Programm den Fokus hat. Strg, Alt, Shift, Win und eine Taste, z. B. ctrl+alt+t; &quot;off&quot; für keinen.</sys:String>
-  <sys:String x:Key="RenderScale">Renderauflösung</sys:String>
-  <sys:String x:Key="RenderScaleHint">Das Spiel rendert mit diesem Anteil der Auflösung, DXUP skaliert hoch. Nur für Spiele, die ihre Größe aus der Swap Chain nehmen.</sys:String>
+  <sys:String x:Key="RenderScale">Ganzes Bild kleiner</sys:String>
+  <sys:String x:Key="RenderScaleHint">Das Spiel zeichnet alles, auch Texte und Menüs, mit diesem Anteil der Auflösung, DXUP skaliert hoch. Nur für Spiele, die ihre Größe aus der Swap Chain nehmen. Schärfer ist ein Upscaler mit „Render-Auflösung“ (oben).</sys:String>
   <sys:String x:Key="AppliesNextStart">Änderungen werden sofort gespeichert und gelten beim nächsten Start des Spiels.</sys:String>
   <sys:String x:Key="WarnLocalConf">Im Spielordner liegt eine dxup.conf. Sie hat Vorrang vor diesen Einstellungen.</sys:String>
   <sys:String x:Key="WarnAntiCheat">Im Spiel wurde Anti-Cheat-Software gefunden ({0}). DXUP kann dazu führen, dass das Spiel nicht startet oder dein Konto gesperrt wird.</sys:String>

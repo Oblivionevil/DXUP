@@ -1072,8 +1072,8 @@ namespace Dxup.Manager
                 OnNameChanged(sender, e);
         }
 
-        // What DXUP's in-game menu saved comes into games.cfg (then the file
-        // goes: games.cfg has it).
+        // What DXUP's in-game menu saved comes into games.cfg and out of its
+        // own file, which keeps the settings of games that are not in the list.
         void TakeOverUserSaves()
         {
             try
@@ -1081,9 +1081,13 @@ namespace Dxup.Manager
                 string path = GamesConfig.UserSavesPath;
                 if (!File.Exists(path))
                     return;
-                if (GamesConfig.TakeOverUserSaves(File.ReadAllText(path), m_games.Select(item => item.Entry)) > 0 && !Save())
+                int changed = GamesConfig.TakeOverUserSaves(File.ReadAllText(path), m_games.Select(item => item.Entry), out string left);
+                if (changed == 0 || !Save())
                     return;
-                File.Delete(path);
+                if (left == null)
+                    File.Delete(path);
+                else
+                    File.WriteAllText(path, left);
             }
             catch (Exception)
             {
