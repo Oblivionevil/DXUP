@@ -8,6 +8,9 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <Version Condition="'$(Version)' == ''">1.2.0</Version>
+    <!-- build_package.ps1 -Beta N: 1.2.0-beta.N, which the update notice compares and the manager shows. -->
+    <InformationalVersion Condition="'$(DxupBeta)' != ''">$(Version)-beta.$(DxupBeta)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>DXUP</Company>
     <Product>DXUP</Product>
     <Copyright>DXUP</Copyright>

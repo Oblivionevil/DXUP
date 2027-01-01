@@ -20,7 +20,10 @@ namespace Dxup.Shared
         public int? MaxFrameLatency;     // 1-16
         public bool LowLatency = true;   // one pre-rendered frame, the next held back until the GPU needs it
         public float? MaxFrameRate;      // frames per second at most; null = no limit
-        public bool FrameLimiterLatency; // false: even frame times (the real Present waits), true: least input lag (the next frame waits)
+        // How MaxFrameRate holds back: auto (least input lag, even frame times while the game's frames come
+        // unevenly), latency (the next frame waits), smooth (the real Present waits).
+        public string FrameLimiter = "auto";
+        public string Reflex = "on";     // dxgi.reflex: NVIDIA Reflex off, on, boost
         public bool AsyncShaders;        // pipelines compile in the background
         public bool ShaderPrecompile = true; // pipelines of earlier runs compile at load
         public string Upscaler = "off";  // off, dlss, fsr, xess, dxup (DXUP's own): in place of the game's TAA
@@ -29,11 +32,16 @@ namespace Dxup.Shared
         // upscalerInject true starts DXUP's own at once).
         public bool UpscalerAuto = true;
         public bool UpscalerInject;
-        public bool FrameGeneration;     // dxgi.frameGeneration = fsr: AMD FSR frame generation from the upscaler's inputs
+        public string FrameGeneration = "off";   // off, fsr, dlss: frames generated from the upscaler's inputs
+        public string FrameGenerationFrames = "2"; // dxgi.frameGenerationFrames: frames shown per rendered one (2-6), auto; DLSS only
         public string UpscalerQuality = "native";  // d3d11.upscalerQuality: native, quality, balanced, performance, ultra
         public bool SpatialUpscale;      // scale a back buffer smaller than the window up at Present
         public double? RenderScale;      // percent of the asked back buffer size (33-99.99), null = all
         public float? SdrGamma;          // gamma of an SDR picture while Windows runs the monitor in HDR; null = Windows' sRGB curve
+        public bool Hdr;                 // dxgi.hdr: SDR games in HDR while Windows runs the monitor in HDR
+        public int? HdrPaperWhite;       // nits of the picture's white (80-500); null = Windows' SDR brightness
+        public int? HdrPeak;             // nits of the brightest highlights (400-10000); null = the monitor's
+        public bool StartGuardOff;       // dxgi.startGuard = false: DXUP also runs after starts that crashed
         public bool AlwaysOnTop;         // the game's window stays above other windows
         public string AlwaysOnTopHotkey; // the global key that turns it off and on ("ctrl+alt+t" form); null = DXUP's ctrl+alt+t
         public bool AlwaysOnTopFocus;    // with AlwaysOnTop: the game takes the keyboard focus back from other programs
@@ -105,7 +113,14 @@ namespace Dxup.Shared
                     float? rate = ParseFloat(value);
                     MaxFrameRate = rate >= 1.0f ? rate : null;
                     return true;
-                case "dxgi.framelimiter": FrameLimiterLatency = value.Trim().Equals("latency", StringComparison.OrdinalIgnoreCase); return true;
+                case "dxgi.framelimiter":
+                    string limiter = value.Trim().ToLowerInvariant();
+                    FrameLimiter = limiter == "latency" || limiter == "smooth" ? limiter : "auto";
+                    return true;
+                case "dxgi.reflex":
+                    string reflex = value.Trim().ToLowerInvariant();
+                    Reflex = reflex == "boost" ? "boost" : ParseBool(value) == false ? "off" : "on";
+                    return true;
                 case "d3d11.asyncshaders": AsyncShaders = ParseBool(value) ?? false; return true;
                 case "d3d11.shaderprecompile": ShaderPrecompile = ParseBool(value) ?? true; return true;
                 case "d3d11.upscaler":
@@ -114,7 +129,19 @@ namespace Dxup.Shared
                     return true;
                 case "d3d11.upscalerauto": UpscalerAuto = ParseBool(value) ?? true; return true;
                 case "d3d11.upscalerinject": UpscalerInject = ParseBool(value) ?? false; return true;
-                case "dxgi.framegeneration": FrameGeneration = value.Trim().ToLowerInvariant() == "fsr"; return true;
+                case "dxgi.framegeneration":
+                    string frameGeneration = value.Trim().ToLowerInvariant();
+                    FrameGeneration = frameGeneration == "fsr" || frameGeneration == "dlss" ? frameGeneration : "off";
+                    return true;
+                case "dxgi.framegenerationframes":
+                    int? frames = ParseInt(value);
+                    FrameGenerationFrames = value.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase) ? "auto"
+                        : frames >= 2 && frames <= 6 ? frames.Value.ToString(CultureInfo.InvariantCulture) : "2";
+                    return true;
+                case "dxgi.hdr": Hdr = ParseBool(value) ?? false; return true;
+                case "dxgi.hdrpaperwhite": HdrPaperWhite = ParseNits(value, 80, 500); return true;
+                case "dxgi.hdrpeak": HdrPeak = ParseNits(value, 400, 10000); return true;
+                case "dxgi.startguard": StartGuardOff = ParseBool(value) == false; return true;
                 case "d3d11.upscalerquality":
                     string quality = value.Trim().ToLowerInvariant();
                     UpscalerQuality = quality == "quality" || quality == "balanced" || quality == "performance" || quality == "ultra" ? quality : "native";
@@ -211,18 +238,24 @@ namespace Dxup.Shared
             if (MaxFrameLatency.HasValue) yield return Entry("dxgi.maxFrameLatency", MaxFrameLatency.Value.ToString(CultureInfo.InvariantCulture));
             if (!LowLatency) yield return Entry("dxgi.lowLatency", "false");
             if (MaxFrameRate.HasValue) yield return Entry("dxgi.maxFrameRate", MaxFrameRate.Value.ToString("0.#####", CultureInfo.InvariantCulture));
-            if (FrameLimiterLatency) yield return Entry("dxgi.frameLimiter", "latency");
+            if (FrameLimiter != "auto") yield return Entry("dxgi.frameLimiter", FrameLimiter);
+            if (Reflex != "on") yield return Entry("dxgi.reflex", Reflex);
             if (AsyncShaders) yield return Entry("d3d11.asyncShaders", "true");
             if (!ShaderPrecompile) yield return Entry("d3d11.shaderPrecompile", "false");
             if (Upscaler != "off") yield return Entry("d3d11.upscaler", Upscaler);
             if (!UpscalerAuto) yield return Entry("d3d11.upscalerAuto", "false");
             if (UpscalerInject) yield return Entry("d3d11.upscalerInject", "true");
-            if (FrameGeneration) yield return Entry("dxgi.frameGeneration", "fsr");
+            if (FrameGeneration != "off") yield return Entry("dxgi.frameGeneration", FrameGeneration);
+            if (FrameGenerationFrames != "2") yield return Entry("dxgi.frameGenerationFrames", FrameGenerationFrames);
             if (UpscalerQuality != "native") yield return Entry("d3d11.upscalerQuality", UpscalerQuality);
             if (SpatialUpscale) yield return Entry("dxgi.upscale", "spatial");
             if (RenderScale.HasValue && RenderScale.Value < 100)
                 yield return Entry("dxgi.renderScale", (RenderScale.Value / 100.0).ToString("0.######", CultureInfo.InvariantCulture));
             if (SdrGamma.HasValue) yield return Entry("dxgi.sdrGamma", SdrGamma.Value.ToString("0.0#", CultureInfo.InvariantCulture));
+            if (Hdr) yield return Entry("dxgi.hdr", "true");
+            if (HdrPaperWhite.HasValue) yield return Entry("dxgi.hdrPaperWhite", HdrPaperWhite.Value.ToString(CultureInfo.InvariantCulture));
+            if (HdrPeak.HasValue) yield return Entry("dxgi.hdrPeak", HdrPeak.Value.ToString(CultureInfo.InvariantCulture));
+            if (StartGuardOff) yield return Entry("dxgi.startGuard", "false");
             if (AlwaysOnTop) yield return Entry("dxgi.alwaysOnTop", "true");
             if (AlwaysOnTopHotkey != null) yield return Entry("dxgi.alwaysOnTopHotkey", AlwaysOnTopHotkey);
             if (AlwaysOnTopFocus) yield return Entry("dxgi.alwaysOnTopFocus", "true");
@@ -267,6 +300,14 @@ namespace Dxup.Shared
                 case "false": case "off": case "0": return false;
                 default: return null;
             }
+        }
+
+        // A brightness in nits within DXUP's limits; null for auto (and what
+        // DXUP would not understand).
+        static int? ParseNits(string value, int lowest, int highest)
+        {
+            float? nits = ParseFloat(value);
+            return nits.HasValue && nits.Value > 0.0f ? (int?)Math.Min(Math.Max((int)Math.Round(nits.Value), lowest), highest) : null;
         }
 
         static KeyValuePair<string, string> Entry(string key, string value) => new KeyValuePair<string, string>(key, value);
@@ -332,10 +373,11 @@ namespace Dxup.Shared
             Entry("d3d11.samplerAnisotropy", "-1"), Entry("d3d11.samplerLodBias", "0"), Entry("d3d11.msaaSamples", "0"),
             Entry("d3d11.msaaForce", "false"), Entry("d3d11.msaaScope", "geometry"), Entry("d3d11.sgssaa", "off"),
             Entry("dxgi.syncInterval", "-1"), Entry("dxgi.maxFrameLatency", "-1"), Entry("dxgi.lowLatency", "true"),
-            Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "smooth"), Entry("d3d11.asyncShaders", "false"),
+            Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "auto"), Entry("dxgi.reflex", "on"), Entry("d3d11.asyncShaders", "false"),
             Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "true"),
-            Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("d3d11.upscalerQuality", "native"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
-            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
+            Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("dxgi.frameGenerationFrames", "2"), Entry("d3d11.upscalerQuality", "native"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
+            Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.hdr", "false"), Entry("dxgi.hdrPaperWhite", "auto"), Entry("dxgi.hdrPeak", "auto"),
+            Entry("dxgi.startGuard", "true"), Entry("dxgi.alwaysOnTop", "false"), Entry("dxgi.alwaysOnTopHotkey", DefaultHotkey), Entry("dxgi.alwaysOnTopFocus", "false"),
             Entry("dxgi.disableWinKey", "false"), Entry("dxgi.disableAltTab", "false"), Entry("dxgi.highPriority", "false"),
             Entry("dxgi.menu", "true"), Entry("dxgi.menuKey", DefaultMenuKey),
             Entry("dxgi.upscaleSharpness", "0.2"), Entry("dxgi.sharpen", "0"), Entry("dxgi.directBackBuffer", "true"),

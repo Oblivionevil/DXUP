@@ -34,7 +34,10 @@ namespace Dxup.Manager
             // The manager lives in the installation, next to bin\ and games.cfg.
             m_install = new DxupInstall(AppDomain.CurrentDomain.BaseDirectory);
             m_deployer = new GameDeployer(m_install);
-            VersionText.Text = Loc.F("Version", m_install.DllVersion);
+            // The DLLs carry no beta number, this program does.
+            var own = DxupVersion.Own;
+            VersionText.Text = Loc.F("Version", own != null && m_install.DllVersion.StartsWith($"{own.Major}.{own.Minor}.{own.Patch}", StringComparison.Ordinal)
+                ? own.Display : m_install.DllVersion);
             string registered = DxupInstall.RegisteredDir();
             NotInstalledBanner.Visibility = registered != null && GameDeployer.SameFolder(registered, m_install.Dir)
                 ? Visibility.Collapsed : Visibility.Visible;
@@ -69,6 +72,7 @@ namespace Dxup.Manager
                 });
             };
             Loaded += async (s, e) => await LoadAdapters();
+            Loaded += async (s, e) => await CheckForUpdate();
         }
 
         readonly ICollectionView m_view;
@@ -94,7 +98,16 @@ namespace Dxup.Manager
                 new Option(Loc.T("OptOff"), "off"), new Option("NVIDIA DLSS", "dlss"), new Option("AMD FSR", "fsr"),
                 new Option("Intel XeSS", "xess"), new Option(Loc.T("OptUpscalerDxup"), "dxup"));
             SetOptions(FrameGenBox, plain,
-                new Option(Loc.T("OptOff"), "off"), new Option("AMD FSR", "fsr"));
+                new Option(Loc.T("OptOff"), "off"), new Option("AMD FSR", "fsr"), new Option("NVIDIA DLSS", "dlss"));
+            SetOptions(FrameGenFramesBox, plain,
+                new Option("2x", "2"), new Option("3x", "3"), new Option("4x", "4"), new Option("5x", "5"), new Option("6x", "6"),
+                new Option(Loc.T("OptAuto"), "auto"));
+            SetOptions(ReflexBox, plain,
+                new Option(Loc.T("OptOff"), "off"), new Option(Loc.T("OptOn"), "on"), new Option(Loc.T("OptReflexBoost"), "boost"));
+            Func<object, string> nits = value => Convert.ToString(value, CultureInfo.CurrentCulture) + " nits";
+            Option Nits(int value) => new Option(nits(value), value);
+            SetOptions(HdrPaperWhiteBox, nits, new Option(Loc.T("OptAuto"), null), Nits(100), Nits(150), Nits(200), Nits(250), Nits(300), Nits(400));
+            SetOptions(HdrPeakBox, nits, new Option(Loc.T("OptAuto"), null), Nits(400), Nits(600), Nits(800), Nits(1000), Nits(1500), Nits(2000), Nits(4000));
             SetOptions(UpscalerQualityBox, plain,
                 new Option(Loc.T("OptQualityNative"), "native"), new Option(Loc.T("OptQualityQuality"), "quality"),
                 new Option(Loc.T("OptQualityBalanced"), "balanced"), new Option(Loc.T("OptQualityPerformance"), "performance"),
@@ -104,7 +117,8 @@ namespace Dxup.Manager
             SetOptions(FramesBox, plain,
                 new Option(Loc.T("OptGame"), null), new Option("1", 1), new Option("2", 2), new Option("3", 3), new Option("4", 4));
             SetOptions(LimiterBox, plain,
-                new Option(Loc.T("OptOff"), null), new Option(Loc.T("OptLimiterLatency"), "latency"), new Option(Loc.T("OptLimiterSmooth"), "smooth"));
+                new Option(Loc.T("OptOff"), null), new Option(Loc.T("OptAuto"), "auto"), new Option(Loc.T("OptLimiterLatency"), "latency"),
+                new Option(Loc.T("OptLimiterSmooth"), "smooth"));
             SetOptions(RenderScaleBox, value => ((double)value).ToString("0.##", CultureInfo.CurrentCulture) + " %",
                 new Option(Loc.T("OptOff"), null), new Option("90 %", 90.0), new Option("75 %", 75.0), new Option("67 %", 67.0),
                 new Option("50 %", 50.0));
@@ -375,6 +389,8 @@ namespace Dxup.Manager
             if (global)
             {
                 LoadSettings(m_document.Global.Settings);
+                UpdateCheckBox.IsChecked = Updates.Enabled;
+                UpdateBetasBox.IsChecked = Updates.Betas;
                 MemorySection.Visibility = Visibility.Collapsed;
                 LegacySection.Visibility = Visibility.Visible;
                 UpdateEnabledControls();
@@ -426,7 +442,13 @@ namespace Dxup.Manager
             Select(ScopeBox, settings.MsaaScopeAll);
             Select(SgssaaBox, settings.Sgssaa);
             Select(UpscalerBox, settings.Upscaler);
-            Select(FrameGenBox, settings.FrameGeneration ? "fsr" : "off");
+            Select(FrameGenBox, settings.FrameGeneration);
+            Select(FrameGenFramesBox, settings.FrameGenerationFrames);
+            Select(ReflexBox, settings.Reflex);
+            HdrBox.IsChecked = settings.Hdr;
+            Select(HdrPaperWhiteBox, settings.HdrPaperWhite);
+            Select(HdrPeakBox, settings.HdrPeak);
+            StartGuardBox.IsChecked = !settings.StartGuardOff;
             Select(UpscalerQualityBox, settings.UpscalerQuality);
             SpatialBox.IsChecked = settings.SpatialUpscale;
             Select(RenderScaleBox, settings.RenderScale);
@@ -468,7 +490,7 @@ namespace Dxup.Manager
             Select(VSyncBox, settings.SyncInterval);
             Select(FramesBox, settings.MaxFrameLatency);
             LowLatencyBox.IsChecked = settings.LowLatency;
-            Select(LimiterBox, settings.MaxFrameRate.HasValue ? (settings.FrameLimiterLatency ? "latency" : "smooth") : null);
+            Select(LimiterBox, settings.MaxFrameRate.HasValue ? settings.FrameLimiter : null);
             ShowFrameRate(settings);
             AsyncBox.IsChecked = settings.AsyncShaders;
             PrecompileBox.IsChecked = settings.ShaderPrecompile;
@@ -481,6 +503,8 @@ namespace Dxup.Manager
         {
             Warnings.Children.Clear();
             var entry = item.Entry;
+            if (entry.Enabled && StartGuard.IsNative(StartGuard.DefaultPath, entry.ExePath))
+                AddStartGuardNotice(item);
             if (GameDeployer.HasLocalConfig(entry))
                 AddWarning(Loc.T("WarnLocalConf"));
             string antiCheat = GameDeployer.AntiCheat(entry);
@@ -706,6 +730,30 @@ namespace Dxup.Manager
             catch (Exception ex) { Error(ex.Message); }
         }
 
+        // DXUP stays out of a game whose last starts crashed: says so, and
+        // turns it on again.
+        void AddStartGuardNotice(GameItem item)
+        {
+            AddWarning(Loc.T("StartGuardNotice"));
+            var text = (UIElement)((Border)Warnings.Children[Warnings.Children.Count - 1]).Child;
+            var panel = new StackPanel();
+            ((Border)Warnings.Children[Warnings.Children.Count - 1]).Child = panel;
+            panel.Children.Add(text);
+            var buttons = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var again = new Button { Content = Loc.T("StartGuardAgain") };
+            again.Click += (s, e) =>
+            {
+                try { StartGuard.Forget(StartGuard.DefaultPath, item.Entry.ExePath); }
+                catch (Exception ex) { Error(ex.Message); }
+                ShowDetails();
+            };
+            var package = new Button { Content = Loc.T("DiagPackage") };
+            package.Click += OnDiagPackage;
+            buttons.Children.Add(again);
+            buttons.Children.Add(package);
+            panel.Children.Add(buttons);
+        }
+
         void AddWarning(string text)
         {
             var border = new Border
@@ -728,10 +776,97 @@ namespace Dxup.Manager
             bool upscaler = (Value<string>(UpscalerBox) ?? "off") != "off";
             // Frame generation takes the upscaler's inputs.
             FrameGenBox.IsEnabled = upscaler;
+            FrameGenFramesBox.Visibility = upscaler && Value<string>(FrameGenBox) == "dlss" ? Visibility.Visible : Visibility.Collapsed;
             // The render size (DXUP's own anti-aliasing, which games without TAA get).
             UpscalerQualityBox.IsEnabled = upscaler;
             // The sharpening of DXUP's upscale at Present.
             SharpnessSlider.IsEnabled = SpatialBox.IsChecked == true || (RenderScaleBox.SelectedItem as Option)?.Value != null;
+            ShowMissingFiles();
+        }
+
+        // ---- The upscalers' files (UpscalerFiles) ----
+
+        // What keeps the chosen upscaler or frame generation from running in
+        // this game: files that are not there, or a 32-bit game.
+        void ShowMissingFiles()
+        {
+            string upscaler = Value<string>(UpscalerBox) ?? "off";
+            string frames = upscaler == "off" ? "off" : Value<string>(FrameGenBox) ?? "off";
+            bool is32Bit = !m_global && Selected != null && PeFile.Read(Selected.Entry.ExePath)?.Is32Bit == true;
+            bool makers = upscaler == "fsr" || upscaler == "xess" || upscaler == "dlss";
+            m_missingFiles = is32Bit ? null : UpscalerFiles.Missing(m_install, m_global ? m_install.Dir : Selected?.Entry.Dir,
+                new GameSettings { Upscaler = upscaler, FrameGeneration = frames });
+            string text = is32Bit && (makers || frames != "off") ? Loc.T("Files32Bit")
+                : m_missingFiles != null ? Loc.F("FilesMissing", m_missingFiles.Title) : null;
+            FilesNotice.Visibility = text != null ? Visibility.Visible : Visibility.Collapsed;
+            FilesNoticeText.Text = text ?? "";
+            FilesButton.Visibility = m_missingFiles != null ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        RuntimeGroup m_missingFiles;
+
+        void OnLoadFiles(object sender, RoutedEventArgs e)
+        {
+            new UpscalerFilesWindow(this, m_install, m_missingFiles).ShowDialog();
+            ShowMissingFiles();
+        }
+
+        // ---- A newer DXUP (Updates) ----
+
+        DxupRelease m_update;
+
+        async Task CheckForUpdate()
+        {
+            UpdateBanner.Visibility = Visibility.Collapsed;
+            var installed = DxupVersion.Own;
+            if (!Updates.Enabled || installed == null || Updates.Postponed(DateTime.UtcNow))
+                return;
+            try
+            {
+                bool betas = Updates.Betas;
+                m_update = await Task.Run(() => Updates.Check(installed, betas));
+            }
+            catch (Exception) { return; }   // no network, no notice
+            if (m_update == null)
+                return;
+            UpdateText.Text = Loc.F("UpdateAvailable", m_update.Version.Display, installed.Display);
+            UpdateBanner.Visibility = Visibility.Visible;
+        }
+
+        void OnUpdateNotes(object sender, RoutedEventArgs e) => Unelevated.Start(m_update.Page);
+
+        void OnUpdateLater(object sender, RoutedEventArgs e)
+        {
+            Updates.Postpone(DateTime.UtcNow);
+            UpdateBanner.Visibility = Visibility.Collapsed;
+        }
+
+        async void OnUpdateNow(object sender, RoutedEventArgs e)
+        {
+            UpdateButtons.IsEnabled = false;
+            var release = m_update;
+            try
+            {
+                var progress = new Progress<int>(percent => UpdateText.Text = Loc.F("UpdateLoading", release.Version.Display, percent));
+                string setup = await Task.Run(() => Updates.DownloadSetup(release, progress, System.Threading.CancellationToken.None));
+                Process.Start(setup);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                UpdateText.Text = Loc.F("UpdateFailed", ex.InnerException?.Message ?? ex.Message);
+            }
+            UpdateButtons.IsEnabled = true;
+        }
+
+        async void OnUpdateSettings(object sender, RoutedEventArgs e)
+        {
+            if (m_loading)
+                return;
+            Updates.Enabled = UpdateCheckBox.IsChecked == true;
+            if (Updates.Betas != (UpdateBetasBox.IsChecked == true))
+                Updates.Betas = UpdateBetasBox.IsChecked == true;
+            await CheckForUpdate();
         }
 
         void UpdateLodText()
@@ -810,7 +945,13 @@ namespace Dxup.Manager
             settings.MsaaScopeAll = Value<bool>(ScopeBox);
             settings.Sgssaa = Value<string>(SgssaaBox) ?? "off";
             settings.Upscaler = Value<string>(UpscalerBox) ?? "off";
-            settings.FrameGeneration = Value<string>(FrameGenBox) == "fsr";
+            settings.FrameGeneration = Value<string>(FrameGenBox) ?? "off";
+            settings.FrameGenerationFrames = Value<string>(FrameGenFramesBox) ?? "2";
+            settings.Reflex = Value<string>(ReflexBox) ?? "on";
+            settings.Hdr = HdrBox.IsChecked == true;
+            settings.HdrPaperWhite = IntValue(HdrPaperWhiteBox);
+            settings.HdrPeak = IntValue(HdrPeakBox);
+            settings.StartGuardOff = StartGuardBox.IsChecked != true;
             settings.UpscalerQuality = Value<string>(UpscalerQualityBox) ?? "native";
             settings.SpatialUpscale = SpatialBox.IsChecked == true;
             settings.RenderScale = (RenderScaleBox.SelectedItem as Option)?.Value as double?;
@@ -856,7 +997,7 @@ namespace Dxup.Manager
             settings.LowLatency = LowLatencyBox.IsChecked == true;
             // A limiter needs a rate: what was typed, else just below the display's.
             string limiter = Value<string>(LimiterBox);
-            settings.FrameLimiterLatency = limiter == "latency";
+            settings.FrameLimiter = limiter ?? "auto";
             settings.MaxFrameRate = limiter == null ? null
                 : ParseFrameRate(FrameRateBox.Text) ?? settings.MaxFrameRate ?? DefaultFrameRate();
             m_loading = true;

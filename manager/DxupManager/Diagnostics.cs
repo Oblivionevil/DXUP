@@ -52,7 +52,7 @@ namespace Dxup.Manager
                         "Created " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " by DXUP Manager " + dxupVersion + ".\r\n" +
                         "system.txt: Windows, CPU, GPUs and drivers, the game's DLLs. settings.txt: DXUP's settings for the game.\r\n" +
                         "logs\\: DXUP's logs from the game folder. frames\\: images of the game (only with saved frames on).\r\n" +
-                        "crashes.txt: Windows error reports of the game.\r\n" +
+                        "crashes.txt: Windows error reports of the game. starts.txt: starts DXUP saw crash.\r\n" +
                         "The user folder, user and computer names are replaced by %USERPROFILE%, <user> and <pc>.\r\n");
                     AddText(zip, "system.txt", SystemInfo(game, dxupVersion));
                     AddText(zip, "settings.txt", games + LocalConfig(game));
@@ -75,6 +75,9 @@ namespace Dxup.Manager
                             AddPng(zip, "glitches/" + Path.GetFileNameWithoutExtension(frame.Name) + ".png", frame.FullName);
                     }
                     AddText(zip, "crashes.txt", Crashes(game));
+                    string starts = StartGuard.Describe(StartGuard.DefaultPath, game.ExePath);
+                    if (starts.Length != 0)
+                        AddText(zip, "starts.txt", starts);
                 }
                 return null;
             }

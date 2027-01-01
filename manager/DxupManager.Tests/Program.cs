@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Text;
 using Dxup.Manager;
 using Dxup.Setup;
 using Dxup.Shared;
@@ -48,6 +49,10 @@ namespace Dxup.Tests
             OptiScalerFiles();
             OptiScalerIniEdit();
             MenuSettings();
+            Versions();
+            UpscalerRuntimes();
+            StartGuardFile();
+            ReShadeBesideDxup();
             Console.WriteLine(s_failed == 0 ? "All passed" : s_failed + " failed");
             return s_failed == 0 ? 0 : 1;
         }
@@ -70,7 +75,12 @@ namespace Dxup.Tests
             game.Settings.MaxFrameLatency = 1;
             game.Settings.LowLatency = false;
             game.Settings.MaxFrameRate = 224.5f;
-            game.Settings.FrameLimiterLatency = true;
+            game.Settings.FrameLimiter = "latency";
+            game.Settings.Reflex = "boost";
+            game.Settings.Hdr = true;
+            game.Settings.HdrPaperWhite = 250;
+            game.Settings.HdrPeak = 1000;
+            game.Settings.StartGuardOff = true;
             game.Settings.AsyncShaders = true;
             game.Settings.ShaderPrecompile = false;
             game.Settings.AlwaysOnTop = true;
@@ -89,7 +99,8 @@ namespace Dxup.Tests
             game.Settings.SpoofVendor = "amd";
             game.Settings.SpatialSharpness = 0.5f;
             game.Settings.Sharpen = 0.65f;
-            game.Settings.FrameGeneration = true;
+            game.Settings.FrameGeneration = "dlss";
+            game.Settings.FrameGenerationFrames = "4";
             game.Settings.UpscalerQuality = "performance";
             game.Settings.CustomVendorId = GameSettings.ParseHex(" 0x10DE ");
             game.Settings.CustomDeviceId = "2684";
@@ -118,7 +129,7 @@ namespace Dxup.Tests
                 "games.cfg keeps names and paths with [ ] # and umlauts");
             Check(back.Settings.Anisotropy == 16 && back.Settings.LodBias == -0.5f && back.Settings.MsaaSamples == 8
                && back.Settings.MsaaForce && back.Settings.Sgssaa == "alpha" && back.Settings.MaxFrameLatency == 1
-               && !back.Settings.LowLatency && back.Settings.MaxFrameRate == 224.5f && back.Settings.FrameLimiterLatency
+               && !back.Settings.LowLatency && back.Settings.MaxFrameRate == 224.5f && back.Settings.FrameLimiter == "latency"
                && back.Settings.AsyncShaders && !back.Settings.ShaderPrecompile && back.Settings.Upscaler == "xess"
                && back.Settings.UpscalerAuto && back.Settings.UpscalerInject && back.Settings.SpatialUpscale
                && back.Settings.RenderScale == 75 && back.Settings.SdrGamma == 2.2f && back.Settings.Adapter == "intel(r) uhd graphics 770"
@@ -126,7 +137,14 @@ namespace Dxup.Tests
                 "games.cfg keeps the settings");
             var more = back.Settings;
             Check(more.Sharpen == 0.65f && text.Contains("dxgi.sharpen = 0.65"), "games.cfg keeps the RCAS sharpening");
-            Check(more.FrameGeneration && text.Contains("dxgi.frameGeneration = fsr"), "games.cfg keeps frame generation");
+            Check(more.FrameGeneration == "dlss" && more.FrameGenerationFrames == "4" && text.Contains("dxgi.frameGeneration = dlss")
+               && text.Contains("dxgi.frameGenerationFrames = 4"), "games.cfg keeps frame generation");
+            Check(more.Reflex == "boost" && more.Hdr && more.HdrPaperWhite == 250 && more.HdrPeak == 1000 && more.StartGuardOff
+               && text.Contains("dxgi.reflex = boost") && text.Contains("dxgi.hdr = true") && text.Contains("dxgi.startGuard = false"),
+                "games.cfg keeps Reflex, HDR and the start guard");
+            var odd = GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.hdrPeak = 99999\ndxgi.hdrPaperWhite = auto\ndxgi.frameGenerationFrames = 9\ndxgi.frameLimiter = x\ndxgi.reflex = off\n")[0].Settings;
+            Check(odd.HdrPeak == 10000 && odd.HdrPaperWhite == null && odd.FrameGenerationFrames == "2" && odd.FrameLimiter == "auto" && odd.Reflex == "off",
+                "values beyond DXUP's limits read as DXUP reads them");
             Check(more.UpscalerQuality == "performance" && text.Contains("d3d11.upscalerQuality = performance"), "games.cfg keeps the upscaler's render size");
             Check(GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.sharpen = 0\n")[0].Settings.Sharpen == null, "dxgi.sharpen 0 is off");
             Check(more.SpatialSharpness == 0.5f && more.CustomVendorId == "10de" && more.CustomDeviceId == "2684"
@@ -829,6 +847,156 @@ namespace Dxup.Tests
         }
 
         // The uninstaller deletes DXUP's files and empty folders only.
+        static void Versions()
+        {
+            string[] order = { "v1.1.2", "1.2.0-beta.1", "1.2.0-beta.9", "v1.2.0-beta.10", "1.2.0", "1.2.1-beta.1", "2.0.0" };
+            for (int i = 1; i < order.Length; i++)
+                Check(DxupVersion.Parse(order[i - 1]).CompareTo(DxupVersion.Parse(order[i])) < 0, order[i - 1] + " comes before " + order[i]);
+            Check(DxupVersion.Parse("nightly") == null && DxupVersion.Parse("") == null && DxupVersion.Parse("1.2") == null
+               && DxupVersion.Parse("1.2.0-beta.9+abc").Display == "1.2.0 Beta 9", "versions are read as releases are named");
+            string Asset(string name, string digest) => "{\"name\":\"" + name + "\",\"size\":17,\"digest\":" + (digest == null ? "null" : "\"" + digest + "\"")
+                + ",\"browser_download_url\":\"https://github.com/Oblivionevil/DXUP/releases/download/x/" + name + "\",\"uploader\":{\"login\":\"x\"}}";
+            string Release(string tag, bool draft, params string[] assets) => "{\"url\":\"u\",\"tag_name\":\"" + tag + "\",\"draft\":" + (draft ? "true" : "false")
+                + ",\"html_url\":\"h\",\"assets\":[" + string.Join(",", assets) + "]}";
+            string hash = "sha256:" + new string('a', 64);
+            string json = "[" + string.Join(",", Release("v1.3.0", true, Asset("DXUP-Setup-1.3.0.exe", hash)),
+                Release("v1.2.0-beta.11", false, Asset("DXUP-Setup-1.2.0-beta.11.exe", null)),
+                Release("v1.2.0-beta.10", false, Asset("DXUP-1.2.0-beta.10-portable.zip", hash), Asset("DXUP-Setup-1.2.0-beta.10.exe", hash)),
+                Release("v1.1.3", false, Asset("DXUP-Setup-1.1.3-Upscalers.exe", hash), Asset("DXUP-Setup-1.1.3.exe", hash)),
+                Release("nightly", false, Asset("DXUP-Setup-9.9.9.exe", hash))) + "]";
+            var beta = Updates.Newest(json, DxupVersion.Parse("1.2.0-beta.9"), true);
+            Check(beta != null && beta.Version.Beta == 10 && beta.SetupName == "DXUP-Setup-1.2.0-beta.10.exe" && beta.Size == 17 && beta.Sha256.Length == 64,
+                "a beta gets the next one that has a setup with a hash (no draft)");
+            var stable = Updates.Newest(json, DxupVersion.Parse("1.1.2"), false);
+            Check(stable != null && stable.Version.ToString() == "1.1.3" && stable.SetupName == "DXUP-Setup-1.1.3.exe", "without betas the next full release");
+            Check(Updates.Newest(json, DxupVersion.Parse("1.2.0"), true) == null && Updates.Newest("[]", DxupVersion.Parse("1.0.0"), true) == null,
+                "nothing older than what is installed");
+            Check(Updates.Newest(json.Replace("github.com/Oblivionevil", "example.com/x"), DxupVersion.Parse("1.1.2"), true) == null, "only DXUP's own downloads");
+        }
+
+        static void UpscalerRuntimes()
+        {
+            string root = TempDir("dxup_runtime_test");
+            try
+            {
+                string game = Path.Combine(root, "game");
+                Directory.CreateDirectory(game);
+                var install = new DxupInstall(Path.Combine(root, "DXUP"));
+                string Missing(string upscaler, string frames) =>
+                    UpscalerFiles.Missing(install, game, new GameSettings { Upscaler = upscaler, FrameGeneration = frames })?.Id;
+                Check(Missing("fsr", "off") == "fsr" && Missing("xess", "off") == "xess" && Missing("dlss", "off") == null && Missing("dxup", "off") == null
+                   && Missing("off", "fsr") == null && Missing("dxup", "fsr") == "fsr" && Missing("dlss", "dlss") == "dlss", "missing upscaler files are seen");
+                // OptiScaler brings AMD's.
+                File.WriteAllText(Path.Combine(game, "OptiScaler.dll"), "x");
+                foreach (string name in new[] { "loader", "upscaler", "framegeneration" })
+                    File.WriteAllText(Path.Combine(game, "amd_fidelityfx_" + name + "_dx12.dll"), "x");
+                Directory.CreateDirectory(UpscalerFiles.SharedFolder(install));
+                Check(Missing("fsr", "fsr") == null, "OptiScaler's AMD files count");
+
+                // A download from a server of this test: the right file, a
+                // wrong one, one that is there already.
+                byte[] data = Encoding.ASCII.GetBytes(new string('d', 300000));
+                string sha;
+                using (var hash = System.Security.Cryptography.SHA256.Create())
+                    sha = BitConverter.ToString(hash.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+                using (var server = new System.Net.HttpListener())
+                {
+                    int port = new Random().Next(20000, 60000), served = 0;
+                    server.Prefixes.Add("http://localhost:" + port + "/");
+                    server.Start();
+                    var loop = System.Threading.Tasks.Task.Run(() =>
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                var context = server.GetContext();
+                                served++;
+                                byte[] body = context.Request.Url.AbsolutePath == "/bad" ? Encoding.ASCII.GetBytes("nonsense") : data;
+                                context.Response.OutputStream.Write(body, 0, body.Length);
+                                context.Response.Close();
+                            }
+                        }
+                        catch (Exception) { }
+                    });
+                    RuntimeGroup Group(string page) => new RuntimeGroup { Id = "t", Files = new[] { new RuntimeFile
+                        { Name = "maker.dll", Url = "http://localhost:" + port + page, Size = data.Length, Sha256 = sha } } };
+                    string folder = Path.Combine(root, "files"), target = Path.Combine(folder, "maker.dll");
+                    UpscalerFiles.Load(Group("/good"), folder, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    Check(File.ReadAllBytes(target).SequenceEqual(data) && !File.Exists(target + ".part"), "a maker's file is loaded");
+                    UpscalerFiles.Load(Group("/good"), folder, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    Check(served == 1, "a file that is there is not loaded again");
+                    File.WriteAllText(target, "older version");
+                    string error = null;
+                    try { UpscalerFiles.Load(Group("/bad"), folder, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+                    catch (Exception e) { error = e.Message; }
+                    Check(error != null && File.ReadAllText(target) == "older version" && !File.Exists(target + ".part"), "a wrong file never takes the place of one");
+                }
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        static void StartGuardFile()
+        {
+            string root = TempDir("dxup_starts_test");
+            try
+            {
+                string file = Path.Combine(root, "starts.cfg");
+                Check(!StartGuard.IsNative(file, @"C:\A\a.exe"), "no file, no notice");
+                File.WriteAllText(file, "[game]\nexe = C:\\A\\a.exe\nfailed = 2\nnative = true\nbuild = 1.2.0 ab\n\n[game]\nexe = C:\\Ä\\b.exe\nfailed = 1\n");
+                Check(StartGuard.IsNative(file, @"c:\a\A.exe") && !StartGuard.IsNative(file, @"C:\Ä\b.exe"), "a game DXUP stays out of is seen");
+                Check(StartGuard.Describe(file, @"C:\A\a.exe").Contains("failed = 2"), "its block goes into the diagnostic package");
+                StartGuard.Forget(file, @"C:\A\a.exe");
+                Check(!StartGuard.IsNative(file, @"C:\A\a.exe") && File.ReadAllText(file).Contains(@"exe = C:\Ä\b.exe"), "turned on again, other games stay");
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        // A copy of a system DLL whose version resource says ReShade.
+        static void WriteReShade(string path, bool is32Bit)
+        {
+            string system = Environment.GetFolderPath(is32Bit ? Environment.SpecialFolder.SystemX86 : Environment.SpecialFolder.System);
+            byte[] data = File.ReadAllBytes(Path.Combine(system, "version.dll"));
+            byte[] key = Encoding.Unicode.GetBytes("ProductName\0");
+            int at = 0;
+            while (!data.Skip(at).Take(key.Length).SequenceEqual(key))
+                at++;
+            at += key.Length;
+            while (data[at] == 0)
+                at++;
+            byte[] name = Encoding.Unicode.GetBytes("ReShade\0");
+            Buffer.BlockCopy(name, 0, data, at, name.Length);
+            File.WriteAllBytes(path, data);
+        }
+
+        static void ReShadeBesideDxup()
+        {
+            string root = TempDir("dxup_reshade_test");
+            try
+            {
+                var install = new DxupInstall(Path.Combine(root, "DXUP"));
+                Directory.CreateDirectory(install.BinDir);
+                foreach (string dll in DxupInstall.Dlls)
+                    File.WriteAllText(Path.Combine(install.BinDir, dll), "dxup_info_log.txt " + dll);
+                string dir = Path.Combine(root, "game"), shade = Path.Combine(dir, "ReShade64.dll"), proxy = Path.Combine(dir, "dxgi.dll");
+                Directory.CreateDirectory(dir);
+                WriteReShade(proxy, false);
+                Check(GameDeployer.IsReShade(proxy) && !GameDeployer.IsReShade(Path.Combine(Environment.SystemDirectory, "version.dll")), "ReShade's DLL is known by its version info");
+                byte[] original = File.ReadAllBytes(proxy);
+                var game = new GameEntry { Name = "x", Dir = dir, Exe = "x.exe", Enabled = true };
+                var deployer = new GameDeployer(install);
+                Check(deployer.Install(game, out string error) && DxupInstall.IsDxupFile(proxy) && File.Exists(shade)
+                   && File.ReadAllBytes(shade).SequenceEqual(original) && GameDeployer.HasReShade(dir), "ReShade stays beside DXUP " + error);
+                Check(deployer.Remove(game, new[] { game }, out error) && File.ReadAllBytes(proxy).SequenceEqual(original) && !File.Exists(shade),
+                    "without DXUP ReShade has its old name " + error);
+                string shade32 = Path.Combine(dir, "ReShade32.dll");
+                File.Delete(proxy);
+                WriteReShade(proxy, true);
+                Check(deployer.Install(game, out error) && File.Exists(shade32) && !File.Exists(shade), "a 32-bit ReShade too " + error);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
         static void UninstallFiles()
         {
             string root = TempDir("dxup_uninstall_test");

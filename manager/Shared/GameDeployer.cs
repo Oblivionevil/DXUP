@@ -296,7 +296,10 @@ namespace Dxup.Shared
                                     File.Move(backup, OlderBackupName(target));
                             }
                             if (File.Exists(target))
+                            {
                                 File.Move(target, backup);
+                                KeepReShade(backup);
+                            }
                         }
                     }
                     File.Copy(source, target, false);
@@ -348,6 +351,41 @@ namespace Dxup.Shared
             return exeError == null;
         }
 
+        // ReShade takes the name of a DLL that DXUP needs (dxgi.dll, d3d9.dll,
+        // ...). It goes on working beside DXUP under the name DXUP's DLLs
+        // load (util_reshade.h): a copy of the backup.
+        public static bool IsReShade(string path)
+        {
+            try { return File.Exists(path) && string.Equals(FileVersionInfo.GetVersionInfo(path).ProductName, "ReShade", StringComparison.OrdinalIgnoreCase); }
+            catch (Exception) { return false; }
+        }
+
+        static string ReShadeName(string path)
+        {
+            var pe = PeFile.Read(path);
+            return pe == null ? null : Path.Combine(Path.GetDirectoryName(path), pe.Is32Bit ? "ReShade32.dll" : "ReShade64.dll");
+        }
+
+        // Whether a ReShade runs beside DXUP in the folder.
+        public static bool HasReShade(string gameDir) =>
+            IsReShade(Path.Combine(gameDir, "ReShade64.dll")) || IsReShade(Path.Combine(gameDir, "ReShade32.dll"));
+
+        static void KeepReShade(string backup)
+        {
+            string name = IsReShade(backup) ? ReShadeName(backup) : null;
+            if (name != null && !File.Exists(name))
+                File.Copy(backup, name);
+        }
+
+        // ReShade gets its old name back: the copy goes (one the player put
+        // there, another version, stays).
+        static void ForgetReShade(string backup)
+        {
+            string name = IsReShade(backup) ? ReShadeName(backup) : null;
+            if (name != null && File.Exists(name) && LargeAddressAware.SameContent(name, backup))
+                MoveAside(name);
+        }
+
         // The older backups of another program's DLL (OlderBackupName).
         static IEnumerable<string> OlderBackups(string target)
         {
@@ -389,7 +427,10 @@ namespace Dxup.Shared
                         MoveAside(target);
                     string backup = target + BackupSuffix;
                     if (File.Exists(backup) && !File.Exists(target))
+                    {
+                        ForgetReShade(backup);
                         File.Move(backup, target);
+                    }
                     // Older versions of the other program's DLL, kept by
                     // repairs (OlderBackupName): the newest is back.
                     foreach (string older in OlderBackups(target))

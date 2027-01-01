@@ -38,6 +38,16 @@
           <TextBlock x:Name="OutdatedText" VerticalAlignment="Center" Foreground="{DynamicResource InfoText}" />
         </DockPanel>
       </Border>
+      <Border x:Name="UpdateBanner" Background="{DynamicResource InfoBack}" BorderBrush="{DynamicResource InfoBorder}" BorderThickness="0,0,0,1" Padding="20,8" Visibility="Collapsed">
+        <DockPanel>
+          <StackPanel x:Name="UpdateButtons" DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button Content="{DynamicResource UpdateNotes}" Click="OnUpdateNotes" />
+            <Button Content="{DynamicResource UpdateLater}" Click="OnUpdateLater" />
+            <Button x:Name="UpdateNowButton" Content="{DynamicResource UpdateNow}" Click="OnUpdateNow" Style="{StaticResource AccentButton}" Margin="0" />
+          </StackPanel>
+          <TextBlock x:Name="UpdateText" VerticalAlignment="Center" Foreground="{DynamicResource InfoText}" TextWrapping="Wrap" />
+        </DockPanel>
+      </Border>
     </StackPanel>
 
     <Grid Grid.Row="2" Margin="16">
@@ -108,6 +118,14 @@
               <StackPanel x:Name="GlobalHeader" Visibility="Collapsed">
                 <TextBlock Text="{DynamicResource GlobalSettings}" FontSize="18" FontWeight="SemiBold" />
                 <TextBlock Text="{DynamicResource GlobalHint}" Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" />
+                <CheckBox x:Name="UpdateCheckBox" Margin="0,14,0,0" Checked="OnUpdateSettings" Unchecked="OnUpdateSettings">
+                  <TextBlock Text="{DynamicResource UpdateCheck}" TextWrapping="Wrap" />
+                </CheckBox>
+                <CheckBox x:Name="UpdateBetasBox" Margin="0,6,0,0" Checked="OnUpdateSettings" Unchecked="OnUpdateSettings"
+                          IsEnabled="{Binding IsChecked, ElementName=UpdateCheckBox}">
+                  <TextBlock Text="{DynamicResource UpdateBetas}" TextWrapping="Wrap" />
+                </CheckBox>
+                <TextBlock Text="{DynamicResource UpdateCheckHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
               </StackPanel>
               <DockPanel x:Name="GameHeader">
                 <Image x:Name="DetailIcon" Width="48" Height="48" Margin="0,0,14,0" DockPanel.Dock="Left" VerticalAlignment="Top" />
@@ -192,9 +210,19 @@
                 <TextBlock x:Name="UpscalerCaption" Grid.Row="5" Text="{DynamicResource Upscaler}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <ComboBox x:Name="UpscalerBox" Grid.Row="5" Grid.Column="1" HorizontalAlignment="Left" Margin="0,10,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" />
                 <TextBlock x:Name="UpscalerHintText" Grid.Row="6" Grid.Column="1" Text="{DynamicResource UpscalerHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
+                <Border x:Name="FilesNotice" Grid.Row="7" Grid.Column="1" Visibility="Collapsed" Background="{DynamicResource WarnBack}" BorderBrush="{DynamicResource WarnBorder}"
+                        BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,8,0,0">
+                  <DockPanel>
+                    <Button x:Name="FilesButton" DockPanel.Dock="Right" Content="{DynamicResource FilesLoad}" Click="OnLoadFiles" Margin="10,0,0,0" VerticalAlignment="Center" />
+                    <TextBlock x:Name="FilesNoticeText" TextWrapping="Wrap" VerticalAlignment="Center" />
+                  </DockPanel>
+                </Border>
                 <TextBlock x:Name="FrameGenCaption" Grid.Row="9" Text="{DynamicResource FrameGen}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
-                <ComboBox x:Name="FrameGenBox" Grid.Row="9" Grid.Column="1" HorizontalAlignment="Left" Margin="0,10,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged"
-                          AutomationProperties.Name="{DynamicResource FrameGen}" />
+                <StackPanel Grid.Row="9" Grid.Column="1" Orientation="Horizontal" Margin="0,10,0,0">
+                  <ComboBox x:Name="FrameGenBox" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource FrameGen}" />
+                  <ComboBox x:Name="FrameGenFramesBox" Margin="8,0,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged"
+                            AutomationProperties.Name="{DynamicResource FrameGenFrames}" ToolTip="{DynamicResource FrameGenFrames}" />
+                </StackPanel>
                 <TextBlock x:Name="FrameGenHintText" Grid.Row="10" Grid.Column="1" Text="{DynamicResource FrameGenHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
                 <TextBlock Grid.Row="11" Text="{DynamicResource UpscalerQuality}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <ComboBox x:Name="UpscalerQualityBox" Grid.Row="11" Grid.Column="1" HorizontalAlignment="Left" Margin="0,10,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged"
@@ -239,6 +267,11 @@
                     <TextBlock Text="{DynamicResource LowLatency}" TextWrapping="Wrap" />
                   </CheckBox>
                   <TextBlock Text="{DynamicResource LowLatencyHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
+                  <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <TextBlock Text="NVIDIA Reflex" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <ComboBox x:Name="ReflexBox" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="NVIDIA Reflex" />
+                  </StackPanel>
+                  <TextBlock Text="{DynamicResource ReflexHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
                 </StackPanel>
                 <TextBlock Grid.Row="2" Text="{DynamicResource FrameLimiter}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,10,0,0">
@@ -252,7 +285,19 @@
                 <TextBlock Grid.Row="4" Text="{DynamicResource SdrGamma}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <ComboBox x:Name="SdrGammaBox" Grid.Row="4" Grid.Column="1" HorizontalAlignment="Left" Margin="0,10,0,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged"
                           AutomationProperties.Name="{DynamicResource SdrGamma}" />
-                <TextBlock Grid.Row="5" Grid.Column="1" Text="{DynamicResource SdrGammaHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
+                <StackPanel Grid.Row="5" Grid.Column="1">
+                  <TextBlock Text="{DynamicResource SdrGammaHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
+                  <CheckBox x:Name="HdrBox" Margin="0,10,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
+                    <TextBlock Text="{DynamicResource Hdr}" TextWrapping="Wrap" />
+                  </CheckBox>
+                  <WrapPanel Margin="0,6,0,0" IsEnabled="{Binding IsChecked, ElementName=HdrBox}">
+                    <TextBlock Text="{DynamicResource HdrPaperWhite}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <ComboBox x:Name="HdrPaperWhiteBox" Margin="0,0,14,0" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource HdrPaperWhite}" />
+                    <TextBlock Text="{DynamicResource HdrPeak}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <ComboBox x:Name="HdrPeakBox" DisplayMemberPath="Text" SelectionChanged="OnSettingChanged" AutomationProperties.Name="{DynamicResource HdrPeak}" />
+                  </WrapPanel>
+                  <TextBlock Text="{DynamicResource HdrHint}" Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
+                </StackPanel>
                 <TextBlock Grid.Row="6" Text="{DynamicResource AlwaysOnTopCaption}" Style="{StaticResource Caption}" Margin="0,10,12,0" />
                 <StackPanel Grid.Row="6" Grid.Column="1" Margin="0,10,0,0">
                   <CheckBox x:Name="AlwaysOnTopBox" Checked="OnSettingChanged" Unchecked="OnSettingChanged">
@@ -271,6 +316,10 @@
                   <CheckBox x:Name="HighPriorityBox" Margin="0,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
                             ToolTip="{DynamicResource HighPriorityHint}">
                     <TextBlock Text="{DynamicResource HighPriority}" TextWrapping="Wrap" />
+                  </CheckBox>
+                  <CheckBox x:Name="StartGuardBox" Margin="0,6,0,0" Checked="OnSettingChanged" Unchecked="OnSettingChanged"
+                            ToolTip="{DynamicResource StartGuardHint}">
+                    <TextBlock Text="{DynamicResource StartGuard}" TextWrapping="Wrap" />
                   </CheckBox>
                   <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                     <TextBlock Text="{DynamicResource AlwaysOnTopHotkey}" VerticalAlignment="Center" Margin="0,0,6,0" />

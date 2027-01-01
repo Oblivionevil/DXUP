@@ -27,14 +27,16 @@ namespace Dxup.Setup
         public const string FileListHeader = "# DXUP setup: the files of this installation";
 
         // What setups before the file list installed (DXUP 1.1 and older,
-        // with the upscalers' runtimes of the -Upscalers setups).
+        // with the upscalers' runtimes of the -Upscalers setups), and what
+        // the manager loads (UpscalerFiles).
         static readonly string[] s_earlierFiles =
         {
             DxupInstall.ManagerExe, DxupInstall.ManagerExe + ".config", "README.txt", "LICENSE.txt",
             @"bin\d3d11.dll", @"bin\dxgi.dll", @"bin\ddraw.dll", @"bin\d3d8.dll", @"bin\d3d9.dll",
             @"bin32\d3d11.dll", @"bin32\dxgi.dll", @"bin32\ddraw.dll", @"bin32\d3d8.dll", @"bin32\d3d9.dll",
             @"bin\upscalers\nvngx_dlss.dll", @"bin\upscalers\amd_fidelityfx_loader_dx12.dll",
-            @"bin\upscalers\amd_fidelityfx_upscaler_dx12.dll", @"bin\upscalers\libxess.dll",
+            @"bin\upscalers\amd_fidelityfx_upscaler_dx12.dll", @"bin\upscalers\amd_fidelityfx_framegeneration_dx12.dll",
+            @"bin\upscalers\libxess.dll", @"bin\upscalers\nvngx_dlssg.dll",
             @"bin\upscalers\licenses\NVIDIA-DLSS-LICENSE.txt", @"bin\upscalers\licenses\AMD-FidelityFX-LICENSE.md",
             @"bin\upscalers\licenses\Intel-XeSS-LICENSE.txt",
         };
