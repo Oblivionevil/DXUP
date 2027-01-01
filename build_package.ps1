@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $version = (Select-String -Path (Join-Path $root 'meson.build') -Pattern "version\s*:\s*'([0-9.]+)'").Matches[0].Groups[1].Value
 
-$betaProperty = if ($Beta) { @("-p:DxupBeta=$Beta") } else { @() }
+$betaProperty = @(if ($Beta) { "-p:DxupBeta=$Beta" })
 $name = if ($Beta) { "$version-beta.$Beta" } else { $version }
 
 $build64 = if ($Pgo) { 'build_pgo64' } else { 'build_rel' }
