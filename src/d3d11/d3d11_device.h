@@ -1785,8 +1785,17 @@ namespace dxup {
   // D3D11Texture2D
   // ============================================================
 
+  // What of a texture its contents fill (d3d11_scene_scale.h): all of it, the
+  // top left part the scene is drawn into, or one value everywhere (cleared).
+  enum class SceneContents : uint8_t { Full, Scaled, Uniform };
+
   class D3D11Texture2D : public D3D11DeviceChild<ID3D11Texture2D1> {
   public:
+    // In the order of the immediate context's commands.
+    SceneContents sceneContents = SceneContents::Full;
+    float         sceneFactor = 1.0f;      // Scaled: the part's share of each side
+    const D3D11_TEXTURE2D_DESC& GetDescRef() const { return m_desc; }
+
     D3D11Texture2D(D3D11Device* pDevice,
                    const D3D11_TEXTURE2D_DESC& desc,
                    Rc<IBackendImage> image)

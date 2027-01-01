@@ -4,6 +4,7 @@
 // the upscaler records its work on the context's command list.
 
 #include "d3d12_backend_context.h"
+#include "d3d12_dxbc_scale.h"
 #include "../util/util_live.h"
 #include "../util/util_paths.h"
 
@@ -1503,8 +1504,15 @@ namespace dxup::d3d12 {
       request.velocityFormat = depthReadFormat(request.depthFormat != DXGI_FORMAT_UNKNOWN
         ? request.depthFormat : request.depth->getDesc().format);
     }
-    if (!runUpscaler(request) || request.prepareOnly)
+    if (!runUpscaler(request) || request.prepareOnly) {
+      // A scene drawn scaled: what follows takes it and its depth as whole.
+      if (!request.prepareOnly && request.scaleDepth && request.directViewSize) {
+        const float scale = request.viewSizeValue[0] / float(sceneDesc.width);
+        rescaleContents(sceneColor, scale, true);
+        rescaleContents(request.scaleDepth, scale, true);
+      }
       return false;
+    }
     if (multisampled)
       upsampleImage(sceneColor, output, passFormat, passFormat);
     else
@@ -1516,7 +1524,7 @@ namespace dxup::d3d12 {
   }
 
   void D3D12BackendContext::scaleDepthUp(D3D12BackendImage* depth, float scale) {
-    if (!depth || depth->getDesc().sampleCount > 1 || !(scale > 0.0f && scale < 1.0f))
+    if (!depth || depth->getDesc().sampleCount > 1 || !(scale > 0.0f) || scale == 1.0f)
       return;
     const ImageDesc& depthDesc = depth->getDesc();
     const DXGI_FORMAT imageFormat = depthDesc.format;
@@ -1543,6 +1551,102 @@ namespace dxup::d3d12 {
     copyImage(copy, ImageSubresource{}, depth, ImageSubresource{});
     runMsaaPass(MsaaPass::ScaleDepth, depth, copy, depthViewFormat(imageFormat), depthReadFormat(imageFormat), scale);
     resumePredication(paused);
+  }
+
+  void D3D12BackendContext::rescaleContents(IBackendImage* imageIn, float scale, bool up) {
+    ContextLock ctxLock(*this);
+    auto* image = static_cast<D3D12BackendImage*>(imageIn);
+    if (!image || m_deviceRemoved || image->getDesc().sampleCount > 1 || image->getDesc().arraySize > 1 || !(scale > 0.0f && scale < 1.0f))
+      return;
+    const ImageDesc desc = image->getDesc();
+    const float factor = up ? scale : 1.0f / scale;
+    if ((desc.bindFlags & BindFlags::DepthStencil) != BindFlags::None) {
+      scaleDepthUp(image, factor);
+      return;
+    }
+    // A view that keeps the bits: typeless formats as the one without special
+    // values, others as they are.
+    bool integer = false;
+    DXGI_FORMAT view = desc.format;
+    switch (desc.format) {
+      case DXGI_FORMAT_R32G32B32A32_TYPELESS: view = DXGI_FORMAT_R32G32B32A32_UINT; break;
+      case DXGI_FORMAT_R32G32_TYPELESS:       view = DXGI_FORMAT_R32G32_UINT; break;
+      case DXGI_FORMAT_R32_TYPELESS:          view = DXGI_FORMAT_R32_UINT; break;
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS: view = DXGI_FORMAT_R16G16B16A16_UNORM; break;
+      case DXGI_FORMAT_R16G16_TYPELESS:       view = DXGI_FORMAT_R16G16_UNORM; break;
+      case DXGI_FORMAT_R16_TYPELESS:          view = DXGI_FORMAT_R16_UNORM; break;
+      case DXGI_FORMAT_R8G8_TYPELESS:         view = DXGI_FORMAT_R8G8_UNORM; break;
+      case DXGI_FORMAT_R8_TYPELESS:           view = DXGI_FORMAT_R8_UNORM; break;
+      default:                                view = isSrgbFormat(desc.format) ? desc.format : typedUnorm(desc.format); break;
+    }
+    switch (view) {
+      case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32_UINT:
+      case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16_UINT:
+      case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R10G10B10A2_UINT:
+        integer = true;
+        break;
+      case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_R32_SINT:
+      case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R16_SINT:
+      case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R8_SINT:
+        return;
+      default:
+        break;
+    }
+    initMipGenResources();
+    ID3D12PipelineState* pso = m_mipGenRootSignature ? getOrCreateScalePso(integer ? 4 : 3, view) : nullptr;
+    if (!pso)
+      return;
+    // The contents as they are, and the result where the application's
+    // texture is no render target.
+    const bool direct = (desc.bindFlags & BindFlags::RenderTarget) != BindFlags::None;
+    D3D12BackendImage* work[2] = {};
+    uint32_t found = 0;
+    for (const auto& have : m_rescaleImages) {
+      const ImageDesc& d = have->getDesc();
+      if (found < 2 && d.width == desc.width && d.height == desc.height && d.format == desc.format)
+        work[found++] = static_cast<D3D12BackendImage*>(have.get());
+    }
+    for (; found < (direct ? 1u : 2u); found++) {
+      ImageDesc own = {};
+      own.type = ImageType::Tex2D;
+      own.width = desc.width;
+      own.height = desc.height;
+      own.depth = 1;
+      own.mipLevels = 1;
+      own.arraySize = 1;
+      own.format = desc.format;
+      own.sampleCount = 1;
+      own.bindFlags = BindFlags::RenderTarget | BindFlags::ShaderResource;
+      auto created = m_device->createImage(own);
+      if (!created)
+        return;
+      work[found] = static_cast<D3D12BackendImage*>(created.get());
+      m_rescaleImages.push_back(std::move(created));
+    }
+    const bool paused = pausePredication();
+    copyImage(work[0], ImageSubresource{}, image, ImageSubresource{});
+    ensureDescriptorHeapSpace();
+    uint32_t bits;
+    std::memcpy(&bits, &factor, sizeof(bits));
+    D3D12BackendImage* target = direct ? image : work[1];
+    drawScalePass(pso, target, view, work[0], view, &bits);
+    transitionResource(target, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    restoreAfterInternalPass();
+    if (!direct)
+      copyImage(image, ImageSubresource{}, target, ImageSubresource{});
+    m_copyOpsSinceFlush++;
+    resumePredication(paused);
+  }
+
+  void D3D12BackendContext::fillFromScaled(IBackendImage* dst, IBackendImage* src, float scale) {
+    if (!dst || !src)
+      return;
+    const ImageDesc& to = dst->getDesc();
+    const ImageDesc& from = src->getDesc();
+    if (to.width != from.width || to.height != from.height || typedUnorm(to.format) != typedUnorm(from.format))
+      return;
+    copyImage(dst, ImageSubresource{}, src, ImageSubresource{});
+    rescaleContents(dst, scale, true);
   }
 
   bool D3D12BackendContext::ensureUpscaleTextures(uint32_t width, uint32_t height) {
@@ -1802,6 +1906,7 @@ namespace dxup::d3d12 {
 
   bool D3D12BackendContext::runUpscaler(const UpscaleRequest& request) {
     ContextLock ctxLock(*this);
+    m_upscalerPrepared = false;
     if (m_deviceRemoved || request.kind == upscale::Kind::Off || !m_upscalerFactory)
       return false;
     if (!request.color || !request.depth || !request.velocity || !request.output)
@@ -1857,7 +1962,11 @@ namespace dxup::d3d12 {
 
     // One upscaler for the kind and sizes; another one when they change.
     const uint32_t sizes[4] = { colorDesc.width, colorDesc.height, outputDesc.width, outputDesc.height };
-    const uint32_t settings = (request.hdr ? 1u : 0u) | (request.depthInverted ? 2u : 0u) | (request.depthInfinite ? 4u : 0u);
+    // (DLSS and XeSS take sizes near the ratio they are made for only.)
+    const bool hinted = request.renderHint > 0.0f && request.renderHint < 1.0f
+      && (request.kind == upscale::Kind::Dlss || request.kind == upscale::Kind::Xess);
+    const uint32_t settings = (request.hdr ? 1u : 0u) | (request.depthInverted ? 2u : 0u) | (request.depthInfinite ? 4u : 0u)
+      | (hinted ? uint32_t(request.renderHint * 1000.0f + 0.5f) << 8 : 0u);
     const bool sameSetup = m_upscalerKind == request.kind && std::equal(sizes, sizes + 4, m_upscalerSize)
       && m_upscalerSettings == settings;
     auto pendingDone = [&]() {
@@ -1905,8 +2014,8 @@ namespace dxup::d3d12 {
       upscale::CreateInfo info;
       info.kind = request.kind;
       info.device = m_device->getDevice();
-      info.maxRenderWidth = colorDesc.width;
-      info.maxRenderHeight = colorDesc.height;
+      info.maxRenderWidth = hinted ? dxbc::scaledExtent(colorDesc.width, request.renderHint) : colorDesc.width;
+      info.maxRenderHeight = hinted ? dxbc::scaledExtent(colorDesc.height, request.renderHint) : colorDesc.height;
       info.outputWidth = outputDesc.width;
       info.outputHeight = outputDesc.height;
       info.settings.hdr = request.hdr;
@@ -1939,6 +2048,11 @@ namespace dxup::d3d12 {
       return false;
     if (request.prepareOnly)
       return true;
+    if (hinted && !request.directViewSize) {
+      m_upscaledWhole = renderWidth == colorDesc.width && renderHeight == colorDesc.height;
+      m_upscalerPrepared = true;
+      return false;
+    }
     if (!createUpscaleMotionPass())
       return false;
 
@@ -2020,6 +2134,11 @@ namespace dxup::d3d12 {
     constants.invViewSize[1] = 1.0f / float(renderHeight);
     if (request.velocityMode == 1)
       velocityCandidateScale(request.velocityCandidate, float(renderWidth), float(renderHeight), constants.velocityScale);
+    if (request.velocityMode == 1 && (request.velocityCandidate >> 1) >= 2) {
+      constants.velocityScale[0] *= request.pixelVelocityScale;
+      constants.velocityScale[1] *= request.pixelVelocityScale;
+    }
+    m_upscaledWhole = request.directViewSize || (renderWidth == colorDesc.width && renderHeight == colorDesc.height);
     constants.velocityMode = float(request.velocityMode);
     m_cmdList->SetComputeRootSignature(m_upscaleMotionRootSignature.Get());
     m_cmdList->SetPipelineState(m_upscaleMotionPso.Get());
@@ -2170,6 +2289,12 @@ namespace dxup::d3d12 {
       data.depthInfinite = request.depthInfinite;
       data.hdr = request.hdr;
       data.reset = frame.reset;
+      // (The motion pass's own matrix; velocity textures read everywhere come
+      // without one.)
+      if (request.velocityMode != 1) {
+        data.clipKnown = true;
+        std::memcpy(data.clipToPrevClip, constants.rows, sizeof(data.clipToPrevClip));
+      }
       m_frameGeneration->prepare(m_device->getDevice(), m_cmdList.raw(), data);
     }
 

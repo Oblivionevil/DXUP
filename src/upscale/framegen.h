@@ -5,6 +5,8 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include "../d3d12/d3d12_reflex.h"
+
 #include <memory>
 #include <string>
 
@@ -46,6 +48,10 @@ namespace dxup::framegen {
     bool  depthInfinite = true;
     bool  hdr   = false;
     bool  reset = false;
+    // Clip space of this frame to that of the one before (row vectors times
+    // rows), without jitter (clipKnown).
+    bool  clipKnown = false;
+    float clipToPrevClip[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
   };
 
   class FrameGeneration {
@@ -66,6 +72,15 @@ namespace dxup::framegen {
     // enabled: frames are generated (DXUP's in-game menu turns it off and
     // on again).
     virtual void beforePresent(bool enabled = true) = 0;
+    // Right after it.
+    virtual void afterPresent() { }
+    // Before the swap chain's buffers or full screen state change.
+    virtual void beforeResize() { }
+    // What holds the application's frames back with it (DLSS needs NVIDIA
+    // Reflex); null: as without.
+    virtual std::shared_ptr<d3d12::Reflex> reflex() { return nullptr; }
+    // Whether DXUP may wait on the swap chain's frame latency object.
+    virtual bool ownsLatencyWaitable() const { return false; }
     // Frames generated so far (the log, tests).
     virtual uint64_t generatedFrames() const = 0;
     // Before the swap chain goes: generated frames in flight finish and the
@@ -89,6 +104,14 @@ namespace dxup::framegen {
   std::shared_ptr<FrameGeneration> createSwapChain(const std::wstring& runtimeDir, IDXGIFactory* factory,
     ID3D12CommandQueue* queue, HWND window, DXGI_SWAP_CHAIN_DESC1* desc,
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, IDXGISwapChain1** swapChain, std::string& error);
+
+  // The same through NVIDIA's Streamline (dxgi.frameGeneration = dlss), from
+  // sl.interposer.dll, its plugins and nvngx_dlssg.dll in runtimeDir. frames:
+  // shown for each one drawn (2-6, 0 as many as the display takes). The swap
+  // chain's desc loses its frame latency object.
+  std::shared_ptr<FrameGeneration> createDlssSwapChain(const std::wstring& runtimeDir, IDXGIFactory* factory,
+    ID3D12CommandQueue* queue, HWND window, DXGI_SWAP_CHAIN_DESC1* desc,
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc, uint32_t frames, bool boost, IDXGISwapChain1** swapChain, std::string& error);
 
 }
 

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +20,10 @@ namespace Dxup.Shared
         public string Url;
         public long Size;
         public string Sha256;
+        // Within a zip archive at Url (the makers' releases come as one):
+        // where its compressed bytes lie. Only those are loaded.
+        public long ZipOffset;
+        public long ZipSize;
     }
 
     public sealed class RuntimeGroup
@@ -70,6 +76,37 @@ namespace Dxup.Shared
             Sha256 = "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
         };
 
+        // DLSS frame generation runs through NVIDIA's Streamline.
+        const string Streamline = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip";
+        static readonly RuntimeFile[] s_streamline =
+        {
+            new RuntimeFile
+            {
+                Name = "sl.interposer.dll", Url = Streamline, Size = 652928, ZipOffset = 60146399, ZipSize = 284521,
+                Sha256 = "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf",
+            },
+            new RuntimeFile
+            {
+                Name = "sl.common.dll", Url = Streamline, Size = 843904, ZipOffset = 58724780, ZipSize = 390611,
+                Sha256 = "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75",
+            },
+            new RuntimeFile
+            {
+                Name = "sl.dlss_g.dll", Url = Streamline, Size = 637056, ZipOffset = 59659917, ZipSize = 291415,
+                Sha256 = "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f",
+            },
+            new RuntimeFile
+            {
+                Name = "sl.reflex.dll", Url = Streamline, Size = 388736, ZipOffset = 61287639, ZipSize = 180986,
+                Sha256 = "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122",
+            },
+            new RuntimeFile
+            {
+                Name = "sl.pcl.dll", Url = Streamline, Size = 360064, ZipOffset = 61120315, ZipSize = 167273,
+                Sha256 = "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770",
+            },
+        };
+
         public static readonly RuntimeGroup[] Groups =
         {
             new RuntimeGroup
@@ -85,7 +122,7 @@ namespace Dxup.Shared
             new RuntimeGroup
             {
                 Id = "dlss", Title = "NVIDIA DLSS", License = "https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt",
-                Files = new[] { s_dlss, s_dlssFrameGeneration },
+                Files = new[] { s_dlss, s_dlssFrameGeneration }.Concat(s_streamline).ToArray(),
             },
         };
 
@@ -121,7 +158,7 @@ namespace Dxup.Shared
                 return Group("xess");
             if (settings.FrameGeneration == "fsr" && !(Has(s_ffxLoader) && Has(s_ffxFrameGeneration)))
                 return Group("fsr");
-            if (settings.FrameGeneration == "dlss" && !Has(s_dlssFrameGeneration))
+            if (settings.FrameGeneration == "dlss" && !(Has(s_dlssFrameGeneration) && s_streamline.All(Has)))
                 return Group("dlss");
             return null;
         }
@@ -158,10 +195,17 @@ namespace Dxup.Shared
             string part = target + ".part";
             try
             {
-                using (var response = await client.GetAsync(file.Url, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false))
+                using (var request = new HttpRequestMessage(HttpMethod.Get, file.Url))
                 {
+                    if (file.ZipSize > 0)
+                        request.Headers.Range = new RangeHeaderValue(file.ZipOffset, file.ZipOffset + file.ZipSize - 1);
+                    using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false))
+                    {
                     response.EnsureSuccessStatusCode();
-                    using (var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    if (file.ZipSize > 0 && response.StatusCode != HttpStatusCode.PartialContent)
+                        throw new InvalidDataException(file.Name + ": the server sends whole archives only");
+                    using (var raw = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    using (var input = file.ZipSize > 0 ? new DeflateStream(raw, CompressionMode.Decompress) : raw)
                     using (var output = File.Create(part))
                     {
                         var buffer = new byte[1 << 17];
@@ -175,6 +219,7 @@ namespace Dxup.Shared
                                 break;
                             report(done);
                         }
+                    }
                     }
                 }
                 if (!IsFile(part, file))

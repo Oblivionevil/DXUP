@@ -72,6 +72,7 @@ dxgi.maxFrameRate = 225        # frames per second at most (a limit of DXUP's ow
 dxgi.frameLimiter = auto       # auto (default): latency, and smooth while the frames come unevenly; smooth: even frame times, a frame more latency; latency: least input lag
 dxgi.renderScale = 0.75        # render at this share of the resolution, scaled up by DXUP
 dxgi.sharpen = 0.5             # AMD FidelityFX RCAS sharpening of every frame (0-1, 0 off)
+dxgi.reflex = on               # NVIDIA Reflex holds the frames back instead of dxgi.lowLatency's pacing (default off; boost: and the GPU's clock up)
 dxgi.sdrGamma = 2.2            # with Windows HDR on, SDR games show with this gamma instead of the sRGB curve
 dxgi.hdr = true                # with Windows HDR on, SDR games show in HDR: brighter highlights
 dxgi.hdrPaperWhite = 200       # nits of their white (80-500; default auto: Windows' SDR brightness)
@@ -101,8 +102,8 @@ foreground: the arrow keys choose a line and change it, Enter acts, Esc
 closes, and the game does not see those keys while the menu is open. The
 upscaler and its sharpness, frame generation, RCAS sharpening, the frame rate
 limit, HDR and the frame rate display change at once (frame generation, RCAS
-and HDR when they were on at the start); render resolution and anisotropic filtering
-at the next start. "Save" keeps the values in %LOCALAPPDATA%\DXUP\games.user.cfg,
+and HDR when they were on at the start), the render resolution too (Direct3D 7-9: at
+the next start); anisotropic filtering at the next start. "Save" keeps the values in %LOCALAPPDATA%\DXUP\games.user.cfg,
 which DXUP reads after games.cfg and the DXUP Manager takes over into it.
 
 With `dxgi.hdr = true` and HDR on in Windows, DXUP shows games made for SDR
@@ -201,16 +202,17 @@ deferred contexts' command lists (games that draw with several threads) work
 the same way: DXUP looks at a list's draws when the list runs and jitters and
 records them at their place in it.
 
-With DXUP's own TAA, `d3d11.upscalerQuality = quality|balanced|
-performance|ultra` makes the game render smaller (FidelityFX's size for the
-mode, or OptiScaler's ratio) and the upscaler scales the whole frame up at
-Present; the interface stays out of the upscaler and is laid on top. Only for
-games that render at their swap chain's size. A game that sizes its rendering itself (it draws its frame
-with a viewport larger than the smaller back buffer; remembered in
-`dxup_upscaler.txt`) keeps its buffers' size: DXUP then draws the scene smaller inside its own targets (viewports and
-scissors scaled), the upscaler writes the whole picture and the depth is
-scaled up for the passes after it - unless a pass reads the scene before the
-upscaler (deferred renderers), where it stays at full size.
+`d3d11.upscalerQuality = quality|balanced|performance|ultra` draws the scene
+smaller (1.5, 1.7, 2 or 3 times per side), and the upscaler makes the whole
+picture of it: with DXUP's own TAA as with the game's, which it replaces. The
+game does not notice. DXUP draws the scene into the top left part of the
+game's own render targets - it starts from the scene's depth buffer and
+spreads to what is made of it - and rewrites the shaders that read or write
+such textures, by pixel, filtered or in compute shaders, so that they find the
+contents there. Shadow maps, look-up tables and the interface keep their size.
+What DXUP cannot rewrite gets the texture scaled to its whole size first.
+Games that draw their scene through command lists or with MSAA stay at their
+size. In DXUP's in-game menu the render resolution changes at once.
 
 ### ReShade
 

@@ -3612,6 +3612,7 @@ namespace dxup::legacy {
         if (m_saveFrames)
           saveFrames();
         directContext->noteFramePresented();
+        context->noteFrameEnd();
         // The worker copies, submits and presents the frame while the
         // application goes on with the next; dxup_sync_present.txt (for
         // comparison): the worker only records, the application presents.
@@ -3707,7 +3708,12 @@ namespace dxup::legacy {
         limitPresent();
         applyColorSpace();
         const int64_t start = hitchTraceEnabled() ? hitchTimestamp() : 0;
+        d3d12::Reflex* reflex = m_device->backend()->reflex();
+        if (reflex)
+          reflex->beginPresent();
         const HRESULT hr = m_real->Present(syncInterval, flags);
+        if (reflex)
+          reflex->endPresent();
         if (FAILED(hr))
           logMessage(LogLevel::Error, "d3d9.backend = d3d12: Present failed: hr=0x%08x", unsigned(hr));
         if (start)
@@ -4105,6 +4111,15 @@ namespace dxup::legacy {
       static bool logged = false;
       if (!logged)
         logMessage(LogLevel::Warn, "dxgi.frameGeneration: Direct3D 7-9 through d3d11.dll (frame generation is not on the direct way)");
+      logged = true;
+      backend = LegacyBackend::D3D11;
+    }
+    // The scene drawn smaller inside the game's targets (d3d11.upscalerQuality)
+    // is the Direct3D 11 layer's work too.
+    if (backend == LegacyBackend::D3D12 && UserOverrides::get().upscaler && UserOverrides::get().upscalerQuality) {
+      static bool logged = false;
+      if (!logged)
+        logMessage(LogLevel::Warn, "d3d11.upscalerQuality: Direct3D 7-9 through d3d11.dll (the scene is scaled there)");
       logged = true;
       backend = LegacyBackend::D3D11;
     }

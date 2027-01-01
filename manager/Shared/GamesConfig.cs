@@ -23,7 +23,7 @@ namespace Dxup.Shared
         // How MaxFrameRate holds back: auto (least input lag, even frame times while the game's frames come
         // unevenly), latency (the next frame waits), smooth (the real Present waits).
         public string FrameLimiter = "auto";
-        public string Reflex = "on";     // dxgi.reflex: NVIDIA Reflex off, on, boost
+        public string Reflex = "off";    // dxgi.reflex: NVIDIA Reflex off, on, boost
         public bool AsyncShaders;        // pipelines compile in the background
         public bool ShaderPrecompile = true; // pipelines of earlier runs compile at load
         public string Upscaler = "off";  // off, dlss, fsr, xess, dxup (DXUP's own): in place of the game's TAA
@@ -119,7 +119,7 @@ namespace Dxup.Shared
                     return true;
                 case "dxgi.reflex":
                     string reflex = value.Trim().ToLowerInvariant();
-                    Reflex = reflex == "boost" ? "boost" : ParseBool(value) == false ? "off" : "on";
+                    Reflex = reflex == "boost" ? "boost" : ParseBool(value) == true ? "on" : "off";
                     return true;
                 case "d3d11.asyncshaders": AsyncShaders = ParseBool(value) ?? false; return true;
                 case "d3d11.shaderprecompile": ShaderPrecompile = ParseBool(value) ?? true; return true;
@@ -239,7 +239,7 @@ namespace Dxup.Shared
             if (!LowLatency) yield return Entry("dxgi.lowLatency", "false");
             if (MaxFrameRate.HasValue) yield return Entry("dxgi.maxFrameRate", MaxFrameRate.Value.ToString("0.#####", CultureInfo.InvariantCulture));
             if (FrameLimiter != "auto") yield return Entry("dxgi.frameLimiter", FrameLimiter);
-            if (Reflex != "on") yield return Entry("dxgi.reflex", Reflex);
+            if (Reflex != "off") yield return Entry("dxgi.reflex", Reflex);
             if (AsyncShaders) yield return Entry("d3d11.asyncShaders", "true");
             if (!ShaderPrecompile) yield return Entry("d3d11.shaderPrecompile", "false");
             if (Upscaler != "off") yield return Entry("d3d11.upscaler", Upscaler);
@@ -373,7 +373,7 @@ namespace Dxup.Shared
             Entry("d3d11.samplerAnisotropy", "-1"), Entry("d3d11.samplerLodBias", "0"), Entry("d3d11.msaaSamples", "0"),
             Entry("d3d11.msaaForce", "false"), Entry("d3d11.msaaScope", "geometry"), Entry("d3d11.sgssaa", "off"),
             Entry("dxgi.syncInterval", "-1"), Entry("dxgi.maxFrameLatency", "-1"), Entry("dxgi.lowLatency", "true"),
-            Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "auto"), Entry("dxgi.reflex", "on"), Entry("d3d11.asyncShaders", "false"),
+            Entry("dxgi.maxFrameRate", "0"), Entry("dxgi.frameLimiter", "auto"), Entry("dxgi.reflex", "off"), Entry("d3d11.asyncShaders", "false"),
             Entry("d3d11.shaderPrecompile", "true"), Entry("d3d11.upscaler", "off"), Entry("d3d11.upscalerAuto", "true"),
             Entry("d3d11.upscalerInject", "false"), Entry("dxgi.frameGeneration", "off"), Entry("dxgi.frameGenerationFrames", "2"), Entry("d3d11.upscalerQuality", "native"), Entry("dxgi.upscale", "off"), Entry("dxgi.renderScale", "1"),
             Entry("dxgi.sdrGamma", "srgb"), Entry("dxgi.hdr", "false"), Entry("dxgi.hdrPaperWhite", "auto"), Entry("dxgi.hdrPeak", "auto"),

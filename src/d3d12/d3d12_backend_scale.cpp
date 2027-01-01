@@ -59,6 +59,16 @@ namespace dxup::d3d12 {
     // second pass; MIT license) as in d3d12_rcas_shader.h.
     const char* const kSharpenShader = kRcasShader;
 
+    // rescaleContents: the texel nearest to the pixel's place times factor.
+    const char kRescaleShader[] =
+      "Texture2D<float4> src : register(t0);\n"
+      "cbuffer Constants : register(b0) { float factor; };\n"
+      "float4 main(float4 pos : SV_Position) : SV_Target { return src.Load(int3(int2(floor(pos.xy * factor)), 0)); }\n";
+    const char kRescaleIntegerShader[] =
+      "Texture2D<uint4> src : register(t0);\n"
+      "cbuffer Constants : register(b0) { float factor; };\n"
+      "uint4 main(float4 pos : SV_Position) : SV_Target { return src.Load(int3(int2(floor(pos.xy * factor)), 0)); }\n";
+
     DXGI_FORMAT unormOf(DXGI_FORMAT format) {
       switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -82,9 +92,10 @@ namespace dxup::d3d12 {
     auto it = m_scalePsoCache.find(key);
     if (it != m_scalePsoCache.end())
       return it->second.Get();
-    ComPtr<ID3DBlob>& blob = m_scalePassPs[pass < 3 ? pass : 0];
+    ComPtr<ID3DBlob>& blob = m_scalePassPs[pass < 5 ? pass : 0];
     if (!blob) {
-      const char* source = pass == 2 ? kOutputShader : pass ? kSharpenShader : kScaleShader;
+      const char* const kSources[5] = { kScaleShader, kSharpenShader, kOutputShader, kRescaleShader, kRescaleIntegerShader };
+      const char* source = kSources[pass < 5 ? pass : 0];
       ComPtr<ID3DBlob> errors;
       const HRESULT hr = D3DCompile(source, strlen(source), "scale_pass_ps", nullptr, nullptr, "main", "ps_5_0",
         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob.ReleaseAndGetAddressOf(), errors.ReleaseAndGetAddressOf());

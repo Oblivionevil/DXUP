@@ -19,6 +19,9 @@ option('enable_ddraw', type : 'boolean', value : true,
 option('dlss_sdk', type : 'string', value : '',
   description : 'NVIDIA DLSS SDK folder (include/, lib/nvsdk_ngx_s.lib)')
 
+option('streamline_sdk', type : 'string', value : '',
+  description : 'NVIDIA Streamline 2 SDK folder (include/sl.h), for DLSS frame generation')
+
 option('ffx_sdk', type : 'string', value : '',
   description : 'AMD FidelityFX SDK Kits/FidelityFX folder (api/include, upscalers/include)')
 

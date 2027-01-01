@@ -41,12 +41,11 @@ namespace dxup {
   //   d3d11.upscalerAuto = false     diagnostics: no search for the game's
   //                                  TAA pass and no injected TAA (only
   //                                  passes DXUP knows; default true)
-  //   d3d11.upscalerQuality = quality  with upscalerInject: the game renders
-  //                                  smaller (quality 1.5x, balanced 1.7x,
-  //                                  performance 2x, ultra 3x per side, as
-  //                                  FidelityFX - or OptiScaler - answers)
-  //                                  and the upscaler scales the whole frame
-  //                                  up at Present; native (default): at the
+  //   d3d11.upscalerQuality = quality  the scene is drawn smaller (quality
+  //                                  1.5x, balanced 1.7x, performance 2x,
+  //                                  ultra 3x per side) inside the game's own
+  //                                  targets, and the upscaler writes the
+  //                                  whole picture; native (default): the
   //                                  game's own size, anti-aliasing only
   //   d3d11.upscalerInject = true    DXUP's own TAA from the start (without
   //                                  waiting 600 frames for a TAA pass of the
@@ -58,6 +57,12 @@ namespace dxup {
   //                                  and AMD's RCAS sharpening) instead of by
   //                                  the system's bilinear stretch
   //   dxgi.upscaleSharpness = 0.2    its sharpening (0 turns it off)
+  //   dxgi.frameGeneration = dlss    NVIDIA DLSS frame generation (GeForce RTX
+  //                                  40 and newer, 64 bit, Windows' hardware-
+  //                                  accelerated GPU scheduling on)
+  //   dxgi.frameGenerationFrames = 2 with dlss: frames shown for each one the
+  //                                  game draws (2-6, RTX 50: more than 2;
+  //                                  auto: as many as the display takes)
   //   dxgi.frameGeneration = fsr     AMD FSR frame generation (FidelityFX
   //                                  API): a frame generated between every
   //                                  two, from the inputs DXUP gives the
@@ -80,6 +85,10 @@ namespace dxup {
   //                                  the sRGB curve Windows assumes (darker
   //                                  shadows, as on an SDR monitor); "srgb"
   //                                  (default) leaves it to Windows
+  //   dxgi.reflex = on               NVIDIA Reflex on GeForce GPUs in place of
+  //                                  dxgi.lowLatency's wait (default off: as good
+  //                                  in DXUP's measurements; boost also keeps the
+  //                                  GPU's clock up)
   //   dxgi.hdr = true                with Windows HDR on, SDR games show in HDR:
   //                                  highlights brighter than the rest of the
   //                                  picture, which stays as it is (HDR10 output;
@@ -198,6 +207,9 @@ namespace dxup {
   // Where dxgi.maxFrameRate holds frames back.
   enum class FrameLimiterMode : uint8_t { Smooth, Latency, Auto };
 
+  // dxgi.reflex: NVIDIA Reflex on the start of the application's frames.
+  enum class ReflexMode : uint8_t { Off, On, Boost };
+
   // Pixel shaders that run per sample on multisampled targets.
   enum class SgssaaMode : uint8_t { Off, Full, Alpha };
 
@@ -234,7 +246,8 @@ namespace dxup {
     bool     upscalerInject   = false;
     // d3d11.upscalerQuality: 0 native (anti-aliasing at the game's size), 1-4
     // FidelityFX's quality, balanced, performance, ultra performance: the
-    // game renders smaller and the upscaler scales up at Present.
+    // scene is drawn smaller (d3d11_scene_scale.h; with the old key
+    // d3d11.upscalerInject the swap chain's buffers, scaled up at Present).
     uint32_t upscalerQuality  = 0;
     // The profiles DXUP brings (Kena); false lets upscalerAuto find the pass
     // there too (diagnostics: d3d11.upscalerBuiltin).
@@ -249,6 +262,11 @@ namespace dxup {
     // dxgi.frameGeneration = fsr: FidelityFX frame generation from the
     // upscaler's inputs (framegen.h).
     bool     frameGeneration  = false;
+    // = dlss: NVIDIA's DLSS frame generation (Streamline) instead, with this
+    // many frames shown for each one drawn (2-6; 0: as many as the display
+    // takes).
+    bool     frameGenerationDlss = false;
+    uint32_t frameGenerationFrames = 2;
     // dxgi.sdrGamma: the gamma an SDR game's picture is shown with while the
     // monitor runs in HDR (0: the sRGB curve, as Windows maps it).
     float    sdrGamma         = 0.0f;
@@ -321,6 +339,8 @@ namespace dxup {
     // DXUP swallows these keys while the game has the foreground.
     bool     disableWinKey    = false;
     bool     disableAltTab    = false;
+    // dxgi.reflex, with an NVIDIA GPU.
+    ReflexMode reflex        = ReflexMode::Off;
     // dxgi.hdr: SDR pictures as HDR10 while the monitor runs in HDR; its
     // white and peak in nits, 0 automatic.
     bool     hdr              = false;

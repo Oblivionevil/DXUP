@@ -1556,6 +1556,15 @@ namespace dxup {
     submitChunk();
   }
 
+  void CsThreadContext::noteFrameEnd() {
+    if (d3d12::Reflex* reflex = m_recording ? nullptr : this->reflex())
+      reflex->marker(d3d12::Reflex::Marker::SimulationEnd, m_presents + 1);
+  }
+
+  d3d12::Reflex* CsThreadContext::reflex() const {
+    return static_cast<d3d12::D3D12BackendDevice*>(m_device)->reflex();
+  }
+
   void CsThreadContext::endFrame() {
     const uint32_t slot = uint32_t(m_presents % kPresentHistory);
     emit([this, slot](CsWorkerState& s) {
@@ -1574,7 +1583,8 @@ namespace dxup {
         SetEvent(m_frameEvent);
     });
     submitChunk();
-    m_presents++;
+    if (!m_presents++)
+      static_cast<d3d12::D3D12BackendDevice*>(m_device)->startReflex();
   }
 
   void CsThreadContext::waitForQueue() {
@@ -1600,12 +1610,13 @@ namespace dxup {
 
   void CsThreadContext::waitForFrameLatency(uint32_t maxLatency) {
     LARGE_INTEGER entry = {};
-    if (m_latencyStats)
+    const bool paced = m_latencyStats || reflex();
+    if (paced)
       QueryPerformanceCounter(&entry);
     // The worker may still record the frame just presented, but not the
     // one before: the application runs at most a frame ahead of it.
     if (m_presents < 2) {
-      if (m_latencyStats)
+      if (paced)
         paceFrame(maxLatency, entry.QuadPart);
       return;
     }
@@ -1621,7 +1632,7 @@ namespace dxup {
       HitchScope hitch("app waitForFrameLatency");
       static_cast<d3d12::D3D12BackendContext*>(m_real.get())->waitForFenceValue(m_presentFences[frame % kPresentHistory]);
     }
-    if (m_latencyStats)
+    if (paced)
       paceFrame(maxLatency, entry.QuadPart);
   }
 
@@ -1663,11 +1674,25 @@ namespace dxup {
       m_pacedPresentDone = presented;
     }
     QueryPerformanceCounter(&now);
-    const double sleepMs = (std::max)(m_lowLatency && m_pacedGpuEnd
-      ? m_latencyPacer.sleepMs(double(now.QuadPart - m_pacedGpuEnd) * msPerTick) : 0.0, m_frameLimiter.waitMs(now.QuadPart));
-    if (sleepMs > 0.0) {
-      HitchScope hitch("app lowLatency sleep");
-      d3d12::paceSleep(m_pacingTimer, sleepMs, [](HANDLE timer, DWORD timeout) { waitTakingSentMessages(timer, timeout); });
+    double sleepMs = 0.0;
+    d3d12::Reflex* const reflex = this->reflex();
+    if (reflex) {
+      // NVIDIA's driver holds the frame back, for the frame rate limit too.
+      HitchScope hitch("app reflex sleep");
+      const int64_t before = now.QuadPart;
+      const uint64_t frame = m_presents + 1;
+      reflex->sleep(d3d12::latencyFrameRate(), frame);
+      QueryPerformanceCounter(&now);
+      sleepMs = double(now.QuadPart - before) * msPerTick;
+      reflex->marker(d3d12::Reflex::Marker::SimulationStart, frame);
+      emit([reflex, frame](CsWorkerState&) { reflex->beginSubmit(frame); });
+    } else {
+      sleepMs = (std::max)(m_lowLatency && m_pacedGpuEnd
+        ? m_latencyPacer.sleepMs(double(now.QuadPart - m_pacedGpuEnd) * msPerTick) : 0.0, m_frameLimiter.waitMs(now.QuadPart));
+      if (sleepMs > 0.0) {
+        HitchScope hitch("app lowLatency sleep");
+        d3d12::paceSleep(m_pacingTimer, sleepMs, [](HANDLE timer, DWORD timeout) { waitTakingSentMessages(timer, timeout); });
+      }
     }
     m_pacingSleptMs += sleepMs;
     if (++m_pacingFrames == 1000) {
@@ -1696,7 +1721,7 @@ namespace dxup {
       static const bool asked = dxupSiblingExists("dxup_latency_stats.txt");
       logMessage(asked ? LogLevel::Warn : LogLevel::Info, "frame latency: frame start to GPU done %.2f ms (p95 %.2f), to Present and GPU done %.2f ms (p95 %.2f), Present every %.2f ms (p99 %.2f, mean %.2f) over %zu frames; "
         "low latency %s: held back %.3f ms a frame, margin %.2f ms, %llu frames late so far",
-        median, p95, presentMedian, presentP95, intervalMedian, intervalP99, intervalMean, m_frameLatencies.size(), m_lowLatency ? "on" : "off", m_pacingSleptMs / m_pacingFrames,
+        median, p95, presentMedian, presentP95, intervalMedian, intervalP99, intervalMean, m_frameLatencies.size(), reflex ? "by NVIDIA Reflex" : m_lowLatency ? "on" : "off", m_pacingSleptMs / m_pacingFrames,
         m_latencyPacer.marginMs(), static_cast<unsigned long long>(m_latencyPacer.lateFrames()));
       m_frameLatencies.clear();
       m_presentLatencies.clear();

@@ -25,8 +25,16 @@ namespace Dxup.Tests
         // restart: recorded instead, as that writes the registry.
         static readonly List<string> s_restartDeletes = new List<string>();
 
-        static int Main()
+        static int Main(string[] args)
         {
+            // By hand: "--load dlss FOLDER" loads a maker's files for real.
+            if (args.Length == 3 && args[0] == "--load")
+            {
+                UpscalerFiles.Load(UpscalerFiles.Group(args[1]), args[2], null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                foreach (string file in Directory.GetFiles(args[2]))
+                    Console.WriteLine(new FileInfo(file).Length + " " + Path.GetFileName(file));
+                return UpscalerFiles.Installed(args[2], UpscalerFiles.Group(args[1])) ? 0 : 1;
+            }
             GameDeployer.DeleteAtRestart = path => s_restartDeletes.Add(path);
             GamesConfigRoundTrip();
             GamesConfigKeepsOtherLines();
@@ -142,7 +150,7 @@ namespace Dxup.Tests
             Check(more.Reflex == "boost" && more.Hdr && more.HdrPaperWhite == 250 && more.HdrPeak == 1000 && more.StartGuardOff
                && text.Contains("dxgi.reflex = boost") && text.Contains("dxgi.hdr = true") && text.Contains("dxgi.startGuard = false"),
                 "games.cfg keeps Reflex, HDR and the start guard");
-            var odd = GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.hdrPeak = 99999\ndxgi.hdrPaperWhite = auto\ndxgi.frameGenerationFrames = 9\ndxgi.frameLimiter = x\ndxgi.reflex = off\n")[0].Settings;
+            var odd = GamesConfig.Parse("[game]\ndir = C:\\X\ndxgi.hdrPeak = 99999\ndxgi.hdrPaperWhite = auto\ndxgi.frameGenerationFrames = 9\ndxgi.frameLimiter = x\ndxgi.reflex = x\n")[0].Settings;
             Check(odd.HdrPeak == 10000 && odd.HdrPaperWhite == null && odd.FrameGenerationFrames == "2" && odd.FrameLimiter == "auto" && odd.Reflex == "off",
                 "values beyond DXUP's limits read as DXUP reads them");
             Check(more.UpscalerQuality == "performance" && text.Contains("d3d11.upscalerQuality = performance"), "games.cfg keeps the upscaler's render size");

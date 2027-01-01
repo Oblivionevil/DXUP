@@ -947,7 +947,7 @@ namespace Dxup.Manager
             settings.Upscaler = Value<string>(UpscalerBox) ?? "off";
             settings.FrameGeneration = Value<string>(FrameGenBox) ?? "off";
             settings.FrameGenerationFrames = Value<string>(FrameGenFramesBox) ?? "2";
-            settings.Reflex = Value<string>(ReflexBox) ?? "on";
+            settings.Reflex = Value<string>(ReflexBox) ?? "off";
             settings.Hdr = HdrBox.IsChecked == true;
             settings.HdrPaperWhite = IntValue(HdrPaperWhiteBox);
             settings.HdrPeak = IntValue(HdrPeakBox);

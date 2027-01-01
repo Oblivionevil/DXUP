@@ -819,7 +819,7 @@ namespace dxup {
   // that share of the size asked for (0: the window's). Else, in a window
   // with stretched buffers smaller than its client area in both directions,
   // the real buffers get the client area. Otherwise false, all unchanged.
-  inline std::wstring frameGenerationRuntimeDir();
+  inline std::wstring frameGenerationRuntimeDir(bool dlss = false);
 
   // d3d11.upscalerQuality (with DXUP's own TAA): the size the application
   // renders at for a real size, from FidelityFX (OptiScaler's ratio when it
@@ -1030,10 +1030,20 @@ namespace dxup {
     // buffer then); the backend context hands it every upscaled frame.
     void setFrameGeneration(std::shared_ptr<framegen::FrameGeneration> frameGeneration) {
       m_frameGeneration = frameGeneration;
+      if (IBackendDevice* backend = m_d3d11Device ? m_d3d11Device->GetBackend() : nullptr) {
+        if (auto reflex = frameGeneration->reflex())
+          static_cast<d3d12::D3D12BackendDevice*>(backend)->setReflex(std::move(reflex));
+      }
       if (IBackendContext* ctx = backendContext())
         ctx->executeOnBackend([frameGeneration](IBackendContext* backend) {
           static_cast<d3d12::D3D12BackendContext*>(backend)->setFrameGeneration(frameGeneration);
         });
+    }
+
+    // (Every present before is done: the buffers' references were let go.)
+    void frameGenerationResizes() {
+      if (m_frameGeneration)
+        m_frameGeneration->beforeResize();
     }
 
     // See disableGhostingForFullscreenWindow: when the swap chain is made or
@@ -1287,6 +1297,7 @@ namespace dxup {
       waitForPresents();
       m_fullscreenKnown = false;
       ComPtr<IDXGIOutput> target = swapChainOutputFor(pTarget);
+      frameGenerationResizes();
       const HRESULT hr = m_realSwapChain->SetFullscreenState(Fullscreen, target.Get());
       if (SUCCEEDED(hr)) {
         renewRealBuffers();
@@ -1318,6 +1329,7 @@ namespace dxup {
         m_directBuffers.clear();
       }
       releaseBackBufferReferences();
+      frameGenerationResizes();
       const HRESULT hr = m_realSwapChain->ResizeBuffers(desc.BufferCount, desc.Width, desc.Height, desc.Format, desc.Flags);
       if (FAILED(hr))
         logMessage(LogLevel::Warn, "SetFullscreenState: renewing the buffers failed (hr=0x%08x)", static_cast<unsigned>(hr));
@@ -1424,6 +1436,7 @@ namespace dxup {
 
       const ApplicationBuffers previous = beginResize(NewFormat);
       chooseRealSize(Width, Height);
+      frameGenerationResizes();
       HRESULT hr = m_realSwapChain->ResizeBuffers(
         flipModelBufferCount(BufferCount), Width, Height, realBufferFormat(NewFormat), resizeFlags(SwapChainFlags));
       endResize(hr, previous, BufferCount, SwapChainFlags);
@@ -1555,6 +1568,7 @@ namespace dxup {
       ComPtr<IDXGISwapChain2> swapChain2;
       m_appFlags = flags;
       if ((flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+       || (m_frameGeneration && m_frameGeneration->ownsLatencyWaitable())
        || FAILED(m_realSwapChain->GetDesc1(&desc))
        || !(desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
        || FAILED(m_realSwapChain.As(&swapChain2)))
@@ -1663,6 +1677,9 @@ namespace dxup {
     HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
       if (m_latencyWaitable)
         return nullptr;
+      // (DLSS frame generation waits on the real one: one that never blocks.)
+      if (m_frameGeneration && m_frameGeneration->ownsLatencyWaitable())
+        return CreateEventW(nullptr, TRUE, TRUE, nullptr);
       ComPtr<IDXGISwapChain2> swapChain2;
       return SUCCEEDED(m_realSwapChain.As(&swapChain2)) ? swapChain2->GetFrameLatencyWaitableObject() : nullptr;
     }
@@ -1735,6 +1752,7 @@ namespace dxup {
           ppPresentQueue = presentQueues;
         }
       }
+      frameGenerationResizes();
       const HRESULT hr = m_realSwapChain->ResizeBuffers1(
         flipModelBufferCount(BufferCount),
         Width,
@@ -1823,6 +1841,7 @@ namespace dxup {
     uint32_t                     m_traceGoFrames = 0;
     bool                         m_headlessFullscreen = false;   // what SetFullscreenState asked for (headless)
     uint32_t                     m_headlessPresents = 0;
+    uint64_t                     m_headlessFrames = 0;
     bool                         m_traceGoDone = false;
     uint32_t                     m_windowSizePresents = 0;
     IBackendImage*               m_proxyBackendImage = nullptr;
@@ -1944,10 +1963,18 @@ namespace dxup {
         flags &= ~DXGI_PRESENT_ALLOW_TEARING;
       if (encodedBuffers())
         m_hdr.applyColorSpace(m_realSwapChain.Get(), m_frameEncoding);
+      IBackendDevice* backend = m_d3d11Device ? m_d3d11Device->GetBackend() : nullptr;
+      d3d12::Reflex* reflex = backend ? static_cast<d3d12::D3D12BackendDevice*>(backend)->reflex() : nullptr;
+      if (reflex)
+        reflex->beginPresent();
       DXGI_PRESENT_PARAMETERS whole = {};
       const HRESULT hr = present1
         ? m_realSwapChain->Present1(syncInterval, flags, &whole)
         : m_realSwapChain->Present(syncInterval, flags);
+      if (reflex)
+        reflex->endPresent();
+      if (m_frameGeneration)
+        m_frameGeneration->afterPresent();
       if (FAILED(hr))
         logMessage(LogLevel::Error, "DXGI Present FAILED: hr=0x%08x", static_cast<unsigned>(hr));
       if (hr != S_OK || fullscreen)
@@ -2127,6 +2154,8 @@ namespace dxup {
       }
       if (m_immediateContext && !(flags & DXGI_PRESENT_TEST))
         m_immediateContext->NoteFramePresented();
+      if (ctx && !(flags & DXGI_PRESENT_TEST))
+        ctx->noteFrameEnd();
       if (!(++m_windowSizePresents & 127))
         noteWindowSize();
       if ((m_windowSizePresents & 127) == 1)
@@ -2134,6 +2163,12 @@ namespace dxup {
       // Like a native driver thread, the worker copies, submits and
       // presents the frame while the application goes on with the next;
       // applyFrameLatency keeps it at most a frame ahead of the worker.
+      // Headless (tests): DLSS generates frames for the window in front only.
+      if (headless::enabled() && m_frameGeneration && m_frameGeneration->ownsLatencyWaitable()) {
+        HWND window = nullptr;
+        if (SUCCEEDED(m_realSwapChain->GetHwnd(&window)))
+          headless::answerForeground(window, ++m_headlessFrames);
+      }
       if (ctx && !(flags & DXGI_PRESENT_TEST) && presentOnWorker()) {
         // The worker may wait for the display (the application does not):
         // DO_NOT_WAIT there would drop the frame queued as presented.
@@ -2979,13 +3014,14 @@ namespace dxup {
   // The folder with FidelityFX's frame generation runtime: OptiScaler's
   // (its DLLs, which it hooks), DXUP's dxup_upscalers, the installation's
   // bin\upscalers, or the DLL's own folder.
-  inline std::wstring frameGenerationRuntimeDir() {
+  // For DLSS the folder with NVIDIA Streamline's DLLs, without OptiScaler's.
+  inline std::wstring frameGenerationRuntimeDir(bool dlss) {
     auto isFile = [](const std::wstring& path) {
       const DWORD attributes = GetFileAttributesW(path.c_str());
       return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
     };
-    const wchar_t* runtime = L"\\amd_fidelityfx_framegeneration_dx12.dll";
-    const std::wstring opti = optiScalerFfxFolder();
+    const wchar_t* runtime = dlss ? L"\\sl.interposer.dll" : L"\\amd_fidelityfx_framegeneration_dx12.dll";
+    const std::wstring opti = dlss ? std::wstring() : optiScalerFfxFolder();
     if (!opti.empty() && isFile(opti + runtime))
       return opti;
     std::wstring folder = dxupSiblingPathW(L"dxup_upscalers");
@@ -3027,20 +3063,27 @@ namespace dxup {
       DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen = {};
       if (fullscreenDesc)
         fullscreen = *fullscreenDesc;
-      const std::wstring dir = frameGenerationRuntimeDir();
+      const std::wstring dir = frameGenerationRuntimeDir(UserOverrides::get().frameGenerationDlss);
+      const UINT flags = desc->Flags;
       std::string error;
       // FidelityFX makes the plain swap chain through Windows' factory that
       // made the device (OptiScaler, when loaded, has hooked its methods; see
       // DXGIFactory::QueryInterface).
-      frameGeneration = framegen::createSwapChain(dir, backendFactory, queue, window, desc,
-        fullscreenDesc ? &fullscreen : nullptr, swapChain.ReleaseAndGetAddressOf(), error);
+      const UserOverrides& overrides = UserOverrides::get();
+      frameGeneration = overrides.frameGenerationDlss
+        ? framegen::createDlssSwapChain(dir, backendFactory, queue, window, desc, fullscreenDesc ? &fullscreen : nullptr,
+            overrides.frameGenerationFrames, overrides.reflex == ReflexMode::Boost, swapChain.ReleaseAndGetAddressOf(), error)
+        : framegen::createSwapChain(dir, backendFactory, queue, window, desc,
+            fullscreenDesc ? &fullscreen : nullptr, swapChain.ReleaseAndGetAddressOf(), error);
       liveNoteAvailable(kFrameGenerationBit, frameGeneration != nullptr, error.find("not found") != std::string::npos);
       if (frameGeneration) {
-        logMessage(LogLevel::Warn, "frame generation: FidelityFX swap chain %ux%u fmt %u from %ls%s", desc->Width, desc->Height,
-          static_cast<unsigned>(desc->Format), dir.c_str(), GetModuleHandleW(L"OptiScaler.dll") ? " (OptiScaler loaded)" : "");
+        logMessage(LogLevel::Warn, "frame generation: %s swap chain %ux%u fmt %u from %ls%s", overrides.frameGenerationDlss ? "DLSS" : "FidelityFX",
+          desc->Width, desc->Height, static_cast<unsigned>(desc->Format), dir.c_str(),
+          GetModuleHandleW(L"OptiScaler.dll") ? " (OptiScaler loaded)" : "");
         return S_OK;
       }
       swapChain.Reset();
+      desc->Flags = flags;
       logMessage(LogLevel::Warn, "frame generation: not available (%s), plain swap chain", error.c_str());
     }
     return backendFactory->CreateSwapChainForHwnd(queue, window, desc, fullscreenDesc, restrictToOutput,

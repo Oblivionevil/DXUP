@@ -9,6 +9,7 @@ d3d12_backend_src = files([
   'd3d12_initial_copy.cpp',
   'd3d12_submit_queue.cpp',
   'd3d12_pipeline_cache.cpp',
+  'd3d12_reflex.cpp',
 ])
 
 # Every draw runs through these: no stack cookies (they also keep functions

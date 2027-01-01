@@ -134,7 +134,7 @@
   <sys:String x:Key="OptiLogLevel">Log level</sys:String>
   <sys:String x:Key="FrameGen">Frame generation</sys:String>
   <sys:String x:Key="UpscalerQuality">Render resolution</sys:String>
-  <sys:String x:Key="UpscalerQualityHint">In games without their own TAA (DXUP's anti-aliasing): the game renders smaller and the upscaler scales the whole frame up at display (quality 1.5x, balanced 1.7x, performance 2x, ultra 3x per side; with OptiScaler its ratio applies). The interface is kept out of the upscaler and laid on top. Only for games that render at the swap chain's size; restart the game after a change.</sys:String>
+  <sys:String x:Key="UpscalerQualityHint">The scene is drawn smaller and the upscaler makes the whole picture of it (quality 1.5x, balanced 1.7x, performance 2x, ultra 3x per side). Also in games with TAA of their own, which the upscaler then replaces; the interface stays sharp. Changes at once in DXUP's in-game menu.</sys:String>
   <sys:String x:Key="OptQualityNative">Native (anti-aliasing only)</sys:String>
   <sys:String x:Key="OptQualityQuality">Quality</sys:String>
   <sys:String x:Key="OptQualityBalanced">Balanced</sys:String>
@@ -332,7 +332,7 @@ In PIX: "Select Target Process" › "Launch Win32" › paste it into "Path to ex
   <sys:String x:Key="FilesFailed">Loading failed: {0}</sys:String>
   <sys:String x:Key="FrameGenFrames">Frames shown per rendered frame</sys:String>
   <sys:String x:Key="OptReflexBoost">On + Boost</sys:String>
-  <sys:String x:Key="ReflexHint">NVIDIA graphics cards only: the driver decides when the game starts its next frame. Boost also keeps the card's clock up and uses more power.</sys:String>
+  <sys:String x:Key="ReflexHint">NVIDIA graphics cards only: the driver decides when the game starts its next frame, instead of DXUP's own pacing. As good in DXUP's measurements, so off. Boost also keeps the card's clock up and uses more power.</sys:String>
   <sys:String x:Key="Hdr">Show SDR games in HDR</sys:String>
   <sys:String x:Key="HdrPaperWhite">White</sys:String>
   <sys:String x:Key="HdrPeak">Brightest spots</sys:String>

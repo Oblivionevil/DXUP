@@ -103,6 +103,9 @@ namespace dxup::d3d12 {
     // scaling: the scene drawn into the top left of its targets).
     bool                directViewSize = false;
     float               viewSizeValue[2] = {};
+    // The share of each side DXUP means to draw the scene at (0: all of it):
+    // upscalers whose models are for one ratio are made for it at once.
+    float               renderHint = 0.0f;
     // runInjectedUpscaler, scaled scene: this depth (the game's) is scaled up
     // to its whole size afterwards, for the passes after the upscaler.
     D3D12BackendImage*  scaleDepth = nullptr;
@@ -115,6 +118,8 @@ namespace dxup::d3d12 {
     // velocityCandidate (velocityCandidateScale) is the motion everywhere.
     uint32_t            velocityMode = 0;
     uint32_t            velocityCandidate = 0;
+    // The game's pixels in the ones drawn (its velocities may be in pixels).
+    float               pixelVelocityScale = 1.0f;
     // Values instead of constant buffer reads (DXUP's own jitter and the
     // camera motion it worked out; velocityMode 2: camera motion only).
     bool                directJitter = false;
@@ -441,6 +446,17 @@ namespace dxup::d3d12 {
     // A screenshot of image (a swap chain buffer) into path: read back now
     // (waits for the GPU once), written as a PNG on a thread of its own
     // (d3d12_backend_screenshot.cpp).
+    // d3d11.upscalerQuality inside the application's targets: what fills the
+    // top left `scale` of the texture's sides brought to the whole (up), or the
+    // whole into that part.
+    void rescaleContents(IBackendImage* image, float scale, bool up);
+    // The same from another texture of the size (where the upscaler could not run).
+    void fillFromScaled(IBackendImage* dst, IBackendImage* src, float scale);
+    // The last upscaler ran on all of its color input, or on the part DXUP
+    // had the scene drawn into.
+    bool upscaledWhole() const { return m_upscaledWhole; }
+    // It did not run, but waits for the scene drawn smaller (renderHint).
+    bool upscalerPrepared() const { return m_upscalerPrepared; }
     // floatEncoded: a float picture holds sRGB values, not linear light.
     bool saveScreenshot(IBackendImage* image, std::wstring path, bool floatEncoded = false);
     // The scene color before its first transparent draw (the opaque part):
@@ -1581,6 +1597,10 @@ namespace dxup::d3d12 {
     D3D12BackendImage*          m_frameGenHudless = nullptr;
     // The same as the swap chain's buffer has it (dxgi.sdrGamma, dxgi.hdr).
     Rc<IBackendImage>           m_hudlessEncoded[2];
+    // rescaleContents' images: two of each size and format.
+    std::vector<Rc<IBackendImage>> m_rescaleImages;
+    bool                        m_upscaledWhole = false;
+    bool                        m_upscalerPrepared = false;
     uint32_t                    m_hudlessEncodedIndex = 0;
     ComPtr<ID3D12RootSignature> m_hudComposeRootSignature;
     ComPtr<ID3D12PipelineState> m_hudComposePso;
@@ -1680,7 +1700,7 @@ namespace dxup::d3d12 {
     // scaleImage: pass 0 scales, pass 1 sharpens (RCAS, also sharpenImage);
     // convertImage: pass 2
     // (d3d12_backend_scale.cpp).
-    ComPtr<ID3DBlob> m_scalePassPs[3];
+    ComPtr<ID3DBlob> m_scalePassPs[5];
     std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> m_scalePsoCache;
     Rc<IBackendImage> m_scaleIntermediate;
     ID3D12PipelineState* getOrCreateScalePso(uint32_t pass, DXGI_FORMAT format);

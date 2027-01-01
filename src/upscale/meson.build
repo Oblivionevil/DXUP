@@ -65,8 +65,14 @@ if host_machine.cpu_family() == 'x86_64' and get_option('ffx_sdk') != ''
                                       get_option('ffx_sdk') / 'framegeneration' / 'include')
 endif
 
+# DLSS frame generation: NVIDIA Streamline's headers only, too.
+if host_machine.cpu_family() == 'x86_64' and get_option('streamline_sdk') != ''
+  framegen_args += ['-DDXUP_HAVE_STREAMLINE']
+  framegen_inc += include_directories(get_option('streamline_sdk') / 'include')
+endif
+
 framegen_lib = static_library('dxup_framegen',
-  files(['framegen_fsr.cpp']),
+  files(['framegen_dlss.cpp', 'framegen_fsr.cpp']),
   cpp_args            : framegen_args,
   dependencies        : [util_dep],
   include_directories : framegen_inc + [include_directories('..')],

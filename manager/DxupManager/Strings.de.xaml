@@ -134,7 +134,7 @@
   <sys:String x:Key="OptiLogLevel">Log-Stufe</sys:String>
   <sys:String x:Key="FrameGen">Frame Generation</sys:String>
   <sys:String x:Key="UpscalerQuality">Render-Auflösung</sys:String>
-  <sys:String x:Key="UpscalerQualityHint">In Spielen ohne eigenes TAA (DXUPs Kantenglättung): Das Spiel rendert kleiner und der Upscaler rechnet das ganze Bild beim Anzeigen hoch (Qualität 1,5×, Ausgewogen 1,7×, Leistung 2×, Ultra 3× pro Seite; mit OptiScaler gilt dessen Verhältnis). Das HUD wird aus dem Upscaler herausgehalten und darübergelegt. Nur für Spiele, die in der Größe der Swap-Chain rendern; nach einer Änderung das Spiel neu starten.</sys:String>
+  <sys:String x:Key="UpscalerQualityHint">Die Szene wird kleiner gezeichnet, der Upscaler macht daraus das volle Bild (Qualität 1,5×, Ausgewogen 1,7×, Leistung 2×, Ultra 3× pro Seite). Geht auch in Spielen mit eigenem TAA, das der Upscaler dann ersetzt; die Oberfläche bleibt scharf. Im Spiel über das DXUP-Menü sofort umschaltbar.</sys:String>
   <sys:String x:Key="OptQualityNative">Nativ (nur Kantenglättung)</sys:String>
   <sys:String x:Key="OptQualityQuality">Qualität</sys:String>
   <sys:String x:Key="OptQualityBalanced">Ausgewogen</sys:String>
@@ -332,7 +332,7 @@ In PIX: „Select Target Process“ › „Launch Win32“ › bei „Path to ex
   <sys:String x:Key="FilesFailed">Das Laden ist fehlgeschlagen: {0}</sys:String>
   <sys:String x:Key="FrameGenFrames">Angezeigte Bilder je berechnetem Bild</sys:String>
   <sys:String x:Key="OptReflexBoost">An + Boost</sys:String>
-  <sys:String x:Key="ReflexHint">Nur mit NVIDIA-Grafikkarten: Der Treiber bestimmt, wann das Spiel das nächste Bild beginnt. Boost hält dazu den Takt der Karte hoch und braucht mehr Strom.</sys:String>
+  <sys:String x:Key="ReflexHint">Nur mit NVIDIA-Grafikkarten: Der Treiber bestimmt, wann das Spiel das nächste Bild beginnt, statt DXUPs eigener Steuerung. In DXUPs Messungen gleich gut, deshalb aus. Boost hält dazu den Takt der Karte hoch und braucht mehr Strom.</sys:String>
   <sys:String x:Key="Hdr">SDR-Spiele in HDR zeigen</sys:String>
   <sys:String x:Key="HdrPaperWhite">Weiß</sys:String>
   <sys:String x:Key="HdrPeak">Hellste Stellen</sys:String>

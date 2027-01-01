@@ -571,6 +571,10 @@ namespace dxup {
     }
     overrides.startGuard = config.getBool("dxgi.startGuard", true);
     {
+      const std::string reflex = config.getString("dxgi.reflex", "off");
+      overrides.reflex = reflex == "boost" ? ReflexMode::Boost : config.getBool("dxgi.reflex", false) ? ReflexMode::On : ReflexMode::Off;
+    }
+    {
       // "auto" and anything else below the range: 0.
       const float white = config.getFloat("dxgi.hdrPaperWhite", 0.0f), peak = config.getFloat("dxgi.hdrPeak", 0.0f);
       overrides.hdr = config.getBool("dxgi.hdr", false);
@@ -613,7 +617,13 @@ namespace dxup {
     overrides.spatialSharpness = (std::min)((std::max)(config.getFloat("dxgi.upscaleSharpness", 0.2f), 0.0f), 1.0f);
     overrides.renderScale = (std::min)((std::max)(config.getFloat("dxgi.renderScale", 1.0f), 0.33f), 1.0f);
     overrides.sharpen = (std::min)((std::max)(config.getFloat("dxgi.sharpen", 0.0f), 0.0f), 1.0f);
-    overrides.frameGeneration = config.getString("dxgi.frameGeneration", "off") == "fsr";
+    {
+      const std::string kind = config.getString("dxgi.frameGeneration", "off");
+      overrides.frameGenerationDlss = kind == "dlss";
+      overrides.frameGeneration = overrides.frameGenerationDlss || kind == "fsr";
+      const std::string frames = config.getString("dxgi.frameGenerationFrames", "2");
+      overrides.frameGenerationFrames = frames == "auto" ? 0u : uint32_t((std::min)((std::max)(config.getInt("dxgi.frameGenerationFrames", 2), 2), 6));
+    }
     {
       // "srgb" or "off" (or nothing): Windows' own mapping.
       const float gamma = config.getFloat("dxgi.sdrGamma", 0.0f);

@@ -217,9 +217,10 @@ namespace dxup {
     bool nextStart(Line line) {
       LiveBlock* block = liveBlock();
       switch (line) {
-        case Line::UpscalerQuality:
         case Line::Anisotropy:
           return true;
+        case Line::UpscalerQuality:
+          return !block || !block->sceneScaleLive.load(std::memory_order_relaxed);
         case Line::Upscaler:
           // Without an upscaler at the start DXUP has not looked for the
           // game's anti-aliasing (nor set up its own).
@@ -252,7 +253,7 @@ namespace dxup {
           static const wchar_t* en[] = { L"Native", L"Quality", L"Balanced", L"Performance", L"Ultra performance" };
           return T(de[std::clamp(v, 0, 4)], en[std::clamp(v, 0, 4)]);
         }
-        case Line::FrameGeneration: return v ? L"AMD FSR" : T(L"Aus", L"Off");
+        case Line::FrameGeneration: return !v ? T(L"Aus", L"Off") : UserOverrides::get().frameGenerationDlss ? L"NVIDIA DLSS" : L"AMD FSR";
         case Line::Hdr:
         case Line::FpsOverlay:      return v ? T(L"An", L"On") : T(L"Aus", L"Off");
         case Line::HdrPaperWhite:
@@ -365,7 +366,7 @@ namespace dxup {
             break;
           }
           case Line::FrameGeneration:
-            settings.emplace_back("dxgi.frameGeneration", v ? "fsr" : "off");
+            settings.emplace_back("dxgi.frameGeneration", !v ? "off" : UserOverrides::get().frameGenerationDlss ? "dlss" : "fsr");
             break;
           case Line::Anisotropy:
             settings.emplace_back("d3d11.samplerAnisotropy", std::to_string(v));

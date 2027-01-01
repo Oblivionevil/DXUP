@@ -1503,6 +1503,11 @@ namespace dxup::d3d12 {
         m_bytecode.swap(withoutIcb);
       else
         m_icbSlot = UINT32_MAX;
+      if (desc.rewrittenFrom && m_icbSlot == UINT32_MAX) {
+        const auto* original = static_cast<const D3D12BackendShader*>(desc.rewrittenFrom);
+        m_icbSlot = original->m_icbSlot;
+        m_icbData = original->m_icbData;
+      }
 
       m_bytecodeHash = 1469598103934665603ull;
       for (uint8_t byte : m_bytecode) {

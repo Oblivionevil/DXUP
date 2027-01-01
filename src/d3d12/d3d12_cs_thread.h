@@ -3,6 +3,7 @@
 #include "../directx/directx_backend.h"
 #include "../util/util_thread.h"
 #include "d3d12_frame_pacer.h"
+#include "d3d12_reflex.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -391,6 +392,7 @@ namespace dxup {
 
     void presentImage(IBackendImage* backBuffer) override;
     void waitForFrameLatency(uint32_t maxLatency) override;
+    void noteFrameEnd() override;
     void endFrame() override;
     void executeOnBackend(std::function<void(IBackendContext*)> fn) override;
     void waitForWorker() override;
@@ -503,6 +505,8 @@ namespace dxup {
     d3d12::FrameLimiter     m_frameLimiter{ d3d12::latencyFrameRate, 0.0 };
     d3d12::PacingDump       m_pacingDump;
     bool                    m_lowLatency = false;
+    // Holds the frames back instead, when there is one (dxgi.reflex).
+    d3d12::Reflex* reflex() const;
     // dxup_latency_stats.txt (or lowLatency): how long from each frame's
     // start (the return of the Present before) to the end of its GPU work,
     // and until the worker's real Present returned as well (a frame limiter

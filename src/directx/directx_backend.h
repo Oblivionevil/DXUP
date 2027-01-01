@@ -584,6 +584,9 @@ namespace dxup {
     ShaderStage     stage;
     const void*     bytecode    = nullptr;
     size_t          bytecodeSize = 0;
+    // The shader whose code this is rewritten from: constants the backend
+    // keeps for it (an immediate constant buffer) are this one's too.
+    const class IBackendShader* rewrittenFrom = nullptr;
   };
 
   struct InputElementDesc {
@@ -1246,6 +1249,9 @@ namespace dxup {
     // D3D11 maximum frame latency: blocks until at most maxLatency presented
     // frames are still being rendered. Called after the swap chain Present.
     virtual void waitForFrameLatency(uint32_t maxLatency) { (void)maxLatency; }
+
+    // The application called Present: its work for the frame is over.
+    virtual void noteFrameEnd() {}
 
     // Ends a frame whose present was issued through executeOnBackend, so
     // that waitForFrameLatency can count it.

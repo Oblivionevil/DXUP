@@ -64,6 +64,8 @@ namespace dxup {
     std::atomic<uint32_t> limiterLatency;
     // From the start of a frame to the picture out: median of the last, in us.
     std::atomic<uint32_t> frameLatencyUs;
+    // The scene's size follows LiveSetting::UpscalerQuality at once.
+    std::atomic<uint32_t> sceneScaleLive;
     // The start guard: 0 nothing yet, 1 this start is counted, 2 it went well.
     std::atomic<uint32_t> startState;
   };

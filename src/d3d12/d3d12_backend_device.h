@@ -2,6 +2,7 @@
 
 #include "../directx/directx_backend.h"
 #include "../util/util_types.h"
+#include "../util/util_config.h"
 #include "../util/util_thread.h"
 #include "d3d12_dxbc.h"
 #include "d3d12_amd_sampler.h"
@@ -23,6 +24,7 @@
 #include <dxgi1_4.h>
 #include "../util/com_ptr.h"
 #include "d3d12_placed_allocator.h"
+#include "d3d12_reflex.h"
 #include "d3d12_image_recycler.h"
 #include "d3d12_initial_copy.h"
 #include "d3d12_submit_queue.h"
@@ -1601,9 +1603,26 @@ namespace dxup::d3d12 {
 #endif
     bool acceptsAdapter(const DXGI_ADAPTER_DESC1& desc) const;
     uint32_t m_vendorId = 0;
+#ifdef _WIN32
+    std::shared_ptr<Reflex> m_reflex;
+    bool     m_reflexTried = false;
+#endif
   public:
     // PCI vendor of the adapter (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel).
     uint32_t getVendorId() const { return m_vendorId; }
+#ifdef _WIN32
+    // NVIDIA Reflex (dxgi.reflex), started with the first frame presented;
+    // null without. DLSS frame generation brings its own with the swap chain,
+    // which stays for the device's life.
+    Reflex* reflex() { return m_reflex.get(); }
+    void setReflex(std::shared_ptr<Reflex> reflex) { m_reflex = std::move(reflex); }
+    void startReflex() {
+      const UserOverrides& overrides = UserOverrides::get();
+      if (!m_reflex && !m_reflexTried && m_vendorId == 0x10DE && overrides.lowLatency && overrides.reflex != ReflexMode::Off)
+        m_reflex = createReflex(m_device.Get(), overrides.reflex == ReflexMode::Boost);
+      m_reflexTried = true;
+    }
+#endif
     // The device draws for DXUP's Direct3D 7-9 layers: samplers made from now
     // on filter as Direct3D 9 drivers do (d3d12.fastAnisotropy).
     void setLegacyClient() { m_legacyClient.store(true, std::memory_order_relaxed); }
