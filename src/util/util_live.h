@@ -21,8 +21,15 @@ namespace dxup {
     MaxFrameRate,          // dxgi.maxFrameRate
     FpsOverlay,            // the frame rate display
     Anisotropy,            // d3d11.samplerAnisotropy (at the next start)
+    Hdr,                   // dxgi.hdr
+    HdrPaperWhite,         // dxgi.hdrPaperWhite (0 automatic)
+    HdrPeak,               // dxgi.hdrPeak (0 automatic)
     Count
   };
+
+  // The shared block's name, with the process id: a new one for every layout,
+  // DLLs of another release keep their own.
+  constexpr char kLiveBlockName[] = "Local\\DXUP.Live3.%lu";
 
   struct LiveBlock {
     std::atomic<uint32_t> version;     // counts every change (menu and values)

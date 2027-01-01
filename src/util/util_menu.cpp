@@ -23,11 +23,10 @@ namespace dxup {
 
   LiveBlock* liveBlockOpen() {
     static LiveBlock* block = [] {
-      wchar_t name[64];
-      // The layout's version in the name: DLLs of another release keep their own.
-      swprintf_s(name, L"Local\\DXUP.Live3.%lu", GetCurrentProcessId());
+      char name[64];
+      sprintf_s(name, kLiveBlockName, GetCurrentProcessId());
       // Never closed: the block lives as long as the process.
-      HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LiveBlock), name);
+      HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LiveBlock), name);
       if (!mapping)
         return static_cast<LiveBlock*>(nullptr);
       return static_cast<LiveBlock*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LiveBlock)));
@@ -74,7 +73,7 @@ namespace dxup {
     // ---- the lines -----------------------------------------------------------
 
     enum class Line { Upscaler, UpscalerSharpness, UpscalerQuality, FrameGeneration, Sharpen, MaxFrameRate,
-                      FpsOverlay, Anisotropy, Save, Reset, Close, Count };
+                      Hdr, HdrPaperWhite, HdrPeak, FpsOverlay, Anisotropy, Save, Reset, Close, Count };
 
     constexpr int kLines = int(Line::Count);
 
@@ -85,6 +84,9 @@ namespace dxup {
         case Line::UpscalerQuality: return { 0, 1, 2, 3, 4 };
         case Line::FrameGeneration: return { 0, 1 };
         case Line::FpsOverlay:      return { 0, 1 };
+        case Line::Hdr:             return { 0, 1 };
+        case Line::HdrPaperWhite:   return { 0, 80, 100, 120, 150, 175, 200, 225, 250, 275, 300, 350, 400, 450, 500 };
+        case Line::HdrPeak:         return { 0, 400, 500, 600, 700, 800, 900, 1000, 1200, 1400, 1600, 2000, 3000, 4000 };
         case Line::Anisotropy:      return { -1, 0, 2, 4, 8, 16 };
         case Line::MaxFrameRate:    return { 0, 30, 40, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 240, 360 };
         case Line::UpscalerSharpness:
@@ -107,13 +109,17 @@ namespace dxup {
         case Line::Sharpen:           return LiveSetting::Sharpen;
         case Line::MaxFrameRate:      return LiveSetting::MaxFrameRate;
         case Line::FpsOverlay:        return LiveSetting::FpsOverlay;
+        case Line::Hdr:               return LiveSetting::Hdr;
+        case Line::HdrPaperWhite:     return LiveSetting::HdrPaperWhite;
+        case Line::HdrPeak:           return LiveSetting::HdrPeak;
         case Line::Anisotropy:        return LiveSetting::Anisotropy;
         default:                      return LiveSetting::Count;
       }
     }
 
     bool isFloat(Line line) {
-      return line == Line::UpscalerSharpness || line == Line::Sharpen || line == Line::MaxFrameRate;
+      return line == Line::UpscalerSharpness || line == Line::Sharpen || line == Line::MaxFrameRate
+        || line == Line::HdrPaperWhite || line == Line::HdrPeak;
     }
 
     // The value the configuration gives.
@@ -128,6 +134,9 @@ namespace dxup {
         case Line::MaxFrameRate:      return overrides.maxFrameRate;
         case Line::FpsOverlay:        return dxupSiblingExists("dxup_show_fps_overlay.txt") ? 1.0f : 0.0f;
         case Line::Anisotropy:        return float(overrides.samplerAnisotropy);
+        case Line::Hdr:               return overrides.hdr ? 1.0f : 0.0f;
+        case Line::HdrPaperWhite:     return overrides.hdrPaperWhite;
+        case Line::HdrPeak:           return overrides.hdrPeak;
         default:                      return 0.0f;
       }
     }
@@ -215,6 +224,9 @@ namespace dxup {
           // Without an upscaler at the start DXUP has not looked for the
           // game's anti-aliasing (nor set up its own).
           return UserOverrides::get().upscaler == 0;
+        case Line::Hdr:
+          // Without it (or dxgi.sdrGamma) at the start the buffers have 8 bits.
+          return !UserOverrides::get().hdr && UserOverrides::get().sdrGamma <= 0.0f;
         case Line::FrameGeneration:
           return !block || !block->frameGenerationLive.load(std::memory_order_relaxed);
         case Line::Sharpen:
@@ -241,7 +253,11 @@ namespace dxup {
           return T(de[std::clamp(v, 0, 4)], en[std::clamp(v, 0, 4)]);
         }
         case Line::FrameGeneration: return v ? L"AMD FSR" : T(L"Aus", L"Off");
+        case Line::Hdr:
         case Line::FpsOverlay:      return v ? T(L"An", L"On") : T(L"Aus", L"Off");
+        case Line::HdrPaperWhite:
+        case Line::HdrPeak:
+          return value < 1.0f ? T(L"Automatisch", L"Automatic") : number(value, 0) + L" nits";
         case Line::Anisotropy:
           return v < 0 ? T(L"Spiel", L"Game") : v == 0 ? T(L"Aus", L"Off") : number(value, 0) + L"x";
         case Line::MaxFrameRate:
@@ -262,6 +278,9 @@ namespace dxup {
         case Line::FrameGeneration:   return T(L"Frame Generation", L"Frame generation");
         case Line::Sharpen:           return T(L"Nachschärfen (RCAS)", L"Sharpening (RCAS)");
         case Line::MaxFrameRate:      return T(L"Bildraten-Limit", L"Frame rate limit");
+        case Line::Hdr:               return T(L"HDR für SDR-Spiele", L"HDR for SDR games");
+        case Line::HdrPaperWhite:     return T(L"HDR: Weiß", L"HDR: white");
+        case Line::HdrPeak:           return T(L"HDR: hellste Stellen", L"HDR: brightest spots");
         case Line::FpsOverlay:        return T(L"FPS-Anzeige", L"FPS display");
         case Line::Anisotropy:        return T(L"Anisotrope Filterung", L"Anisotropic filtering");
         case Line::Save:              return T(L"Speichern (auch für die nächsten Starts)", L"Save (for the next starts too)");
@@ -362,6 +381,14 @@ namespace dxup {
           case Line::MaxFrameRate:
             snprintf(text, sizeof(text), "%g", double(value));
             settings.emplace_back("dxgi.maxFrameRate", text);
+            break;
+          case Line::Hdr:
+            settings.emplace_back("dxgi.hdr", value != 0.0f ? "true" : "false");
+            break;
+          case Line::HdrPaperWhite:
+          case Line::HdrPeak:
+            snprintf(text, sizeof(text), "%g", double(value));
+            settings.emplace_back(line == Line::HdrPeak ? "dxgi.hdrPeak" : "dxgi.hdrPaperWhite", value < 1.0f ? "auto" : text);
             break;
           default:
             break;

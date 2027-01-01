@@ -1204,28 +1204,29 @@ namespace dxup::d3d12 {
     m_opaqueSceneValid = false;
   }
 
-  ID3D12Resource* D3D12BackendContext::takeFrameGenerationHudless(IBackendImage* presentImage) {
+  ID3D12Resource* D3D12BackendContext::takeFrameGenerationHudless(IBackendImage* presentImage, const OutputEncoding& encoding) {
     ContextLock ctxLock(*this);
-    // The upscaled one from presentInjectedUpscale this frame.
-    if (ID3D12Resource* upscaled = m_frameGenHudless) {
-      m_frameGenHudless = nullptr;
-      m_hudlessValid = false;
-      return upscaled;
-    }
-    const bool valid = m_hudlessValid;
+    // The upscaled one from presentInjectedUpscale this frame, or the game's.
+    const bool upscaled = m_frameGenHudless != nullptr;
+    D3D12BackendImage* picture = upscaled ? m_frameGenHudless : m_hudlessValid ? static_cast<D3D12BackendImage*>(m_hudless.get()) : nullptr;
+    m_frameGenHudless = nullptr;
     m_hudlessValid = false;
     auto* present = static_cast<D3D12BackendImage*>(presentImage);
-    if (!valid || !present || m_deviceRemoved)
+    if (!picture || !present || m_deviceRemoved)
       return nullptr;
     const ImageDesc& dst = present->getDesc();
-    const ImageDesc& src = m_hudless->getDesc();
+    const ImageDesc& src = picture->getDesc();
     if (src.width != dst.width || src.height != dst.height)
       return nullptr;
+    // dxgi.sdrGamma and dxgi.hdr: in the buffer's format and encoding.
+    const DXGI_FORMAT format = typedUnorm(dst.format);
+    const bool encoded = encoding.gamma > 0.0f || encoding.hdr() || typedUnorm(src.format) != format;
+    if (upscaled && !encoded)
+      return picture->getResource();
     // A copy of its own: frame generation reads it while the next frame's
     // picture is taken.
-    const DXGI_FORMAT format = typedUnorm(dst.format);
-    Rc<IBackendImage>& out = m_hudlessOutputs[m_hudlessOutputIndex];
-    m_hudlessOutputIndex ^= 1;
+    Rc<IBackendImage>& out = encoded ? m_hudlessEncoded[m_hudlessEncodedIndex] : m_hudlessOutputs[m_hudlessOutputIndex];
+    (encoded ? m_hudlessEncodedIndex : m_hudlessOutputIndex) ^= 1;
     const ImageDesc* have = out ? &out->getDesc() : nullptr;
     if (!have || have->width != dst.width || have->height != dst.height || have->format != format) {
       if (out)
@@ -1239,13 +1240,16 @@ namespace dxup::d3d12 {
       desc.arraySize = 1;
       desc.format = format;
       desc.sampleCount = 1;
-      desc.bindFlags = BindFlags::ShaderResource | BindFlags::UnorderedAccess;
+      desc.bindFlags = BindFlags::ShaderResource | (encoded ? BindFlags::RenderTarget : BindFlags::UnorderedAccess);
       out = m_device->createImage(desc);
       if (!out)
         return nullptr;
     }
     auto* image = static_cast<D3D12BackendImage*>(out.get());
-    copyImage(image, ImageSubresource{}, m_hudless.get(), ImageSubresource{});
+    if (!encoded)
+      copyImage(image, ImageSubresource{}, picture, ImageSubresource{});
+    else if (!convertImage(image, picture, encoding))
+      return nullptr;
     transitionResource(image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     flushBarriers();
     return image->getResource();
@@ -1422,7 +1426,7 @@ namespace dxup::d3d12 {
     // Frame generation reads the upscaled picture without the interface.
     transitionResource(upscaled, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     flushBarriers();
-    m_frameGenHudless = upscaled->getResource();
+    m_frameGenHudless = upscaled;
     return tell(true);
   }
 

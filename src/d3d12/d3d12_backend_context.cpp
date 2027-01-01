@@ -8944,7 +8944,7 @@ namespace dxup::d3d12 {
     rootParams[0].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
     rootParams[1].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     rootParams[1].Constants.ShaderRegister = 0;
-    rootParams[1].Constants.Num32BitValues = 1;
+    rootParams[1].Constants.Num32BitValues = 4;   // (most passes take one)
     rootParams[1].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_STATIC_SAMPLER_DESC staticSampler = {};

@@ -3550,6 +3550,7 @@ namespace dxup::legacy {
         m_appWidth = appWidth;
         m_appHeight = appHeight;
         const HRESULT hr = m_real->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, m_flags);
+        m_hdr.buffersChanged();
         if (SUCCEEDED(hr))
           noteSize();
         return hr;
@@ -3570,6 +3571,8 @@ namespace dxup::legacy {
         const UINT flags = !syncInterval && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
         if (!(++m_presents & 127))
           noteWindow();
+        if (m_presents % 128 == 1)
+          noteHdr();
         if (!m_texture && !createBuffer())
           return E_FAIL;
         // Parts still waiting to be shown (presentLatest) are in this one.
@@ -3617,6 +3620,7 @@ namespace dxup::legacy {
           context->executeOnBackend([this](IBackendContext* backend) { preparePresent(backend); });
           context->waitForQueue();
           limitPresent();
+          applyColorSpace();
           const HRESULT hr = m_real->Present(syncInterval, flags);
           m_lastPresentFailed.store(FAILED(hr), std::memory_order_release);
           if (FAILED(hr)) {
@@ -3685,6 +3689,8 @@ namespace dxup::legacy {
           m_partsNoted = now;
           if (!(++m_presents & 127))
             noteWindow();
+          if (m_presents % 128 == 1)
+            noteHdr();
           headless::releaseCursorClip(m_window);
           if (headless::enabled())
             headless::answerForeground(m_window, m_presents);
@@ -3699,6 +3705,7 @@ namespace dxup::legacy {
         preparePresent(backend);
         backend->waitForQueue();
         limitPresent();
+        applyColorSpace();
         const int64_t start = hitchTraceEnabled() ? hitchTimestamp() : 0;
         const HRESULT hr = m_real->Present(syncInterval, flags);
         if (FAILED(hr))
@@ -3745,11 +3752,11 @@ namespace dxup::legacy {
           m_buffers.push_back(std::move(buffer));
         }
         const D3D12_RESOURCE_DESC real = m_buffers[0]->GetDesc();
-        // Drawn into a texture of its own and copied, scaled or sharpened at
-        // Present (dxgi.directBackBuffer = false, dxgi.upscale,
-        // dxgi.renderScale, dxgi.sharpen, keepPicture), or into the real
-        // buffer Present shows next.
-        if (m_keepPicture || m_appWidth || !UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f)
+        // Drawn into a texture of its own and copied, scaled, sharpened or
+        // encoded at Present (dxgi.directBackBuffer = false, dxgi.upscale,
+        // dxgi.renderScale, dxgi.sharpen, dxgi.sdrGamma, dxgi.hdr,
+        // keepPicture), or into the real buffer Present shows next.
+        if (promoted(real.Format) || m_keepPicture || m_appWidth || !UserOverrides::get().directBackBuffer || UserOverrides::get().sharpen > 0.0f)
           return createProxy(real);
         D3D11_TEXTURE2D_DESC texture = {};
         texture.Width = UINT(real.Width);
@@ -3796,6 +3803,9 @@ namespace dxup::legacy {
           m_bufferImages.push_back(std::move(image));
         }
         ImageDesc proxyDesc = bufferDesc;
+        m_promoted = promoted(real.Format);
+        if (m_promoted)
+          proxyDesc.format = DXGI_FORMAT_B8G8R8A8_UNORM;
         proxyDesc.width = m_appWidth ? m_appWidth : bufferDesc.width;
         proxyDesc.height = m_appWidth ? m_appHeight : bufferDesc.height;
         proxyDesc.bindFlags = BindFlags::RenderTarget | BindFlags::ShaderResource;
@@ -3818,14 +3828,63 @@ namespace dxup::legacy {
         return true;
       }
 
+      // dxgi.sdrGamma and dxgi.hdr: 10-bit real buffers, which the picture is
+      // drawn into (createDirectSwapChain).
+      static bool promoted(DXGI_FORMAT real) { return real == DXGI_FORMAT_R10G10B10A2_UNORM; }
+
+      void noteHdr() {
+        if (d3d12::HdrOutput::wanted())
+          m_hdr.note(m_window);
+      }
+
+      // Right before the real Present, on its thread.
+      void applyColorSpace() {
+        if (m_promoted)
+          m_hdr.applyColorSpace(m_real.Get(), m_frameEncoding);
+      }
+
+      // The picture, scaled or sharpened first, into the 10-bit buffer;
+      // returns it as it was before the encoding.
+      IBackendImage* encodeFrame(d3d12::D3D12BackendContext* backend, IBackendImage* target) {
+        IBackendImage* source = m_proxy;
+        const float sharpness = m_appWidth ? 0.0f : liveFloat(LiveSetting::Sharpen, UserOverrides::get().sharpen);
+        if (m_appWidth || sharpness > 0.0f) {
+          const ImageDesc& size = target->getDesc();
+          if (!m_sized || m_sized->getDesc().width != size.width || m_sized->getDesc().height != size.height) {
+            ImageDesc desc = {};
+            desc.type = ImageType::Tex2D;
+            desc.width = size.width;
+            desc.height = size.height;
+            desc.depth = desc.mipLevels = desc.arraySize = desc.sampleCount = 1;
+            desc.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            desc.bindFlags = BindFlags::RenderTarget | BindFlags::ShaderResource;
+            m_sized = m_device->backendDevice().getBackend()->createImage(desc);
+          }
+          if (m_sized && (m_appWidth ? backend->scaleImage(m_sized.get(), m_proxy, UserOverrides::get().spatialSharpness)
+                                     : backend->sharpenImage(m_sized.get(), m_proxy, sharpness)))
+            source = m_sized.get();
+        }
+        if (!backend->convertImage(target, source, m_frameEncoding)) {
+          static bool warned = false;
+          if (!warned)
+            logMessage(LogLevel::Warn, "HDR output: drawing the back buffer into the swap chain's failed");
+          warned = true;
+        }
+        return source;
+      }
+
       // On the thread that records: the frame into the buffer Present shows.
       void preparePresent(IBackendContext* backend) {
         waitForBackBuffer(backend);
         IBackendImage* target = m_image;
+        IBackendImage* beforeEncoding = nullptr;
+        m_frameEncoding = m_proxy && m_promoted ? m_hdr.encoding() : d3d12::OutputEncoding();
         if (m_proxy) {
           const UINT index = m_real->GetCurrentBackBufferIndex();
           target = index < m_bufferImages.size() ? m_bufferImages[index].get() : nullptr;
-          if (target && m_appWidth) {
+          if (target && m_promoted) {
+            beforeEncoding = encodeFrame(static_cast<d3d12::D3D12BackendContext*>(backend), target);
+          } else if (target && m_appWidth) {
             if (!static_cast<d3d12::D3D12BackendContext*>(backend)->scaleImage(target, m_proxy, UserOverrides::get().spatialSharpness)) {
               static bool warned = false;
               if (!warned)
@@ -3849,13 +3908,15 @@ namespace dxup::legacy {
             screenshot.swap(m_screenshotPath);
           }
           if (!screenshot.empty())
-            static_cast<d3d12::D3D12BackendContext*>(backend)->saveScreenshot(target, std::move(screenshot));
+            // (With HDR10 output the picture before that encoding.)
+            static_cast<d3d12::D3D12BackendContext*>(backend)->saveScreenshot(
+              m_frameEncoding.hdr() && beforeEncoding ? beforeEncoding : target, std::move(screenshot), m_frameEncoding.hdr());
         }
         if (fpsShown() && target)
-          m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target);
+          m_fpsOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target, m_frameEncoding);
         // DXUP's in-game menu on top.
         if (target)
-          m_menuOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target);
+          m_menuOverlay.render(static_cast<d3d12::D3D12BackendContext*>(backend), target, m_frameEncoding);
         liveNoteFrameGeneration(false);
         liveNoteSharpen(m_proxy != nullptr && !m_appWidth);
         backend->presentImage(target);
@@ -3894,6 +3955,7 @@ namespace dxup::legacy {
         m_image = nullptr;
         m_proxy = nullptr;
         context->synchronize();
+        m_sized = nullptr;
         m_bufferImages.clear();
         m_buffers.clear();
         m_texture.Reset();
@@ -3997,6 +4059,13 @@ namespace dxup::legacy {
       IBackendImage*          m_proxy = nullptr;      // or a texture of its own, and the real buffers
       std::vector<std::shared_ptr<d3d12::D3D12BackendImage>> m_bufferImages;
       UINT                    m_appWidth = 0, m_appHeight = 0;
+      // dxgi.sdrGamma and dxgi.hdr: the monitor, how the last frame was drawn
+      // into the real buffer (on the thread that records), and the picture
+      // scaled or sharpened before.
+      d3d12::HdrOutput        m_hdr;
+      d3d12::OutputEncoding   m_frameEncoding;
+      bool                    m_promoted = false;
+      std::shared_ptr<IBackendImage> m_sized;
       FpsOverlay              m_fpsOverlay;
       MenuOverlay             m_menuOverlay;
       bool fpsShown() const { return liveInt(LiveSetting::FpsOverlay, m_showOverlay ? 1 : 0) != 0; }
@@ -4188,7 +4257,8 @@ namespace dxup::legacy {
     DXGI_SWAP_CHAIN_DESC1 desc = {};
     desc.Width = width;
     desc.Height = height;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    // dxgi.sdrGamma, dxgi.hdr: room for what the picture is encoded into.
+    desc.Format = d3d12::HdrOutput::wanted() ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     desc.BufferCount = 2;

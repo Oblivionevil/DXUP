@@ -80,6 +80,15 @@ namespace dxup {
   //                                  the sRGB curve Windows assumes (darker
   //                                  shadows, as on an SDR monitor); "srgb"
   //                                  (default) leaves it to Windows
+  //   dxgi.hdr = true                with Windows HDR on, SDR games show in HDR:
+  //                                  highlights brighter than the rest of the
+  //                                  picture, which stays as it is (HDR10 output;
+  //                                  games with HDR of their own are left alone)
+  //   dxgi.hdrPaperWhite = 200       nits of its white (80-500; default auto:
+  //                                  Windows' SDR brightness of the monitor)
+  //   dxgi.hdrPeak = 1000            nits of the brightest highlights (400-10000;
+  //                                  default auto: the monitor's, at most two and
+  //                                  a half times the white)
   //   dxgi.alwaysOnTop = true        the game's window stays above all other
   //                                  windows (windowed and borderless games)
   //   dxgi.alwaysOnTopHotkey = ctrl+alt+t  turns that off and on again from any
@@ -312,6 +321,11 @@ namespace dxup {
     // DXUP swallows these keys while the game has the foreground.
     bool     disableWinKey    = false;
     bool     disableAltTab    = false;
+    // dxgi.hdr: SDR pictures as HDR10 while the monitor runs in HDR; its
+    // white and peak in nits, 0 automatic.
+    bool     hdr              = false;
+    float    hdrPaperWhite    = 0.0f;
+    float    hdrPeak          = 0.0f;
     // dxgi.startGuard: after two starts that crashed DXUP stays out.
     bool     startGuard       = true;
     // dxgi.highPriority: CPU and GPU priority high (D3D12BackendDevice).

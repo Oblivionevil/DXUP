@@ -17,6 +17,7 @@
 
 #include "../d3d12/d3d12_dxbc.h"
 #include "../util/util_live.h"
+#include "../d3d12/d3d12_output_shader.h"
 #include "../d3d12/d3d12_rcas_shader.h"
 
 #include <algorithm>
@@ -552,6 +553,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"spatial_upscale", &Dx11TestApp::testSpatialUpscale},
         {"render_scale", &Dx11TestApp::testRenderScale},
         {"sdr_gamma", &Dx11TestApp::testSdrGamma},
+        {"hdr_encoding", &Dx11TestApp::testHdrEncoding},
+        {"hdr_output", &Dx11TestApp::testHdrOutput},
         {"rcas_reference", &Dx11TestApp::testRcasReference},
         {"dxbc_double_body", &Dx11TestApp::testDxbcDoubleBody},
         {"sharpen_present", &Dx11TestApp::testSharpenPresent},
@@ -12163,6 +12166,206 @@ float4 main(float4 position : SV_Position, float4 t0 : TEXCOORD0, float4 t : TEX
       return passed;
     }
 
+    // DXUP's HDR10 encoding (d3d12_output_shader.h, dxgi.hdr) against the
+    // standards' formulas in doubles (sRGB or a gamma, BT.709 to BT.2020, PQ
+    // of SMPTE ST 2084): every shade of grey and many colors, within a step
+    // of a 10-bit buffer and the half step of noise. Half the picture's white
+    // stays at half the paper white, white gets the peak.
+    bool testHdrEncoding(std::string& error) {
+      const UINT size = 64;
+      std::vector<uint8_t> input(size * size * 4);
+      uint32_t seed = 4711;
+      auto next = [&] { seed = seed * 1664525u + 1013904223u; return uint8_t(seed >> 24); };
+      for (UINT i = 0; i < size * size; i++) {
+        const bool grey = i < 512, saturated = i % 3 == 0;
+        for (UINT c = 0; c < 4; c++)
+          input[i * 4 + c] = c == 3 ? 255 : grey ? uint8_t(i) : saturated ? uint8_t((next() & 1) * 255) : next();
+      }
+      struct Setting { float gamma, white, peak; };
+      const auto reference = [](const Setting& s, const uint8_t* texel, double out[3]) {
+        double l[3];
+        for (int c = 0; c < 3; c++) {
+          const double v = double(texel[c]) / 255.0;
+          l[c] = s.gamma > 0.0f ? std::pow(v, double(s.gamma)) : v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+        }
+        const double luminance = 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2];
+        const double m = (luminance + (std::max)(l[0], (std::max)(l[1], l[2]))) / 2.0;
+        const double above = (std::max)(m - 0.5, 0.0) / 0.5;
+        const double scale = m > 0.0 ? (double(s.white) * m + (double(s.peak) - double(s.white)) * std::pow(above, 4.0)) / m : 0.0;
+        static const double matrix[3][3] = { { 0.627403896, 0.329283038, 0.043313066 }, { 0.069097289, 0.919540395, 0.011362316 },
+                                             { 0.016391439, 0.088013308, 0.895595253 } };
+        for (int c = 0; c < 3; c++) {
+          const double nits = scale * (matrix[c][0] * l[0] + matrix[c][1] * l[1] + matrix[c][2] * l[2]);
+          const double y = std::pow((std::min)(nits / 10000.0, 1.0), 2610.0 / 16384.0);
+          out[c] = nits <= 0.0 ? 0.0 : std::pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y), 2523.0 / 32.0);
+        }
+      };
+      const auto decode = [](double code) {
+        const double e = std::pow(code / 1023.0, 32.0 / 2523.0);
+        return 10000.0 * std::pow((std::max)(e - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * e), 16384.0 / 2610.0);
+      };
+      static const char* kVs = R"(
+float4 main(uint vertexId : SV_VertexID) : SV_Position {
+  float2 position = float2((vertexId << 1) & 2, vertexId & 2);
+  return float4(position * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+)";
+      ShaderCompiler compiler;
+      ComPtr<ID3DBlob> vsBlob, psBlob;
+      ComPtr<ID3D11VertexShader> vs;
+      ComPtr<ID3D11PixelShader> ps;
+      if (!compiler.compile(kVs, "main", "vs_5_0", vsBlob, error)
+       || !compiler.compile(dxup::d3d12::kOutputShader, "main", "ps_5_0", psBlob, error))
+        return false;
+      D3D11_TEXTURE2D_DESC texDesc = {};
+      texDesc.Width = texDesc.Height = size;
+      texDesc.MipLevels = texDesc.ArraySize = 1;
+      texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      texDesc.SampleDesc.Count = 1;
+      texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      D3D11_SUBRESOURCE_DATA initial = { input.data(), size * 4, 0 };
+      ComPtr<ID3D11Texture2D> source, target, staging;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      HRESULT hr = m_device->CreateTexture2D(&texDesc, &initial, source.GetAddressOf());
+      texDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+      texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      if (SUCCEEDED(hr))
+        hr = m_device->CreateTexture2D(&texDesc, nullptr, target.GetAddressOf());
+      texDesc.BindFlags = 0;
+      texDesc.Usage = D3D11_USAGE_STAGING;
+      texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (SUCCEEDED(hr))
+        hr = m_device->CreateTexture2D(&texDesc, nullptr, staging.GetAddressOf());
+      if (FAILED(hr) || FAILED(m_device->CreateShaderResourceView(source.Get(), nullptr, srv.GetAddressOf()))
+       || FAILED(m_device->CreateRenderTargetView(target.Get(), nullptr, rtv.GetAddressOf()))
+       || FAILED(m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, vs.GetAddressOf()))
+       || FAILED(m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, ps.GetAddressOf()))) {
+        error = "resource creation failed";
+        return false;
+      }
+      for (const Setting& setting : { Setting{ 0.0f, 200.0f, 500.0f }, Setting{ 2.2f, 360.0f, 900.0f }, Setting{ 2.4f, 100.0f, 100.0f } }) {
+        const float constants[4] = { setting.gamma, setting.white, setting.peak, 0.0f };
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(constants);
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA cbData = { constants };
+        ComPtr<ID3D11Buffer> cb;
+        if (FAILED(m_device->CreateBuffer(&cbDesc, &cbData, cb.GetAddressOf()))) {
+          error = "constant buffer creation failed";
+          return false;
+        }
+        m_context->ClearState();
+        const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+        m_context->RSSetViewports(1, &viewport);
+        m_context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(vs.Get(), nullptr, 0);
+        m_context->PSSetShader(ps.Get(), nullptr, 0);
+        m_context->PSSetShaderResources(0, 1, srv.GetAddressOf());
+        m_context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+        m_context->Draw(3, 0);
+        m_context->CopyResource(staging.Get(), target.Get());
+        m_context->ClearState();
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(m_context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+          error = "map failed";
+          return false;
+        }
+        char text[200] = {};
+        // The nits of a grey, averaged over its green pixels.
+        double nits[256] = {};
+        for (UINT i = 0; i < size * size && !text[0]; i++) {
+          uint32_t texel;
+          std::memcpy(&texel, static_cast<const uint8_t*>(mapped.pData) + size_t(i / size) * mapped.RowPitch + (i % size) * 4, 4);
+          double expected[3];
+          reference(setting, &input[i * 4], expected);
+          for (int c = 0; c < 3; c++) {
+            const int got = int((texel >> (10 * c)) & 1023);
+            if (std::fabs(double(got) - expected[c] * 1023.0) > 1.1)
+              std::snprintf(text, sizeof(text), "gamma %.1f, %.0f to %.0f nits: color %u,%u,%u channel %d is %d, expected %.2f", double(setting.gamma),
+                double(setting.white), double(setting.peak), input[i * 4], input[i * 4 + 1], input[i * 4 + 2], c, got, expected[c] * 1023.0);
+          }
+          if (i < 512)
+            nits[i & 255] += decode(double((texel >> 10) & 1023)) / 2.0;
+        }
+        m_context->Unmap(staging.Get(), 0);
+        // Half of white in linear light: 188 through sRGB, 186 with 2.2, 191
+        // with 2.4.
+        const int half = setting.gamma <= 0.0f ? 188 : setting.gamma < 2.3f ? 186 : 191;
+        if (!text[0] && (nits[0] != 0.0 || std::fabs(nits[half] / (0.5 * double(setting.white)) - 1.0) > 0.03
+                         || std::fabs(nits[255] / double(setting.peak) - 1.0) > 0.02))
+          std::snprintf(text, sizeof(text), "gamma %.1f, %.0f to %.0f nits: black %.3f, half white %.1f, white %.1f nits", double(setting.gamma),
+            double(setting.white), double(setting.peak), nits[0], nits[half], nits[255]);
+        if (text[0]) {
+          error = text;
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // dxup.conf dxgi.hdr with the monitor taken as one in HDR
+    // (DXUP_TEST_FORCE_HDR: white 200 nits, peak 500 by itself): the window
+    // shows the picture's colors through real HDR10 buffers, from 8-bit and
+    // 10-bit buffers of the application, scaled, sharpened and with the frame
+    // rate display; an application that turns to HDR of its own is left alone.
+    bool testHdrOutput(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char path[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, path, MAX_PATH);
+      std::string dir = path;
+      dir.resize(dir.find_last_of('\\') + 1);
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", "1");
+      struct Case { const char* config; const char* argument; const char* log; };
+      static const Case kCases[] = {
+        { "dxgi.hdr = true\n", "--hdr-child 8", "HDR output: HDR10 (white 200, peak 500 nits), hr=0x00000000" },
+        { "dxgi.hdr = true\ndxgi.hdrPaperWhite = 250\ndxgi.hdrPeak = 1000\ndxgi.sdrGamma = 2.2\n", "--hdr-child 10",
+          "HDR output: HDR10 (white 250, peak 1000 nits), hr=0x00000000" },
+        { "dxgi.hdr = true\ndxgi.sharpen = 0.5\n", "--hdr-child 8", "HDR output: HDR10" },
+        { "dxgi.hdr = true\ndxgi.renderScale = 0.5\n", "--hdr-child 8", "HDR output: HDR10" },
+        { "dxgi.hdr = true\n", "--hdr-child app", "HDR output: HDR10" },
+        { "dxgi.sdrGamma = 2.2\n", "--hdr-child 10", "HDR output: the monitor runs in HDR" },
+        { "dxgi.hdr = false\n", "--hdr-child 10", nullptr },
+      };
+      bool passed = true;
+      for (const Case& test : kCases) {
+        for (const char* name : { "logdxup_dxgi.log", "logdxup.log" })
+          DeleteFileA((dir + name).c_str());
+        if (!runChildWithConfig(test.config, test.argument, error)) {
+          error = std::string(test.config) + test.argument + ": " + error;
+          passed = false;
+          break;
+        }
+        const std::string log = readTestLogs(dir);
+        const bool hdr10 = log.find("HDR output: HDR10") != std::string::npos;
+        if (test.log ? log.find(test.log) == std::string::npos : hdr10) {
+          error = std::string(test.config) + test.argument + ": the log " + (test.log ? std::string("lacks \"") + test.log + "\"" : std::string("has HDR10 output"));
+          passed = false;
+          break;
+        }
+      }
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr);
+      return passed;
+    }
+
+    // DXUP's logs next to the test program.
+    static std::string readTestLogs(const std::string& dir) {
+      std::string log;
+      for (const char* name : { "logdxup_dxgi.log", "logdxup.log" }) {
+        if (FILE* file = _fsopen((dir + name).c_str(), "rb", _SH_DENYNO)) {
+          char chunk[4096];
+          for (size_t read; (read = std::fread(chunk, 1, sizeof(chunk), file)) > 0;)
+            log.append(chunk, read);
+          std::fclose(file);
+        }
+      }
+      return log;
+    }
+
     // DXUP's RCAS shader (d3d12_rcas_shader.h, dxgi.sharpen and the
     // sharpening after dxgi.upscale) against AMD's RCAS on the CPU: edges,
     // noise, flat areas and values near 0 and 1, at two strengths. Every
@@ -13041,7 +13244,28 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         error = at == std::string::npos ? "no frame generation swap chain" : "only " + std::to_string(generated) + " frames generated";
         return false;
       }
-      return true;
+      // dxgi.hdr (the monitor taken as one in HDR): the generated frames too
+      // are HDR10, the picture without the interface encoded as the buffer;
+      // once more with the upscaler at Present.
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", "1");
+      bool passed = true;
+      for (const char* more : { "", "d3d11.upscalerQuality = performance\n" }) {
+        for (const char* name : { "logdxup_dxgi.log", "logdxup.log" })
+          DeleteFileA((dir + name).c_str());
+        const std::string config = std::string("d3d11.upscaler = fsr\nd3d11.upscalerInject = true\ndxgi.frameGeneration = fsr\ndxgi.hdr = true\n") + more;
+        passed = runChildWithConfig(config.c_str(), "--upscaler-inject-child 640 hud", error);
+        log = readTestLogs(dir);
+        for (const char* expected : { "HDR output: HDR10", " frames generated" }) {
+          if (passed && log.find(expected) == std::string::npos) {
+            error = std::string("with dxgi.hdr the log lacks \"") + expected + "\"";
+            passed = false;
+          }
+        }
+        if (!passed)
+          break;
+      }
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr);
+      return passed;
     }
 
     // dxup.conf d3d11.upscalerQuality = performance with DXUP's own TAA and
@@ -26522,6 +26746,21 @@ namespace {
 
 namespace {
   // Whether this process runs on DXUP: its d3d11.dll lies next to the test.
+  // The block DXUP's DLLs share (util_live.h), null before they made it.
+  // Stays mapped.
+  dxup::LiveBlock* openLiveBlock() {
+    static dxup::LiveBlock* block = nullptr;
+    if (!block) {
+      char name[64];
+      std::snprintf(name, sizeof(name), dxup::kLiveBlockName, GetCurrentProcessId());
+      if (HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name)) {
+        block = static_cast<dxup::LiveBlock*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(dxup::LiveBlock)));
+        CloseHandle(mapping);
+      }
+    }
+    return block;
+  }
+
   bool runsOnDxup() {
     char exePath[MAX_PATH] = {}, dllPath[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
@@ -28554,10 +28793,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     // (d3d11.upscalerQuality without a smaller back buffer): the render size
     // DXUP's shared block reports is below the output's.
     if (std::getenv("DXUP_EXPECT_SCALED")) {
-      char blockName[64];
-      std::snprintf(blockName, sizeof(blockName), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
-      HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, blockName);
-      auto* block = mapping ? static_cast<dxup::LiveBlock*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(dxup::LiveBlock))) : nullptr;
+      const dxup::LiveBlock* block = openLiveBlock();
       const uint32_t render = block ? block->upscalerRender.load() : 0, output = block ? block->upscalerOutput.load() : 0;
       std::printf("upscaler image: render %ux%u, output %ux%u\n", render >> 16, render & 0xffff, output >> 16, output & 0xffff);
       if (!render || (render >> 16) >= (output >> 16))
@@ -28709,16 +28945,12 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
     ID3D11ShaderResourceView* none[3] = {};
     // What DXUP says it does (its shared block's status, util_live.h).
-    char blockName[64];
-    std::snprintf(blockName, sizeof(blockName), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
-    dxup::LiveBlock* block = nullptr;
+    const dxup::LiveBlock* block = nullptr;
     uint32_t ownFrames = 0, mode = 0, replacedFrames = 0;
     int lastWritten = 2;
     for (uint32_t frame = 0; frame < 900; frame++) {
-      if (!block) {
-        if (HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, blockName))
-          block = static_cast<dxup::LiveBlock*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(dxup::LiveBlock)));
-      }
+      if (!block)
+        block = openLiveBlock();
       if (block) {
         mode = block->upscalerMode.load();
         if (mode == uint32_t(dxup::UpscalerMode::LookingForScene) || mode == uint32_t(dxup::UpscalerMode::MeasuringCamera)
@@ -29520,21 +29752,15 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       // Diagnostics (DXUP_TEST_MENU): the in-game menu opened for a while
       // after the dump, its status line on (dxup_menu_dump.txt saves it).
       if (dumped && std::getenv("DXUP_TEST_MENU")) {
-        char name[64];
-        std::snprintf(name, sizeof(name), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
-        if (HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name)) {
-          if (auto* words = static_cast<std::atomic<uint32_t>*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 64))) {
-            words[10].store(1);       // menuOpen (after version, setMask, 8 values)
-            words[0].fetch_add(1);    // version
-            for (int i = 0; i < 60; i++) {
-              context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
-              swapChain->Present(0, 0);
-            }
-            words[10].store(0);
-            words[0].fetch_add(1);
-            UnmapViewOfFile(words);
+        if (dxup::LiveBlock* block = openLiveBlock()) {
+          block->menuOpen.store(1);
+          block->version.fetch_add(1);
+          for (int i = 0; i < 60; i++) {
+            context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
+            swapChain->Present(0, 0);
           }
-          CloseHandle(mapping);
+          block->menuOpen.store(0);
+          block->version.fetch_add(1);
         }
       }
     }
@@ -29954,7 +30180,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       swapChain->Present(0, 0);
       std::string cameraEntry;
       if (!foundAt && !profilePath.empty()
-       && readUpscalerCacheEntry(profilePath.substr(0, profilePath.find_last_of("\/") + 1), "camera", cameraEntry))
+       && readUpscalerCacheEntry(profilePath.substr(0, profilePath.find_last_of("\\/") + 1), "camera", cameraEntry))
         foundAt = step;
     }
     uint32_t stillChanges = 0;
@@ -30386,17 +30612,9 @@ void main(uint2 id : SV_DispatchThreadID) {
     if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf())))
      || FAILED(device->CreateRenderTargetView(buffer.Get(), nullptr, rtv.GetAddressOf())))
       return 4;
-    // The block DXUP's DLLs share (util_live.h): mask, then values, then the menu.
-    struct Block {
-      std::atomic<uint32_t> version, setMask, values[8], menuOpen;
-      std::atomic<int32_t> cursor;
-    };
-    char name[64];
-    std::snprintf(name, sizeof(name), "Local\\DXUP.Live2.%lu", GetCurrentProcessId());
-    HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
-    Block* block = mapping ? static_cast<Block*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block))) : nullptr;
+    dxup::LiveBlock* block = openLiveBlock();
     if (!block) {
-      std::printf("no shared block %s\n", name);
+      std::printf("no shared block\n");
       return 5;
     }
     // Milliseconds per Present over n frames.
@@ -30429,12 +30647,13 @@ void main(uint2 id : SV_DispatchThreadID) {
     block->menuOpen.store(1);
     block->version.fetch_add(1);
     const double open = interval(20);
-    // dxgi.maxFrameRate = 40 (LiveSetting::MaxFrameRate is 5).
+    // dxgi.maxFrameRate = 40.
+    constexpr uint32_t kMaxFrameRate = uint32_t(dxup::LiveSetting::MaxFrameRate);
     const float limit = 40.0f;
     uint32_t bits;
     std::memcpy(&bits, &limit, sizeof(bits));
-    block->values[5].store(bits);
-    block->setMask.fetch_or(1u << 5);
+    block->values[kMaxFrameRate].store(bits);
+    block->setMask.fetch_or(1u << kMaxFrameRate);
     block->version.fetch_add(1);
     const double limited = interval(30);
     block->setMask.store(0);
@@ -30442,8 +30661,6 @@ void main(uint2 id : SV_DispatchThreadID) {
     block->version.fetch_add(1);
     const double free = interval(30);
     std::printf("menu open %.2f ms, limited %.2f ms, free again %.2f ms a frame\n", open, limited, free);
-    UnmapViewOfFile(block);
-    CloseHandle(mapping);
     swapChain.Reset();
     DestroyWindow(window);
     if (limited < 22.0)
@@ -30451,6 +30668,127 @@ void main(uint2 id : SV_DispatchThreadID) {
     if (free > 18.0)
       return 8;
     return 0;
+  }
+
+  // See testHdrOutput: the left half of the window red, the right half blue,
+  // read back from the desktop's composition (Windows maps HDR to SDR there).
+  // Mode "8" and "10": the bits of the buffers; "app": 10 bits, which hold
+  // HDR10 of the application's own from half way. Returns 0 or the failed check.
+  int runHdrChild(const char* mode) {
+    const bool app = std::strcmp(mode, "app") == 0, tenBits = app || std::strcmp(mode, "10") == 0;
+    WNDCLASSA windowClass = {};
+    windowClass.lpfnWndProc = DefWindowProcA;
+    windowClass.hInstance = GetModuleHandleA(nullptr);
+    windowClass.lpszClassName = "Dx11TestHdr";
+    RegisterClassA(&windowClass);
+    HWND window = CreateWindowExA(0, windowClass.lpszClassName, "hdr", WS_POPUP, 40, 40, 320, 240, nullptr, nullptr, windowClass.hInstance, nullptr);
+    if (!window)
+      return 2;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    DXGI_SWAP_CHAIN_DESC scDesc = {};
+    scDesc.BufferDesc.Width = 320;
+    scDesc.BufferDesc.Height = 240;
+    scDesc.BufferDesc.Format = tenBits ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 2;
+    scDesc.OutputWindow = window;
+    scDesc.Windowed = TRUE;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11DeviceContext1> context1;
+    ComPtr<IDXGISwapChain> swapChain;
+    ComPtr<IDXGISwapChain4> swapChain4;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
+          D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf()))
+     || FAILED(context.As(&context1)) || FAILED(swapChain.As(&swapChain4)))
+      return 3;
+    DXGI_SWAP_CHAIN_DESC got = {};
+    ComPtr<ID3D11Texture2D> buffer;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    D3D11_TEXTURE2D_DESC bufferDesc = {};
+    if (FAILED(swapChain->GetDesc(&got)) || got.BufferDesc.Format != scDesc.BufferDesc.Format
+     || FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf()))))
+      return 4;
+    buffer->GetDesc(&bufferDesc);
+    if (bufferDesc.Format != scDesc.BufferDesc.Format || FAILED(device->CreateRenderTargetView(buffer.Get(), nullptr, rtv.GetAddressOf())))
+      return 5;
+    // The two halves for some frames; then the window as the desktop has it.
+    const auto show = [&](const float left[4], const float right[4], int code) {
+      for (int frame = 0; frame < 40; frame++) {
+        const D3D11_RECT halves[2] = { { 0, 0, LONG(bufferDesc.Width / 2), LONG(bufferDesc.Height) },
+                                       { LONG(bufferDesc.Width / 2), 0, LONG(bufferDesc.Width), LONG(bufferDesc.Height) } };
+        context1->ClearView(rtv.Get(), left, &halves[0], 1);
+        context1->ClearView(rtv.Get(), right, &halves[1], 1);
+        if (FAILED(swapChain->Present(0, 0)))
+          return code;
+        Sleep(3);
+        MSG message;
+        while (PeekMessageA(&message, nullptr, 0, 0, PM_REMOVE))
+          DispatchMessageA(&message);
+      }
+      Sleep(200);
+      BITMAPINFO info = {};
+      info.bmiHeader.biSize = sizeof(info.bmiHeader);
+      info.bmiHeader.biWidth = 320;
+      info.bmiHeader.biHeight = -240;
+      info.bmiHeader.biPlanes = 1;
+      info.bmiHeader.biBitCount = 32;
+      void* bits = nullptr;
+      HDC screen = GetDC(nullptr);
+      HDC memory = CreateCompatibleDC(screen);
+      HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+      HGDIOBJ old = SelectObject(memory, bitmap);
+      const bool taken = PrintWindow(window, memory, 3) != FALSE;   // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+      GdiFlush();
+      const auto* pixels = static_cast<const DWORD*>(bits);
+      const auto at = [&](int x, int y, int channel) { return int((pixels[y * 320 + x] >> (16 - 8 * channel)) & 255); };
+      const auto hue = [&](int x, int y, int channel) {
+        return at(x, y, channel) > 60 && at(x, y, channel) > 2 * at(x, y, (channel + 1) % 3) && at(x, y, channel) > 2 * at(x, y, (channel + 2) % 3);
+      };
+      int reds = 0, blues = 0;
+      for (int y = 60; taken && y < 180; y++)
+        for (int x = 20; x < 140; x++) {
+          reds += hue(x, y, 0);
+          blues += hue(x + 160, y, 2);
+        }
+      if (taken)
+        std::printf("%s: %d red, %d blue of %d, left %d,%d,%d right %d,%d,%d\n", mode, reds, blues, 120 * 120, at(80, 120, 0), at(80, 120, 1),
+          at(80, 120, 2), at(240, 120, 0), at(240, 120, 1), at(240, 120, 2));
+      SelectObject(memory, old);
+      DeleteObject(bitmap);
+      DeleteDC(memory);
+      ReleaseDC(nullptr, screen);
+      return !taken ? code + 1 : reds < 120 * 120 * 6 / 10 ? code + 2 : blues < 120 * 120 * 6 / 10 ? code + 3 : 0;
+    };
+    const float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f }, blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    int result = show(red, blue, 10);
+    if (!result && app) {
+      // BT.709's red and blue at 200 nits in BT.2020 through PQ.
+      const float pqRed[4] = { 0.5322f, 0.3247f, 0.2071f, 1.0f }, pqBlue[4] = { 0.2865f, 0.1873f, 0.5682f, 1.0f };
+      DXGI_HDR_METADATA_HDR10 metadata = {};
+      metadata.MaxMasteringLuminance = 1000;
+      UINT support = 0;
+      if (FAILED(swapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(metadata), &metadata))
+       || FAILED(swapChain4->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support))
+       || FAILED(swapChain4->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
+        result = 20;
+      if (!result)
+        result = show(pqRed, pqBlue, 30);
+      if (!result && FAILED(swapChain4->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)))
+        result = 21;
+      if (!result)
+        result = show(red, blue, 40);
+    }
+    context->ClearState();
+    rtv.Reset();
+    buffer.Reset();
+    swapChain4.Reset();
+    swapChain.Reset();
+    DestroyWindow(window);
+    return result;
   }
 
   int runSpatialChild(bool renderScale, bool gamma = false, bool sharpen = false) {
@@ -32321,6 +32659,8 @@ int main(int argc, char** argv) {
     return runUpscalerInjectChild(argc > 2 ? UINT(std::atoi(argv[2])) : 128u, argc > 3 && std::strcmp(argv[3], "hud") == 0);
   if (argc > 1 && std::strcmp(argv[1], "--upscaler-auto-child") == 0)
     return runUpscalerAutoChild();
+  if (argc > 2 && std::strcmp(argv[1], "--hdr-child") == 0)
+    return runHdrChild(argv[2]);
   if (argc > 1 && std::strcmp(argv[1], "--spatial-child") == 0)
     return runSpatialChild(argc > 2 && std::strcmp(argv[2], "scale") == 0, argc > 2 && std::strcmp(argv[2], "gamma") == 0,
       argc > 2 && std::strcmp(argv[2], "sharpen") == 0);

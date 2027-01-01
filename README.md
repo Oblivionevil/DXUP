@@ -73,6 +73,9 @@ dxgi.frameLimiter = auto       # auto (default): latency, and smooth while the f
 dxgi.renderScale = 0.75        # render at this share of the resolution, scaled up by DXUP
 dxgi.sharpen = 0.5             # AMD FidelityFX RCAS sharpening of every frame (0-1, 0 off)
 dxgi.sdrGamma = 2.2            # with Windows HDR on, SDR games show with this gamma instead of the sRGB curve
+dxgi.hdr = true                # with Windows HDR on, SDR games show in HDR: brighter highlights
+dxgi.hdrPaperWhite = 200       # nits of their white (80-500; default auto: Windows' SDR brightness)
+dxgi.hdrPeak = 1000            # nits of their brightest highlights (400-10000; default auto: the monitor's, at most 2.5 times the white)
 dxgi.alwaysOnTop = true        # the game window stays above other windows
 dxgi.alwaysOnTopHotkey = ctrl+alt+t  # global key that turns it off and on ("off": none)
 dxgi.alwaysOnTopFocus = true   # with alwaysOnTop: the game takes the keyboard focus back from other programs
@@ -97,10 +100,17 @@ DXUP's in-game menu opens with Home (dxgi.menuKey) while the game is in the
 foreground: the arrow keys choose a line and change it, Enter acts, Esc
 closes, and the game does not see those keys while the menu is open. The
 upscaler and its sharpness, frame generation, RCAS sharpening, the frame rate
-limit and the frame rate display change at once (frame generation and RCAS
-when they were on at the start); render resolution and anisotropic filtering
+limit, HDR and the frame rate display change at once (frame generation, RCAS
+and HDR when they were on at the start); render resolution and anisotropic filtering
 at the next start. "Save" keeps the values in %LOCALAPPDATA%\DXUP\games.user.cfg,
 which DXUP reads after games.cfg and the DXUP Manager takes over into it.
+
+With `dxgi.hdr = true` and HDR on in Windows, DXUP shows games made for SDR
+in HDR10. The picture stays as it is up to half of its white (in linear
+light); above, highlights get brighter, up to `dxgi.hdrPeak` for pure white.
+Should text or the sky glare: lower the peak, or the white with
+`dxgi.hdrPaperWhite`; both are in the in-game menu and change at once. Games
+with HDR of their own are left alone, screenshots stay SDR.
 
 Direct3D 7-9 shaders are compiled by DXUP itself, straight from the game's
 shader code to DXBC, in a fraction of a millisecond when the game creates

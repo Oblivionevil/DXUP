@@ -2,6 +2,7 @@
 
 #include "d3d12_backend_device.h"
 #include "d3d12_frame_pacer.h"
+#include "d3d12_hdr_output.h"
 #include "d3d12_gpu_profiler.h"
 #include "d3d12_command_recorder.h"
 #include "../upscale/upscaler.h"
@@ -440,7 +441,8 @@ namespace dxup::d3d12 {
     // A screenshot of image (a swap chain buffer) into path: read back now
     // (waits for the GPU once), written as a PNG on a thread of its own
     // (d3d12_backend_screenshot.cpp).
-    bool saveScreenshot(IBackendImage* image, std::wstring path);
+    // floatEncoded: a float picture holds sRGB values, not linear light.
+    bool saveScreenshot(IBackendImage* image, std::wstring path, bool floatEncoded = false);
     // The scene color before its first transparent draw (the opaque part):
     // the reactive mask of transparencies is where the frame differs from
     // it. dropOpaqueScene: an opaque draw came after it.
@@ -473,7 +475,7 @@ namespace dxup::d3d12 {
     void setMotionCoverageSink(std::shared_ptr<std::atomic<uint32_t>> sink) { m_motionCoverage = std::move(sink); }
     // At Present: the frame without its interface at presentImage's size for
     // frame generation (null: none this frame); kept until the frame after.
-    ID3D12Resource* takeFrameGenerationHudless(IBackendImage* presentImage);
+    ID3D12Resource* takeFrameGenerationHudless(IBackendImage* presentImage, const OutputEncoding& encoding);
     // dxup.conf dxgi.upscale: src (single-sampled) scaled up to fill dst,
     // then sharpened (sharpness 0-1, 0 off); dst ends in COPY_DEST.
     bool scaleImage(IBackendImage* dst, IBackendImage* src, float sharpness);
@@ -490,7 +492,7 @@ namespace dxup::d3d12 {
     // into dst of another format; with gamma above 0 its sRGB-encoded values
     // are re-encoded so that the sRGB curve the system applies shows them
     // with that gamma. dst ends in COPY_DEST.
-    bool convertImage(IBackendImage* dst, IBackendImage* src, float gamma);
+    bool convertImage(IBackendImage* dst, IBackendImage* src, const OutputEncoding& encoding);
 #endif
     void upsampleImage(IBackendImage* dst, IBackendImage* src, DXGI_FORMAT format, DXGI_FORMAT readFormat) override;
     void resolveSampleZero(IBackendImage* dst, IBackendImage* src, DXGI_FORMAT format, DXGI_FORMAT readFormat) override;
@@ -1576,7 +1578,10 @@ namespace dxup::d3d12 {
     Rc<IBackendImage>           m_hudlessOutputs[2];
     uint32_t                    m_hudlessOutputIndex = 0;
     Rc<IBackendImage>           m_presentComposed;
-    ID3D12Resource*             m_frameGenHudless = nullptr;
+    D3D12BackendImage*          m_frameGenHudless = nullptr;
+    // The same as the swap chain's buffer has it (dxgi.sdrGamma, dxgi.hdr).
+    Rc<IBackendImage>           m_hudlessEncoded[2];
+    uint32_t                    m_hudlessEncodedIndex = 0;
     ComPtr<ID3D12RootSignature> m_hudComposeRootSignature;
     ComPtr<ID3D12PipelineState> m_hudComposePso;
     bool createHudComposePass();
@@ -1680,7 +1685,7 @@ namespace dxup::d3d12 {
     Rc<IBackendImage> m_scaleIntermediate;
     ID3D12PipelineState* getOrCreateScalePso(uint32_t pass, DXGI_FORMAT format);
     void drawScalePass(ID3D12PipelineState* pso, D3D12BackendImage* dst, DXGI_FORMAT dstFormat,
-                       D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant);
+                       D3D12BackendImage* src, DXGI_FORMAT srcFormat, const uint32_t* constants, uint32_t constantCount = 1);
     D3D12_SHADER_BYTECODE m_mipGenVsBytecode = {};
     // Downsampling shaders for 1D, 2D and 3D images (all as arrays but 3D).
     std::array<D3D12_SHADER_BYTECODE, 3> m_mipGenPsBytecode = {};

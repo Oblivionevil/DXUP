@@ -6,6 +6,7 @@
 // resolution. dxgi.sharpen sharpens with RCAS alone, at the game's size.
 
 #include "d3d12_backend_context.h"
+#include "d3d12_output_shader.h"
 #include "d3d12_rcas_shader.h"
 
 #include <cstring>
@@ -58,22 +59,6 @@ namespace dxup::d3d12 {
     // second pass; MIT license) as in d3d12_rcas_shader.h.
     const char* const kSharpenShader = kRcasShader;
 
-    // dxgi.sdrGamma: Windows shows an SDR picture on an HDR monitor through
-    // the piecewise sRGB curve; an SDR monitor (and what games are made on)
-    // follows a pure power curve, darker near black. The value v' whose sRGB
-    // decoding is v to the power gamma shows v as that monitor would.
-    const char kConvertShader[] =
-      "Texture2D<float4> src : register(t0);\n"
-      "cbuffer Constants : register(b0) { float gamma; };\n"
-      "float4 main(float4 pos : SV_Position) : SV_Target {\n"
-      "  float4 c = src.Load(int3(int2(pos.xy), 0));\n"
-      "  if (gamma > 0.0f) {\n"
-      "    const float3 l = pow(saturate(c.rgb), gamma);\n"
-      "    c.rgb = l <= 0.0031308f ? l * 12.92f : 1.055f * pow(l, 1.0f / 2.4f) - 0.055f;\n"
-      "  }\n"
-      "  return c;\n"
-      "}\n";
-
     DXGI_FORMAT unormOf(DXGI_FORMAT format) {
       switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -99,7 +84,7 @@ namespace dxup::d3d12 {
       return it->second.Get();
     ComPtr<ID3DBlob>& blob = m_scalePassPs[pass < 3 ? pass : 0];
     if (!blob) {
-      const char* source = pass == 2 ? kConvertShader : pass ? kSharpenShader : kScaleShader;
+      const char* source = pass == 2 ? kOutputShader : pass ? kSharpenShader : kScaleShader;
       ComPtr<ID3DBlob> errors;
       const HRESULT hr = D3DCompile(source, strlen(source), "scale_pass_ps", nullptr, nullptr, "main", "ps_5_0",
         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob.ReleaseAndGetAddressOf(), errors.ReleaseAndGetAddressOf());
@@ -139,7 +124,8 @@ namespace dxup::d3d12 {
   }
 
   void D3D12BackendContext::drawScalePass(ID3D12PipelineState* pso, D3D12BackendImage* dst, DXGI_FORMAT dstFormat,
-                                          D3D12BackendImage* src, DXGI_FORMAT srcFormat, uint32_t constant) {
+                                          D3D12BackendImage* src, DXGI_FORMAT srcFormat,
+                                          const uint32_t* constants, uint32_t constantCount) {
 #ifdef _WIN32
     holdBatchResource(dst->getResource());
     holdBatchResource(src->getResource());
@@ -177,7 +163,7 @@ namespace dxup::d3d12 {
     ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
     m_cmdList->SetDescriptorHeaps(2, heaps);
     m_cmdList->SetGraphicsRootDescriptorTable(0, gpuSrv);
-    m_cmdList->SetGraphicsRoot32BitConstant(1, constant, 0);
+    m_cmdList->SetGraphicsRoot32BitConstants(1, constantCount, constants, 0);
     m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VIEWPORT viewport = {};
     viewport.Width = static_cast<float>(dstDesc.width);
@@ -188,7 +174,7 @@ namespace dxup::d3d12 {
     m_cmdList->RSSetScissorRects(1, &scissor);
     m_cmdList->DrawInstanced(3, 1, 0, 0);
 #else
-    (void)pso; (void)dst; (void)dstFormat; (void)src; (void)srcFormat; (void)constant;
+    (void)pso; (void)dst; (void)dstFormat; (void)src; (void)srcFormat; (void)constants; (void)constantCount;
 #endif
   }
 
@@ -241,12 +227,13 @@ namespace dxup::d3d12 {
     ensureDescriptorHeapSpace();
     if (m_gpuProfiler.capturing())
       m_gpuProfiler.onInternal(m_cmdList.raw(), "spatial upscale", dst->getResource(), dstFormat);
-    drawScalePass(scalePso, scaled, dstFormat, src, srcFormat, 0);
+    const uint32_t none = 0;
+    drawScalePass(scalePso, scaled, dstFormat, src, srcFormat, &none);
     if (sharpen) {
       const float con = rcasConstant(sharpness);
       uint32_t bits;
       std::memcpy(&bits, &con, sizeof(bits));
-      drawScalePass(sharpenPso, dst, dstFormat, scaled, dstFormat, bits);
+      drawScalePass(sharpenPso, dst, dstFormat, scaled, dstFormat, &bits);
     }
     // What comes next (the FPS overlay, Present) copies into the buffer or
     // moves it on from here. The transition stays pending: it goes with the
@@ -288,7 +275,7 @@ namespace dxup::d3d12 {
     const float con = rcasConstant(sharpness);
     uint32_t bits;
     std::memcpy(&bits, &con, sizeof(bits));
-    drawScalePass(pso, dst, dstFormat, src, srcFormat, bits);
+    drawScalePass(pso, dst, dstFormat, src, srcFormat, &bits);
     // Pending, as after scaleImage.
     transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
     restoreAfterInternalPass();
@@ -300,7 +287,7 @@ namespace dxup::d3d12 {
 #endif
   }
 
-  bool D3D12BackendContext::convertImage(IBackendImage* dstImage, IBackendImage* srcImage, float gamma) {
+  bool D3D12BackendContext::convertImage(IBackendImage* dstImage, IBackendImage* srcImage, const OutputEncoding& encoding) {
 #ifdef _WIN32
     ContextLock ctxLock(*this);
     auto* dst = static_cast<D3D12BackendImage*>(dstImage);
@@ -318,17 +305,18 @@ namespace dxup::d3d12 {
       return false;
     ensureDescriptorHeapSpace();
     if (m_gpuProfiler.capturing())
-      m_gpuProfiler.onInternal(m_cmdList.raw(), "sdr gamma", dst->getResource(), dstFormat);
-    uint32_t bits;
-    std::memcpy(&bits, &gamma, sizeof(bits));
-    drawScalePass(pso, dst, dstFormat, src, srcFormat, bits);
+      m_gpuProfiler.onInternal(m_cmdList.raw(), "output encoding", dst->getResource(), dstFormat);
+    uint32_t bits[3];
+    const float values[3] = { encoding.gamma, encoding.paperWhite, encoding.peak };
+    std::memcpy(bits, values, sizeof(bits));
+    drawScalePass(pso, dst, dstFormat, src, srcFormat, bits, 3);
     // Pending, as after scaleImage.
     transitionResource(dst, D3D12_RESOURCE_STATE_COPY_DEST);
     restoreAfterInternalPass();
     m_copyOpsSinceFlush++;
     return true;
 #else
-    (void)dstImage; (void)srcImage; (void)gamma;
+    (void)dstImage; (void)srcImage; (void)encoding;
     return false;
 #endif
   }

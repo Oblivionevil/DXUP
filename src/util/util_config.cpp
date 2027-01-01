@@ -570,6 +570,13 @@ namespace dxup {
       overrides.frameLimiter = limiter == "latency" ? FrameLimiterMode::Latency : limiter == "smooth" ? FrameLimiterMode::Smooth : FrameLimiterMode::Auto;
     }
     overrides.startGuard = config.getBool("dxgi.startGuard", true);
+    {
+      // "auto" and anything else below the range: 0.
+      const float white = config.getFloat("dxgi.hdrPaperWhite", 0.0f), peak = config.getFloat("dxgi.hdrPeak", 0.0f);
+      overrides.hdr = config.getBool("dxgi.hdr", false);
+      overrides.hdrPaperWhite = white > 0.0f ? (std::min)((std::max)(white, 80.0f), 500.0f) : 0.0f;
+      overrides.hdrPeak = peak > 0.0f ? (std::min)((std::max)(peak, 400.0f), 10000.0f) : 0.0f;
+    }
     // Sample counts D3D11 hardware offers.
     const int32_t samples = config.getInt("d3d11.msaaSamples", 0);
     overrides.msaaSamples = (samples == 2 || samples == 4 || samples == 8 || samples == 16) ? samples : 0;

@@ -28,7 +28,7 @@ namespace dxup {
       if (m_small) DeleteObject(m_small);
     }
 
-    void render(d3d12::D3D12BackendContext* ctx, IBackendImage* target) {
+    void render(d3d12::D3D12BackendContext* ctx, IBackendImage* target, const d3d12::OutputEncoding& encoding = {}) {
       if (!ctx || !target)
         return;
       MenuView view;
@@ -38,7 +38,9 @@ namespace dxup {
       if (desc.sampleCount > 1 || !texelBytes(desc.format))
         return;
       const std::wstring signature = signatureOf(view);
-      if (signature != m_signature || desc.width != m_targetWidth || desc.height != m_targetHeight || desc.format != m_format) {
+      const bool otherEncoding = encoding.paperWhite != m_encoding.paperWhite;
+      m_encoding = encoding;
+      if (otherEncoding || signature != m_signature || desc.width != m_targetWidth || desc.height != m_targetHeight || desc.format != m_format) {
         m_signature = signature;
         m_targetWidth = desc.width;
         m_targetHeight = desc.height;
@@ -244,6 +246,7 @@ namespace dxup {
       const size_t count = size_t(width) * size_t(height);
       const uint32_t bytes = texelBytes(m_format);
       m_texels.assign(count * bytes / 4, 0);
+      uint32_t last = 0, texel = 0;
       for (size_t i = 0; i < count; i++) {
         const uint32_t p = bgrx[i];
         const uint32_t b = p & 0xFF, g = (p >> 8) & 0xFF, r = (p >> 16) & 0xFF;
@@ -252,7 +255,11 @@ namespace dxup {
             m_texels[i] = r | (g << 8) | (b << 16) | 0xFF000000u;
             break;
           case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
-            m_texels[i] = ((r * 1023 + 127) / 255) | (((g * 1023 + 127) / 255) << 10) | (((b * 1023 + 127) / 255) << 20) | (3u << 30);
+            // (Few colors: worked out when one changes.)
+            if (!i || p != last)
+              texel = d3d12::HdrOutput::overlayTexel(m_encoding, r, g, b);
+            last = p;
+            m_texels[i] = texel;
             break;
           case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: {
             // scRGB: 1.0 is 80 nits; the menu at about 200.
@@ -269,6 +276,7 @@ namespace dxup {
     }
 
     std::wstring          m_signature;
+    d3d12::OutputEncoding m_encoding;
     std::vector<uint32_t> m_texels;
     uint32_t              m_width = 0, m_height = 0, m_x = 0, m_y = 0;
     uint32_t              m_targetWidth = 0, m_targetHeight = 0;

@@ -101,7 +101,7 @@ namespace dxup::d3d12 {
 
   }
 
-  bool D3D12BackendContext::saveScreenshot(IBackendImage* imageIn, std::wstring path) {
+  bool D3D12BackendContext::saveScreenshot(IBackendImage* imageIn, std::wstring path, bool floatEncoded) {
     ContextLock ctxLock(*this);
     auto* image = static_cast<D3D12BackendImage*>(imageIn);
     if (m_deviceRemoved || !image || !image->getResource())
@@ -184,9 +184,11 @@ namespace dxup::d3d12 {
             // Linear (scRGB): as SDR white 1.0, clamped.
             uint16_t h[4];
             std::memcpy(h, row + x * 8, 8);
-            out[2] = toByte(linearToSrgb(halfToFloat(h[0])));
-            out[1] = toByte(linearToSrgb(halfToFloat(h[1])));
-            out[0] = toByte(linearToSrgb(halfToFloat(h[2])));
+            // (floatEncoded: sRGB values already.)
+            for (int i = 0; i < 3; i++) {
+              const float v = halfToFloat(h[i]);
+              out[2 - i] = toByte(floatEncoded ? v : linearToSrgb(v));
+            }
             break;
           }
         }

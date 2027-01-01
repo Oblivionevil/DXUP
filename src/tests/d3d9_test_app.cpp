@@ -8356,6 +8356,31 @@ int main(int argc, char** argv) {
       report("present_scaling", !render && !spatial && !copied && !plain, "renderScale " + std::to_string(render) + ", upscale " + std::to_string(spatial)
         + ", through a copy " + std::to_string(copied) + ", direct " + std::to_string(plain));
     }
+    // dxgi.hdr and dxgi.sdrGamma, the monitor taken as one in HDR: the
+    // picture and the frame rate display through real HDR10 buffers.
+    if (wantScene("hdr_output")) {
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", "1");
+      const auto run = [&](const char* more) {
+        removeImages();
+        return runWith(settings(more).c_str(), "--present-child 320 240 0 0");
+      };
+      for (const wchar_t* name : { L"logdxup_dxup_d3d9.log", L"logdxup_dxgi.log", L"logdxup.log" })
+        DeleteFileW((dir + name).c_str());
+      const int hdr = run("dxgi.hdr = true\n");
+      const std::string log = onDirect ? readLogs(dir, L"logdxup_dxup_d3d9.log") : readLogs(dir);
+      const bool hdr10 = log.find("HDR output: HDR10 (white 200, peak 500 nits), hr=0x00000000") != std::string::npos;
+      const int scaled = run("dxgi.hdr = true\ndxgi.renderScale = 0.5\n");
+      const int sharpened = run("dxgi.hdr = true\ndxgi.sharpen = 0.5\n");
+      const int gamma = run("dxgi.sdrGamma = 2.2\n");
+      const int digits = withMarker(L"dxup_show_fps_overlay.txt", [&] {
+        return runWith(settings("dxgi.hdr = true\n").c_str(), "--present-child 320 240 0 1");
+      });
+      SetEnvironmentVariableA("DXUP_TEST_FORCE_HDR", nullptr);
+      removeImages();
+      report("hdr_output", !hdr && hdr10 && !scaled && !sharpened && !gamma && !digits, "code " + std::to_string(hdr) + (hdr10 ? "" : " (not HDR10)")
+        + ", scaled " + std::to_string(scaled) + ", sharpened " + std::to_string(sharpened) + ", sdrGamma " + std::to_string(gamma)
+        + ", frame rate display " + std::to_string(digits));
+    }
     if (wantScene("frame_limiter")) {
       const int latency = runWith(settings("dxgi.maxFrameRate = 50\ndxgi.frameLimiter = latency\n").c_str(), "--frame-limiter-child");
       const int smooth = runWith(settings("dxgi.maxFrameRate = 50\ndxgi.frameLimiter = smooth\n").c_str(), "--frame-limiter-child");

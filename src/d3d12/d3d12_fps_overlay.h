@@ -37,11 +37,12 @@ namespace dxup {
 
     // The counter as 8-bit RGBA texels (green on gray reads the same as
     // BGRA), on targets of that size of texel only, which it fits on.
-    void render(d3d12::D3D12BackendContext* ctx, IBackendImage* target) {
+    void render(d3d12::D3D12BackendContext* ctx, IBackendImage* target, const d3d12::OutputEncoding& encoding = {}) {
       const ImageDesc& targetDesc = target->getDesc();
       switch (targetDesc.format) {
         case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
           break;
         default:
           return;
@@ -112,6 +113,11 @@ namespace dxup {
         }
       }
 
+      if (targetDesc.format == DXGI_FORMAT_R10G10B10A2_TYPELESS || targetDesc.format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        const uint32_t dark = d3d12::HdrOutput::overlayTexel(encoding, 0x1A, 0x1A, 0x1A), green = d3d12::HdrOutput::overlayTexel(encoding, 0, 0xFF, 0);
+        for (uint32_t& texel : px)
+          texel = texel == 0xFF00FF00 ? green : dark;
+      }
       ctx->blitPixels(target, targetW - overlayW - 8, 8, overlayW, overlayH, px.data());
     }
 
