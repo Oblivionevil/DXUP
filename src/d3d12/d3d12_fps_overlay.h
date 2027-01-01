@@ -66,16 +66,24 @@ namespace dxup {
         {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P (12)
         {0x0E,0x11,0x10,0x0E,0x01,0x11,0x0E}, // S (13)
         {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}, // . (14)
+        {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M (15)
       };
       auto ci = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c == 'F') return 11; if (c == 'P') return 12;
         if (c == 'S') return 13; if (c == '.') return 14;
+        if (c == 'M') return 15;
         return 10;
       };
 
-      char fpsStr[16];
-      snprintf(fpsStr, sizeof(fpsStr), "%.1f FPS", m_currentFps);
+      // With the time from the start of a frame to its picture, where known.
+      char fpsStr[40];
+      const LiveBlock* block = liveBlock();
+      const uint32_t latencyUs = block ? block->frameLatencyUs.load(std::memory_order_relaxed) : 0;
+      if (latencyUs)
+        snprintf(fpsStr, sizeof(fpsStr), "%.1f FPS  %.1f MS", m_currentFps, double(latencyUs) / 1000.0);
+      else
+        snprintf(fpsStr, sizeof(fpsStr), "%.1f FPS", m_currentFps);
       uint32_t textLen = static_cast<uint32_t>(strlen(fpsStr));
 
       constexpr uint32_t S = 2, CW = 5*S, CH = 7*S, GAP = S, PAD = 4;

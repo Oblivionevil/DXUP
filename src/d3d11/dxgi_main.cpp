@@ -9,6 +9,8 @@
 #include <new>
 #include <utility>
 #include "../util/util_optiscaler.h"
+#include "../util/util_reshade.h"
+#include "../util/util_start_guard.h"
 
 static HINSTANCE s_dxgiDllInstance = nullptr;
 
@@ -134,6 +136,8 @@ namespace {
       void** ppFactory) {
     if (!ppFactory)
       return E_INVALIDARG;
+    if (dxup::start_guard::stepAside())
+      return createSystemFactory(entryPoint, flags, requestedIid, ppFactory);
     loadSiblingD3D11();
 
     *ppFactory = nullptr;
@@ -205,12 +209,17 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
       s_dxgiDllInstance = hinstDLL;
       DisableThreadLibraryCalls(hinstDLL);
       logMessage(LogLevel::Info, "DXUP dxgi.dll loaded (DLL_PROCESS_ATTACH)");
+      if (dxup::start_guard::stepAside())
+        break;
       loadOptiScalerIfPresent();
+      loadReShadeIfPresent();
       // Headless tests: no window of the process comes to the front.
       dxup::headless::installForThisThread();
       break;
     case DLL_PROCESS_DETACH:
       logMessage(LogLevel::Info, "DXUP dxgi.dll unloading (DLL_PROCESS_DETACH)");
+      if (lpvReserved)   // (the process ends)
+        start_guard::noteExit();
       break;
   }
   return TRUE;

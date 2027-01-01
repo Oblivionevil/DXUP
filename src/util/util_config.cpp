@@ -565,7 +565,11 @@ namespace dxup {
     overrides.menuKey = config.getString("dxgi.menuKey", "home");
     const float maxFrameRate = config.getFloat("dxgi.maxFrameRate", 0.0f);
     overrides.maxFrameRate = maxFrameRate >= 1.0f ? (std::min)(maxFrameRate, 10000.0f) : 0.0f;
-    overrides.frameLimiter = config.getString("dxgi.frameLimiter", "smooth") == "latency" ? FrameLimiterMode::Latency : FrameLimiterMode::Smooth;
+    {
+      const std::string limiter = config.getString("dxgi.frameLimiter", "auto");
+      overrides.frameLimiter = limiter == "latency" ? FrameLimiterMode::Latency : limiter == "smooth" ? FrameLimiterMode::Smooth : FrameLimiterMode::Auto;
+    }
+    overrides.startGuard = config.getBool("dxgi.startGuard", true);
     // Sample counts D3D11 hardware offers.
     const int32_t samples = config.getInt("d3d11.msaaSamples", 0);
     overrides.msaaSamples = (samples == 2 || samples == 4 || samples == 8 || samples == 16) ? samples : 0;
@@ -654,7 +658,7 @@ namespace dxup {
         result.msaaScope == MsaaScope::All ? "all" : "geometry",
         result.sgssaa == SgssaaMode::Full ? "full" : result.sgssaa == SgssaaMode::Alpha ? "alpha" : "off",
         result.syncInterval, result.maxFrameLatency, result.lowLatency ? 1 : 0, double(result.maxFrameRate),
-        result.frameLimiter == FrameLimiterMode::Latency ? "latency" : "smooth", result.asyncShaders ? 1 : 0, result.shaderPrecompile ? 1 : 0,
+        result.frameLimiter == FrameLimiterMode::Latency ? "latency" : result.frameLimiter == FrameLimiterMode::Smooth ? "smooth" : "auto", result.asyncShaders ? 1 : 0, result.shaderPrecompile ? 1 : 0,
         result.upscaler, result.upscalerSharpness, static_cast<unsigned long long>(result.upscalerShader),
         result.upscalerAuto ? 1 : 0, result.spatialUpscale ? 1 : 0, result.spatialSharpness, result.renderScale, result.sharpen, result.frameGeneration ? 1 : 0, result.sdrGamma,
         result.relaxedUavBarriers ? 1 : 0, result.recordThread ? 1 : 0, result.submitThread ? 1 : 0, result.fastAnisotropy,

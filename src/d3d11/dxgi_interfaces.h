@@ -12,6 +12,7 @@
 #ifdef _WIN32
 
 #include "../util/util_headless.h"
+#include "../util/util_start_guard.h"
 #include "../util/util_screenshot.h"
 #include "../util/util_upscaler_cache.h"
 #include <dxgi1_6.h>
@@ -2004,6 +2005,7 @@ namespace dxup {
 
     HRESULT presentFrame(UINT syncInterval, UINT flags, bool present1) {
       HitchScope hitch("present", syncInterval);
+      start_guard::notePresent();
       // A device DXUP lost without the system knowing (IBackendDevice::
       // lostReason): the application recreates it as after a GPU fault.
       if (IBackendDevice* backend = m_d3d11Device ? m_d3d11Device->GetBackend() : nullptr) {
@@ -3034,6 +3036,7 @@ namespace dxup {
       // DXGIFactory::QueryInterface).
       frameGeneration = framegen::createSwapChain(dir, backendFactory, queue, window, desc,
         fullscreenDesc ? &fullscreen : nullptr, swapChain.ReleaseAndGetAddressOf(), error);
+      liveNoteAvailable(kFrameGenerationBit, frameGeneration != nullptr, error.find("not found") != std::string::npos);
       if (frameGeneration) {
         logMessage(LogLevel::Warn, "frame generation: FidelityFX swap chain %ux%u fmt %u from %ls%s", desc->Width, desc->Height,
           static_cast<unsigned>(desc->Format), dir.c_str(), GetModuleHandleW(L"OptiScaler.dll") ? " (OptiScaler loaded)" : "");

@@ -6,16 +6,23 @@
 #include "../d3d9/d3d9_objects.h"
 #include "../util/util_types.h"
 #include "../util/util_optiscaler.h"
+#include "../util/util_reshade.h"
+#include "../util/util_start_guard.h"
 
 using namespace dxup;
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID processEnds) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(instance);
     logMessage(LogLevel::Info, "DXUP d3d8.dll loaded (DLL_PROCESS_ATTACH)");
+    if (start_guard::stepAside())
+      return TRUE;
     loadOptiScalerIfPresent();
+    loadReShadeIfPresent();
     // Headless tests: no window of the process comes to the front.
     dxup::headless::installForThisThread();
+  } else if (reason == DLL_PROCESS_DETACH && processEnds) {
+    start_guard::noteExit();
   }
   return TRUE;
 }
@@ -23,7 +30,13 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
 extern "C" {
 
 IDirect3D8* WINAPI Direct3DCreate8(UINT sdkVersion) {
+  if (start_guard::stepAside()) {
+    using Create = IDirect3D8*(WINAPI*)(UINT);
+    const auto create = reinterpret_cast<Create>(start_guard::systemFunction(L"d3d8.dll", "Direct3DCreate8"));
+    return create ? create(sdkVersion) : nullptr;
+  }
   logMessage(LogLevel::Info, "Direct3DCreate8 (SDK %u)", sdkVersion);
+  start_guard::noteStart();
   dxup::legacy::setLegacyBackend(dxup::UserOverrides::get().d3d8Backend);
   return new d3d8::Interface8(new d3d9::Interface(false));
 }

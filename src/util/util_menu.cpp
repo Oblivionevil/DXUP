@@ -25,7 +25,7 @@ namespace dxup {
     static LiveBlock* block = [] {
       wchar_t name[64];
       // The layout's version in the name: DLLs of another release keep their own.
-      swprintf_s(name, L"Local\\DXUP.Live2.%lu", GetCurrentProcessId());
+      swprintf_s(name, L"Local\\DXUP.Live3.%lu", GetCurrentProcessId());
       // Never closed: the block lives as long as the process.
       HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LiveBlock), name);
       if (!mapping)
@@ -133,7 +133,33 @@ namespace dxup {
     }
 
     // The upscaler's state for the menu's status line (empty without one).
+    // What is chosen but does not run, and why (empty: nothing).
+    std::wstring unavailableStatus(const LiveBlock& block) {
+      const uint32_t bits = block.unavailable.load(std::memory_order_relaxed);
+      if (!bits)
+        return std::wstring();
+      const UserOverrides& overrides = UserOverrides::get();
+      const int kind = liveInt(LiveSetting::Upscaler, int32_t(overrides.upscaler));
+      std::wstring text;
+      const auto say = [&](uint32_t bit, const wchar_t* name) {
+        if (!(bits & (bit | (bit << 16))))
+          return;
+        if (!text.empty())
+          text += L"  ·  ";
+        text += name;
+        text += bits & bit ? T(L": Dateien fehlen (DXUP Manager: „Dateien laden“)", L": files missing (DXUP Manager: \"Load files\")")
+                           : T(L": läuft auf diesem PC nicht", L": does not run on this PC");
+      };
+      if (kind >= 1 && kind <= 3)
+        say(1u << kind, kind == 1 ? L"DLSS" : kind == 2 ? L"FSR" : L"XeSS");
+      if (overrides.frameGeneration)
+        say(kFrameGenerationBit, T(L"Frame Generation", L"Frame generation"));
+      return text;
+    }
+
     std::wstring upscalerStatus(const LiveBlock& block) {
+      if (const std::wstring missing = unavailableStatus(block); !missing.empty())
+        return missing;
       const auto mode = UpscalerMode(block.upscalerMode.load(std::memory_order_relaxed));
       const wchar_t* state = nullptr;
       switch (mode) {

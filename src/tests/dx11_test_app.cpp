@@ -27,6 +27,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "../d3d12/d3d12_auto_limiter.h"
+
 #include <functional>
 #include <string>
 #include <thread>
@@ -525,6 +527,9 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"config_file_env", &Dx11TestApp::testConfigFileEnv},
         {"gpu_spoof", &Dx11TestApp::testGpuSpoof},
         {"high_priority", &Dx11TestApp::testHighPriority},
+        {"auto_limiter", &Dx11TestApp::testAutoLimiter},
+        {"start_guard", &Dx11TestApp::testStartGuard},
+        {"reshade_beside", &Dx11TestApp::testReShadeBeside},
         {"forced_sgssaa", &Dx11TestApp::testForcedSgssaa},
         {"forced_msaa_targets", &Dx11TestApp::testForcedMsaaTargets},
         {"forced_msaa_scope", &Dx11TestApp::testForcedMsaaScope},
@@ -13999,6 +14004,146 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
         return false;
       }
       return true;
+    }
+
+    // dxgi.frameLimiter = auto on made up frame times at 225 fps: least
+    // latency for an even game and through single hitches, even distances
+    // while every 14th frame is long (a game's simulation ticks), back after
+    // it calmed down, and not for a game that cannot reach the limit.
+    bool testAutoLimiter(std::string& error) {
+      dxup::d3d12::AutoLimiter limiter;
+      const double step = 1000.0 / 225.0;
+      uint32_t noise = 1;
+      const auto run = [&](int frames, const std::function<double(int)>& time, int* changes = nullptr) {
+        bool smooth = limiter.note(time(0), step);
+        for (int i = 1; i < frames; i++) {
+          noise = noise * 1664525u + 1013904223u;
+          const bool now = limiter.note(time(i) + double(noise >> 24) / 256.0 * 0.4, step);
+          if (changes && now != smooth)
+            (*changes)++;
+          smooth = now;
+        }
+        return smooth;
+      };
+      int changes = 0;
+      if (run(2000, [](int) { return 2.3; }, &changes) || changes) {
+        error = "an even game is not left at least latency";
+        return false;
+      }
+      if (run(2000, [](int i) { return i % 600 == 300 ? 30.0 : 2.3; }, &changes) || changes) {
+        error = "single hitches change the mode";
+        return false;
+      }
+      if (!run(900, [](int i) { return i % 14 == 0 ? 5.3 : 2.3; }, &changes) || changes != 1) {
+        error = formatString("long frames every 64 ms: %d changes, not shown evenly", changes);
+        return false;
+      }
+      changes = 0;
+      if (run(5000, [](int) { return 2.3; }, &changes) || changes != 1) {
+        error = formatString("calm again: %d changes, still shown evenly", changes);
+        return false;
+      }
+      // Uneven for good: tried again ever more seldom.
+      changes = 0;
+      run(225 * 120, [](int i) { return i % 14 == 0 ? 5.3 : 2.3; }, &changes);
+      if (changes != 1) {
+        error = formatString("an uneven game changed the mode %d times in two minutes", changes);
+        return false;
+      }
+      limiter = dxup::d3d12::AutoLimiter();
+      if (run(3000, [](int i) { return i % 14 == 0 ? 15.0 : 9.0; })) {
+        error = "a game that never reaches the limit is shown evenly";
+        return false;
+      }
+      return !limiter.note(5.0, 0.0);
+    }
+
+    // dxgi.startGuard: two starts that crash leave the third to Windows'
+    // Direct3D; ordinary ends, long runs and another DXUP build count anew.
+    bool testStartGuard(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char temp[MAX_PATH] = {};
+      GetTempPathA(MAX_PATH, temp);
+      const std::string record = formatString("%sdxup_starts_%lu.cfg", temp, GetCurrentProcessId());
+      DeleteFileA(record.c_str());
+      SetEnvironmentVariableA("DXUP_STARTS_FILE", record.c_str());
+      SetEnvironmentVariableA("DXUP_START_GOOD_MS", "400");
+      // What a child ran on: 10 DXUP, 11 Windows (crashed children: 3).
+      const auto child = [&](const char* mode) {
+        std::string ignored;
+        runChildProcess((std::string("--start-guard-child ") + mode).c_str(), ignored);
+        unsigned code = 0;
+        return sscanf_s(ignored.c_str(), "the child exited with %u", &code) == 1 ? int(code) : 0;
+      };
+      const auto text = [&] {
+        std::string content(4096, '\0');
+        FILE* file = nullptr;
+        if (fopen_s(&file, record.c_str(), "rb") || !file)
+          return std::string();
+        content.resize(std::fread(&content[0], 1, content.size(), file));
+        std::fclose(file);
+        return content;
+      };
+      const auto check = [&](const char* what, int got, int wanted, bool recorded, const char* part = nullptr) {
+        const std::string now = text();
+        if (got == wanted && (now.find("[game]") != std::string::npos) == recorded && (!part || now.find(part) != std::string::npos))
+          return true;
+        error = formatString("%s: child %d (wanted %d), record: %s", what, got, wanted, now.c_str());
+        return false;
+      };
+      bool passed = check("an ordinary end", child("exit"), 10, false)
+        && check("one crash", child("crash"), 3, true, "failed = 1")
+        && check("an ordinary end after it", child("exit"), 10, false)
+        && check("the first of two crashes", child("crash"), 3, true, "failed = 1")
+        && check("the second", child("crash"), 3, true, "native = true")
+        && check("left to Windows", child("exit"), 11, true, "native = true")
+        && check("and again", child("crash"), 3, true, "failed = 2");
+      if (passed) {
+        // Another build of DXUP tries again.
+        std::string now = text();
+        now.replace(now.find("build = ") + 8, 4, "0000");
+        FILE* file = nullptr;
+        if (!fopen_s(&file, record.c_str(), "wb") && file) {
+          std::fwrite(now.data(), 1, now.size(), file);
+          std::fclose(file);
+        }
+        passed = check("another build", child("exit"), 10, false)
+          && check("killed after a good run", child("long"), 3, false)
+          && check("a crash", child("crash"), 3, true, "failed = 1");
+      }
+      SetEnvironmentVariableA("DXUP_CONFIG", "dxgi.startGuard = false");
+      if (passed)
+        passed = check("turned off", child("crash"), 3, true, "failed = 1") && check("turned off", child("crash"), 3, true, "failed = 1");
+      SetEnvironmentVariableA("DXUP_CONFIG", nullptr);
+      SetEnvironmentVariableA("DXUP_STARTS_FILE", nullptr);
+      SetEnvironmentVariableA("DXUP_START_GOOD_MS", nullptr);
+      DeleteFileA(record.c_str());
+      return passed;
+    }
+
+    // ReShade64.dll / ReShade32.dll next to the game is loaded by DXUP, once
+    // (here any other DLL of Windows under that name).
+    bool testReShadeBeside(std::string& error) {
+      if (!runsOnDxup()) {
+        error = "SKIP: needs DXUP";
+        return false;
+      }
+      char exe[MAX_PATH] = {}, system[MAX_PATH] = {};
+      GetModuleFileNameA(nullptr, exe, MAX_PATH);
+      GetSystemDirectoryA(system, MAX_PATH);
+      std::string path = exe;
+      path.resize(path.find_last_of('\\') + 1);
+      path += sizeof(void*) == 8 ? "ReShade64.dll" : "ReShade32.dll";
+      if (!CopyFileA((std::string(system) + "\\avicap32.dll").c_str(), path.c_str(), FALSE)) {
+        error = "cannot write " + path;
+        return false;
+      }
+      const bool passed = runChildProcess("--reshade-child", error);
+      DeleteFileA(path.c_str());
+      return passed;
     }
 
     bool runChildProcess(const char* argument, std::string& error) {
@@ -32096,6 +32241,56 @@ float4 main(float4 position : SV_Position, float2 pixel : TEXCOORD0) : SV_Target
   }
 }
 
+// A game for testStartGuard: its device (10: DXUP's, 11: Windows'), then
+// "exit" ends it in the ordinary way, "crash" not, "long" after a while of
+// frames not either.
+static int startGuardChild(const char* mode) {
+  const bool frames = std::strcmp(mode, "long") == 0;
+  WNDCLASSA windowClass = {};
+  windowClass.lpfnWndProc = DefWindowProcA;
+  windowClass.hInstance = GetModuleHandleA(nullptr);
+  windowClass.lpszClassName = "DxupStartGuard";
+  RegisterClassA(&windowClass);
+  const HWND window = CreateWindowA("DxupStartGuard", "", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, windowClass.hInstance, nullptr);
+  DXGI_SWAP_CHAIN_DESC desc = {};
+  desc.BufferCount = 2;
+  desc.BufferDesc.Width = desc.BufferDesc.Height = 64;
+  desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc.OutputWindow = window;
+  desc.SampleDesc.Count = 1;
+  desc.Windowed = TRUE;
+  ID3D11Device* device = nullptr;
+  ID3D11DeviceContext* context = nullptr;
+  IDXGISwapChain* chain = nullptr;
+  if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+      frames ? &desc : nullptr, frames ? &chain : nullptr, &device, nullptr, &context)))
+    return 12;
+  // Whose code the device is.
+  HMODULE module = nullptr;
+  GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    static_cast<const char*>((*reinterpret_cast<void***>(device))[0]), &module);
+  char owner[MAX_PATH] = {}, system[MAX_PATH] = {};
+  GetModuleFileNameA(module, owner, MAX_PATH);
+  GetSystemDirectoryA(system, MAX_PATH);
+  const int ranOn = _strnicmp(owner, system, std::strlen(system)) == 0 ? 11 : 10;
+  for (const ULONGLONG start = GetTickCount64(); frames && GetTickCount64() - start < 900;)
+    chain->Present(0, 0);
+  if (std::strcmp(mode, "exit") != 0)
+    TerminateProcess(GetCurrentProcess(), 3);
+  context->Release();
+  device->Release();
+  return ranOn;
+}
+
+static int reshadeChild() {
+  ID3D11Device* device = nullptr;
+  if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)))
+    return 1;
+  device->Release();
+  return GetModuleHandleA(sizeof(void*) == 8 ? "ReShade64.dll" : "ReShade32.dll") ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
   // DXUP_HEADLESS: no window of the tests comes to the front (util_headless.h).
   dxup::headless::installForThisThread();
@@ -32141,6 +32336,10 @@ int main(int argc, char** argv) {
     return runMsaaNanChild();
   if (argc > 1 && std::strcmp(argv[1], "--gpu-spoof-child") == 0)
     return runGpuSpoofChild();
+  if (argc > 2 && std::strcmp(argv[1], "--start-guard-child") == 0)
+    return startGuardChild(argv[2]);
+  if (argc > 1 && std::strcmp(argv[1], "--reshade-child") == 0)
+    return reshadeChild();
   if (argc > 1 && std::strcmp(argv[1], "--high-priority-child") == 0)
     return runHighPriorityChild();
   if (argc > 2 && std::strcmp(argv[1], "--fast-anisotropy-child") == 0)

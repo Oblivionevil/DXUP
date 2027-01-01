@@ -1,6 +1,7 @@
 util_src = files([
   'util_config.cpp',
   'util_menu.cpp',
+  'util_start_guard.cpp',
   'util_topmost.cpp',
   'util_types.cpp',
   'util_vblank.cpp',

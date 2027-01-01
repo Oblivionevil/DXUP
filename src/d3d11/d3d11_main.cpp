@@ -18,6 +18,8 @@
 #include <intrin.h>
 #include <cstring>
 #include "../util/util_optiscaler.h"
+#include "../util/util_reshade.h"
+#include "../util/util_start_guard.h"
 
 using namespace dxup;
 
@@ -338,14 +340,19 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     case DLL_PROCESS_ATTACH:
       s_ourDllInstance = hinstDLL;
       logMessage(LogLevel::Info, "DXUP d3d11.dll loaded (DLL_PROCESS_ATTACH)");
+      if (start_guard::stepAside())
+        break;
       d3d12::setUpscalerFactory(&createUpscaler);
       installExceptionTrace(hinstDLL);
       loadOptiScalerIfPresent();
+      loadReShadeIfPresent();
       // Headless tests: no window of the process comes to the front.
       dxup::headless::installForThisThread();
       break;
     case DLL_PROCESS_DETACH:
       logMessage(LogLevel::Info, "DXUP d3d11.dll unloading (DLL_PROCESS_DETACH)");
+      if (lpvReserved)   // (the process ends)
+        start_guard::noteExit();
       removeExceptionTrace();
       logShutdown();
       break;
@@ -482,6 +489,13 @@ HRESULT __stdcall D3D11CreateDevice(
     D3D_FEATURE_LEVEL*       pFeatureLevel,
     ID3D11DeviceContext**    ppImmediateContext) {
 
+  if (start_guard::stepAside()) {
+    HMODULE system = loadSystemD3D11Module();
+    const auto create = system ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(system, "D3D11CreateDevice")) : nullptr;
+    return create ? create(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext)
+      : E_FAIL;
+  }
+  start_guard::noteStart();
   logMessage(LogLevel::Info, "D3D11CreateDevice called (DriverType=%d, Flags=0x%x, SDKVersion=%u)",
     static_cast<int>(DriverType), Flags, SDKVersion);
 
@@ -640,6 +654,12 @@ HRESULT __stdcall D3D11CreateDeviceAndSwapChain(
     D3D_FEATURE_LEVEL*          pFeatureLevel,
     ID3D11DeviceContext**       ppImmediateContext) {
 
+  if (start_guard::stepAside()) {
+    HMODULE system = loadSystemD3D11Module();
+    const auto create = system ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(GetProcAddress(system, "D3D11CreateDeviceAndSwapChain")) : nullptr;
+    return create ? create(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc, ppSwapChain, ppDevice,
+      pFeatureLevel, ppImmediateContext) : E_FAIL;
+  }
   logMessage(LogLevel::Info, "D3D11CreateDeviceAndSwapChain called");
 
   // As in D3D11, the outputs are cleared first. A swap chain pointer without

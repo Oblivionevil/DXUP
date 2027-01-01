@@ -9,16 +9,23 @@
 
 #include <atomic>
 #include "../util/util_optiscaler.h"
+#include "../util/util_reshade.h"
+#include "../util/util_start_guard.h"
 
 using namespace dxup;
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID processEnds) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(instance);
     logMessage(LogLevel::Info, "DXUP ddraw.dll loaded (DLL_PROCESS_ATTACH)");
+    if (start_guard::stepAside())
+      return TRUE;
     loadOptiScalerIfPresent();
+    loadReShadeIfPresent();
     // Headless tests: no window of the process comes to the front.
     dxup::headless::installForThisThread();
+  } else if (reason == DLL_PROCESS_DETACH && processEnds) {
+    start_guard::noteExit();
   }
   return TRUE;
 }
@@ -45,6 +52,13 @@ namespace {
 extern "C" {
 
 HRESULT WINAPI DirectDrawCreateEx(GUID* guid, LPVOID* dd, REFIID riid, IUnknown* outer) {
+  if (start_guard::stepAside()) {
+    using Create = HRESULT(WINAPI*)(GUID*, LPVOID*, REFIID, IUnknown*);
+    g_systemDirectDraw = true;
+    const auto create = reinterpret_cast<Create>(systemProc("DirectDrawCreateEx"));
+    return create ? create(guid, dd, riid, outer) : DDERR_GENERIC;
+  }
+  start_guard::noteStart();
   dxup::legacy::setLegacyBackend(dxup::UserOverrides::get().ddrawBackend);
   (void)guid;
   if (!dd) return DDERR_INVALIDPARAMS;
@@ -118,16 +132,24 @@ HRESULT WINAPI DirectDrawCreateClipper(DWORD flags, LPDIRECTDRAWCLIPPER* clipper
   return DD_OK;
 }
 
-HRESULT WINAPI DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA callback, LPVOID context, DWORD) {
+HRESULT WINAPI DirectDrawEnumerateExA(LPDDENUMCALLBACKEXA callback, LPVOID context, DWORD flags) {
   if (!callback) return DDERR_INVALIDPARAMS;
+  if (start_guard::stepAside()) {
+    if (auto enumerate = reinterpret_cast<HRESULT(WINAPI*)(LPDDENUMCALLBACKEXA, LPVOID, DWORD)>(systemProc("DirectDrawEnumerateExA")))
+      return enumerate(callback, context, flags);
+  }
   char description[] = "Primary Display Driver";
   char name[] = "display";
   callback(nullptr, description, name, context, nullptr);
   return DD_OK;
 }
 
-HRESULT WINAPI DirectDrawEnumerateExW(LPDDENUMCALLBACKEXW callback, LPVOID context, DWORD) {
+HRESULT WINAPI DirectDrawEnumerateExW(LPDDENUMCALLBACKEXW callback, LPVOID context, DWORD flags) {
   if (!callback) return DDERR_INVALIDPARAMS;
+  if (start_guard::stepAside()) {
+    if (auto enumerate = reinterpret_cast<HRESULT(WINAPI*)(LPDDENUMCALLBACKEXW, LPVOID, DWORD)>(systemProc("DirectDrawEnumerateExW")))
+      return enumerate(callback, context, flags);
+  }
   wchar_t description[] = L"Primary Display Driver";
   wchar_t name[] = L"display";
   callback(nullptr, description, name, context, nullptr);
@@ -136,6 +158,10 @@ HRESULT WINAPI DirectDrawEnumerateExW(LPDDENUMCALLBACKEXW callback, LPVOID conte
 
 HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA callback, LPVOID context) {
   if (!callback) return DDERR_INVALIDPARAMS;
+  if (start_guard::stepAside()) {
+    if (auto enumerate = reinterpret_cast<HRESULT(WINAPI*)(LPDDENUMCALLBACKA, LPVOID)>(systemProc("DirectDrawEnumerateA")))
+      return enumerate(callback, context);
+  }
   char description[] = "Primary Display Driver";
   char name[] = "display";
   callback(nullptr, description, name, context);
@@ -144,6 +170,10 @@ HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA callback, LPVOID context) 
 
 HRESULT WINAPI DirectDrawEnumerateW(LPDDENUMCALLBACKW callback, LPVOID context) {
   if (!callback) return DDERR_INVALIDPARAMS;
+  if (start_guard::stepAside()) {
+    if (auto enumerate = reinterpret_cast<HRESULT(WINAPI*)(LPDDENUMCALLBACKW, LPVOID)>(systemProc("DirectDrawEnumerateW")))
+      return enumerate(callback, context);
+  }
   wchar_t description[] = L"Primary Display Driver";
   wchar_t name[] = L"display";
   callback(nullptr, description, name, context);

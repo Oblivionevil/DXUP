@@ -69,7 +69,7 @@ dxgi.syncInterval = 0          # force VSync off (0) or on (1-4)
 dxgi.maxFrameLatency = 1       # pre-rendered frames (1-16)
 dxgi.lowLatency = false        # default true: less input lag, the next frame waits until the GPU needs it
 dxgi.maxFrameRate = 225        # frames per second at most (a limit of DXUP's own, no RTSS needed)
-dxgi.frameLimiter = smooth     # smooth: even frame times, a frame more latency; latency: least input lag
+dxgi.frameLimiter = auto       # auto (default): latency, and smooth while the frames come unevenly; smooth: even frame times, a frame more latency; latency: least input lag
 dxgi.renderScale = 0.75        # render at this share of the resolution, scaled up by DXUP
 dxgi.sharpen = 0.5             # AMD FidelityFX RCAS sharpening of every frame (0-1, 0 off)
 dxgi.sdrGamma = 2.2            # with Windows HDR on, SDR games show with this gamma instead of the sRGB curve
@@ -79,6 +79,7 @@ dxgi.alwaysOnTopFocus = true   # with alwaysOnTop: the game takes the keyboard f
 dxgi.disableWinKey = true      # the Windows key does nothing while the game is in the foreground
 dxgi.disableAltTab = true      # Alt+Tab does nothing while the game is in the foreground
 dxgi.highPriority = true       # high CPU priority for the game and high GPU priority for its rendering
+dxgi.startGuard = false        # DXUP also runs after two starts that crashed (default: the next one is left to Windows' Direct3D)
 dxgi.menu = false              # no in-game menu (on by default)
 dxgi.menuKey = ctrl+f10        # the key that opens it (default: home)
 dxgi.upscale = spatial         # scale a back buffer smaller than the window with DXUP's filter
@@ -200,6 +201,23 @@ with a viewport larger than the smaller back buffer; remembered in
 scissors scaled), the upscaler writes the whole picture and the depth is
 scaled up for the passes after it - unless a pass reads the scene before the
 upscaler (deferred renderers), where it stays at full size.
+
+### ReShade
+
+[ReShade](https://reshade.me) is usually installed under the name of a DLL
+that is DXUP's (`dxgi.dll`, `d3d9.dll`, ...). Named **`ReShade64.dll`**
+(32-bit games: `ReShade32.dll`) next to the game's executable or DXUP's DLLs,
+DXUP loads it when the game starts; DXUP Manager renames one it finds and
+gives it its old name back when DXUP goes. It works on the picture DXUP
+presents with Direct3D 12, in games of every Direct3D version.
+
+## When a game crashes at its start
+
+After two starts in a row that crashed (or were ended) within about half a
+minute of the first picture, DXUP stays out of the game: it runs on Windows'
+own Direct3D, and DXUP Manager says so, with a button to turn DXUP on again
+and one for a diagnostic package. Another DXUP version tries again by itself.
+The record is `%LOCALAPPDATA%\DXUP\starts.cfg`.
 
 ## Screenshots
 

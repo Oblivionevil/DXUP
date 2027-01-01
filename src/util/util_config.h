@@ -108,13 +108,19 @@ namespace dxup {
   //                                  LatencyPacer); false: the application's
   //                                  frame latency (3 unless it sets one)
   //   dxgi.maxFrameRate = 225        frames per second at most (0: no limit)
-  //   dxgi.frameLimiter = smooth     how: smooth (default) holds the real Present
+  //   dxgi.frameLimiter = auto       how: auto (default) is latency, and smooth
+  //                                  while the game's frames come unevenly
+  //                                  (AutoLimiter); smooth holds the real Present
   //                                  back: the application runs a frame ahead,
   //                                  which evens out its long frames and costs
   //                                  a frame of latency; latency holds the start
   //                                  of the application's next frame back: as
   //                                  little input lag as possible, with its
   //                                  long frames showing in the frame times
+  //   dxgi.startGuard = false        DXUP also runs when the last two starts of
+  //                                  the game with it crashed (default: the next
+  //                                  one is left to Windows' own Direct3D, see
+  //                                  util_start_guard.h)
   //   dxgi.spoofVendor = nvidia      the application sees a GPU of this maker
   //                                  (nvidia, amd, intel): its name, ids and
   //                                  a driver version of that maker; DXUP
@@ -181,7 +187,7 @@ namespace dxup {
   enum class LegacyBackend : uint8_t { D3D11, D3D12, D3D12Only };
 
   // Where dxgi.maxFrameRate holds frames back.
-  enum class FrameLimiterMode : uint8_t { Smooth, Latency };
+  enum class FrameLimiterMode : uint8_t { Smooth, Latency, Auto };
 
   // Pixel shaders that run per sample on multisampled targets.
   enum class SgssaaMode : uint8_t { Off, Full, Alpha };
@@ -193,7 +199,7 @@ namespace dxup {
     int32_t maxFrameLatency   = -1;
     bool    lowLatency        = true;
     float   maxFrameRate      = 0.0f;
-    FrameLimiterMode frameLimiter = FrameLimiterMode::Smooth;
+    FrameLimiterMode frameLimiter = FrameLimiterMode::Auto;
     // 0 when unset.
     int32_t msaaSamples       = 0;
     bool    msaaForce         = false;
@@ -306,6 +312,8 @@ namespace dxup {
     // DXUP swallows these keys while the game has the foreground.
     bool     disableWinKey    = false;
     bool     disableAltTab    = false;
+    // dxgi.startGuard: after two starts that crashed DXUP stays out.
+    bool     startGuard       = true;
     // dxgi.highPriority: CPU and GPU priority high (D3D12BackendDevice).
     bool     highPriority     = false;
     // dxgi.menu / dxgi.menuKey: DXUP's in-game menu and the key that opens

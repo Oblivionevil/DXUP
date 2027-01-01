@@ -1867,9 +1867,11 @@ namespace dxup::d3d12 {
       if (!m_upscaler) {
         logMessage(LogLevel::Warn, "upscaler: %s not available (%s), the game's pass runs",
           upscale::kindName(request.kind), made.error.c_str());
+        liveNoteAvailable(1u << uint32_t(request.kind), false, made.error.find("not found") != std::string::npos);
         m_upscalerFailed = true;
         return false;
       }
+      liveNoteAvailable(1u << uint32_t(request.kind), true, false);
       logMessage(LogLevel::Warn, "upscaler: %s for %ux%u (render up to %ux%u, color fmt %u, output fmt %u)",
         upscale::kindName(request.kind), outputDesc.width, outputDesc.height, colorDesc.width, colorDesc.height,
         static_cast<unsigned>(colorDesc.format), static_cast<unsigned>(outputDesc.format));

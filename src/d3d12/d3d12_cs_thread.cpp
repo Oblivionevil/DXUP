@@ -1632,6 +1632,7 @@ namespace dxup {
     const double msPerTick = 1000.0 / double(frequency.QuadPart);
     if (m_pacingReturn)
       m_latencyPacer.noteCpuFrame(double(entry - m_pacingReturn) * msPerTick);
+    d3d12::noteAppFrame(m_pacingReturn ? double(entry - m_pacingReturn) * msPerTick : 0.0);
     // The frames whose GPU work is done (or not counted: frameGpuTiming
     // tells), all of which the worker has finished.
     const uint64_t done = (std::min)(m_presents > maxLatency ? m_presents - maxLatency : 0,
@@ -1653,8 +1654,10 @@ namespace dxup {
       }
       const int64_t presented = m_presentDone[m_pacedFrame % kPresentHistory];
       m_pacingDump.noteDone(m_pacedFrame, presented, ended);
-      if (start && presented > start)
+      if (start && presented > start) {
         m_presentLatencies.push_back(double((std::max)(presented, ended) - start) * msPerTick);
+        d3d12::noteFrameLatency(m_presentLatencies.back());
+      }
       if (m_pacedPresentDone && presented > m_pacedPresentDone)
         m_presentIntervals.push_back(double(presented - m_pacedPresentDone) * msPerTick);
       m_pacedPresentDone = presented;

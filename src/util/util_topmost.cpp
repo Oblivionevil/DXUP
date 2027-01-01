@@ -218,32 +218,98 @@ namespace dxup {
     // Runs on a thread of its own that does nothing else: Windows waits for a
     // low-level hook before it passes any key on, so it must never wait for
     // the game (as the hotkey thread does when it activates the window).
-    LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
+    // The slowest key since the last report (ms): in DXUP, and until Windows
+    // handed it over. Written by the hook, reported by its thread's timer.
+    double g_keySlowest = 0.0;
+    DWORD  g_keyLatest = 0;
+    HHOOK  g_keyHook = nullptr;
+
+    // Times a key's stay in DXUP.
+    struct KeyTime {
+      LARGE_INTEGER begin;
+      explicit KeyTime(const KBDLLHOOKSTRUCT& key) {
+        QueryPerformanceCounter(&begin);
+        const DWORD late = GetTickCount() - key.time;
+        if (late < 60000)   // (made up keys have other times)
+          g_keyLatest = (std::max)(g_keyLatest, late);
+      }
+      ~KeyTime() {
+        LARGE_INTEGER end, frequency;
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        g_keySlowest = (std::max)(g_keySlowest, double(end.QuadPart - begin.QuadPart) * 1000.0 / double(frequency.QuadPart));
+      }
+    };
+
+    bool swallowedKey(int code, LPARAM lParam) {
       if (code == HC_ACTION && !(g_hotkeyWindow && GetPropW(g_hotkeyWindow, kOffProp)) && gameIsForeground()) {
         const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         const bool alt = (key->flags & LLKHF_ALTDOWN) != 0;
         const bool winKey = key->vkCode == VK_LWIN || key->vkCode == VK_RWIN
                          || (key->vkCode == VK_ESCAPE && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && !alt);
         const bool altSwitch = alt && (key->vkCode == VK_TAB || key->vkCode == VK_ESCAPE);
-        if ((g_blockWinKey && winKey) || (g_blockAltTab && altSwitch))
-          return 1;
+        return (g_blockWinKey && winKey) || (g_blockAltTab && altSwitch);
       }
-      return CallNextHookEx(nullptr, code, wParam, lParam);
+      return false;
     }
 
-    DWORD WINAPI keyboardThread(void*) {
-      const HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook,
-        thisModule(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT), 0);
-      if (!hook) {
-        logMessage(LogLevel::Warn, "keyboard: no low-level keyboard hook (error %lu)", GetLastError());
-        return 1;
+    LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
+      bool swallowed = false;
+      if (code == HC_ACTION) {
+        const KeyTime time(*reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam));
+        swallowed = swallowedKey(code, lParam);
       }
+      return swallowed ? 1 : CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+
+    // Every key of the system waits for a low-level hook: DXUP's is there
+    // only while the game has the foreground.
+    void updateKeyHook() {
+      const bool wanted = gameIsForeground();
+      if (wanted && !g_keyHook) {
+        g_keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, thisModule(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT), 0);
+        static bool said = false;
+        if (!g_keyHook && !said) {
+          said = true;
+          logMessage(LogLevel::Warn, "keyboard: no low-level keyboard hook (error %lu)", GetLastError());
+        }
+      } else if (!wanted && g_keyHook) {
+        UnhookWindowsHookEx(g_keyHook);
+        g_keyHook = nullptr;
+      }
+    }
+
+    void CALLBACK foregroundMoved(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { updateKeyHook(); }
+
+    DWORD WINAPI keyboardThread(void*) {
       logMessage(LogLevel::Info, "keyboard: %s%s%s blocked while the game has the foreground", g_blockWinKey ? "Windows key" : "",
         g_blockWinKey && g_blockAltTab ? " and " : "", g_blockAltTab ? "Alt+Tab" : "");
+      // (Also of the game's own windows; the timer catches what no event tells.)
+      const HWINEVENTHOOK events = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, foregroundMoved, 0, 0, WINEVENT_OUTOFCONTEXT);
+      SetTimer(nullptr, 0, 1000, nullptr);
+      updateKeyHook();
+      ULONGLONG reported = 0;
       MSG message;
-      while (GetMessageW(&message, nullptr, 0, 0) > 0)
+      while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_TIMER && !message.hwnd) {
+          updateKeyHook();
+          // Keys the game got late through DXUP or a busy system (the event's
+          // time has steps of 16 ms).
+          const ULONGLONG now = GetTickCount64();
+          if ((g_keySlowest > 1.0 || g_keyLatest > 50) && now - reported >= 10000) {
+            logMessage(LogLevel::Warn, "keyboard: a key waited %.2f ms in DXUP, one reached it %lu ms late", g_keySlowest, g_keyLatest);
+            reported = now;
+            g_keySlowest = 0.0;
+            g_keyLatest = 0;
+          }
+          continue;
+        }
         DispatchMessageW(&message);
-      UnhookWindowsHookEx(hook);
+      }
+      if (events)
+        UnhookWinEvent(events);
+      if (g_keyHook)
+        UnhookWindowsHookEx(g_keyHook);
       return 0;
     }
 
@@ -340,7 +406,7 @@ namespace dxup {
         const HANDLE keyboard = CreateThread(nullptr, 64 * 1024, keyboardThread, nullptr, 0, nullptr);
         if (keyboard) {
           // Keys wait for the hook: it must not be slowed by the game's work.
-          SetThreadPriority(keyboard, THREAD_PRIORITY_HIGHEST);
+          SetThreadPriority(keyboard, THREAD_PRIORITY_TIME_CRITICAL);
           CloseHandle(keyboard);
         }
       }

@@ -1,4 +1,5 @@
 #include "../util/util_upscaler_cache.h"
+#include "../util/util_start_guard.h"
 #include "legacy_direct.h"
 
 #include "../d3d11/d3d11_device.h"
@@ -3629,7 +3630,7 @@ namespace dxup::legacy {
         }
         context->endFrame();
         // Like a native Present, block while too many frames are queued.
-        const UINT latency = overrides.lowLatency || d3d12::latencyFrameRate() > 0.0 ? 1u : overrides.maxFrameLatency > 0 ? UINT(overrides.maxFrameLatency) : 3u;
+        const UINT latency = overrides.lowLatency || d3d12::limitsAtStart() ? 1u : overrides.maxFrameLatency > 0 ? UINT(overrides.maxFrameLatency) : 3u;
         context->waitForFrameLatency(latency);
         return m_lastResult.load(std::memory_order_acquire);
       }
@@ -3723,6 +3724,7 @@ namespace dxup::legacy {
       // dxgi.frameLimiter = smooth: the frame goes out at its step.
       d3d12::FrameLimiter m_presentLimiter{ d3d12::smoothFrameRate, d3d12::kPresentLimiterShortestStep };
       void limitPresent() {
+        start_guard::notePresent();
         m_presentLimiter.hold([](HANDLE timer, DWORD timeout) { WaitForSingleObject(timer, timeout); });
       }
 

@@ -999,7 +999,7 @@ namespace dxup::d3d12 {
       const std::wstring profileOut = dxupSiblingPathW("dxup_gpu_profile_out.txt");
       if (!profileMarker.empty() && !profileOut.empty())
         m_gpuProfiler.init(d3d12Device, device->getCommandQueue(), profileMarker, profileOut);
-      if (UserOverrides::get().lowLatency || latencyFrameRate() > 0.0 || dxupSiblingExists("dxup_latency_stats.txt"))
+      if (UserOverrides::get().lowLatency || limitsAtStart() || dxupSiblingExists("dxup_latency_stats.txt"))
         m_frameTimer.init(d3d12Device, device->getCommandQueue());
 
     }
@@ -8545,6 +8545,7 @@ namespace dxup::d3d12 {
     const double msPerTick = 1000.0 / double(frequency.QuadPart);
     if (m_pacingReturn)
       m_latencyPacer.noteCpuFrame(double(entry.QuadPart - m_pacingReturn) * msPerTick);
+    noteAppFrame(m_pacingReturn ? double(entry.QuadPart - m_pacingReturn) * msPerTick : 0.0);
     for (const uint64_t done = m_presentCount > maxLatency ? m_presentCount - maxLatency : 0; m_pacedFrame < done;
          m_pacedFrame++) {
       double busyMs = 0.0, lateMs = 0.0;

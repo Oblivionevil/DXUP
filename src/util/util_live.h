@@ -48,7 +48,20 @@ namespace dxup {
     std::atomic<uint32_t> upscalerSceneDraws;
     std::atomic<uint32_t> upscalerRender;
     std::atomic<uint32_t> upscalerOutput;
+    // What does not run for want of its maker's files (1 << the upscaler's
+    // number as in LiveSetting::Upscaler, kFrameGenerationBit), and, 16 bits
+    // up, for another reason (this GPU does not have it).
+    std::atomic<uint32_t> unavailable;
+    // dxgi.frameLimiter = auto: the limiter at the start of the game's frame
+    // holds them (else the one before the real Present).
+    std::atomic<uint32_t> limiterLatency;
+    // From the start of a frame to the picture out: median of the last, in us.
+    std::atomic<uint32_t> frameLatencyUs;
+    // The start guard: 0 nothing yet, 1 this start is counted, 2 it went well.
+    std::atomic<uint32_t> startState;
   };
+
+  constexpr uint32_t kFrameGenerationBit = 1u << 8;
 
   enum class UpscalerMode : uint32_t {
     Off = 0,
@@ -105,6 +118,14 @@ namespace dxup {
   inline void liveNoteSharpen(bool possible) {
     if (LiveBlock* block = liveBlock())
       block->sharpenLive.store(possible ? 1u : 0u, std::memory_order_relaxed);
+  }
+  // An upscaler (bit: 1 << its number) or frame generation runs, or why not.
+  inline void liveNoteAvailable(uint32_t bit, bool available, bool filesMissing) {
+    if (LiveBlock* block = liveBlock()) {
+      block->unavailable.fetch_and(~(bit | (bit << 16)), std::memory_order_relaxed);
+      if (!available)
+        block->unavailable.fetch_or(filesMissing ? bit : bit << 16, std::memory_order_relaxed);
+    }
   }
   inline void liveNoteUpscalerMode(UpscalerMode mode) {
     if (LiveBlock* block = liveBlock())

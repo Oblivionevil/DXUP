@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <d3d12.h>
+#include "d3d12_auto_limiter.h"
 #include "../util/com_ptr.h"
 #include "../util/util_config.h"
 #include "../util/util_paths.h"
@@ -413,16 +414,54 @@ namespace dxup::d3d12 {
 
   // Before the real Present, on the thread that presents.
   // (dxgi.maxFrameRate, or what DXUP's in-game menu set.)
+  inline double limitedFrameRate() { return double(liveFloat(LiveSetting::MaxFrameRate, UserOverrides::get().maxFrameRate)); }
+  // Automatic: the frames are held at their start (noteAppFrame says so; where
+  // nothing paces the application the real Present holds them).
+  inline bool autoLimitsAtStart() {
+    const LiveBlock* block = liveBlock();
+    return block && block->limiterLatency.load(std::memory_order_relaxed) != 0;
+  }
   inline double smoothFrameRate() {
-    const UserOverrides& overrides = UserOverrides::get();
-    return overrides.frameLimiter == FrameLimiterMode::Smooth
-      ? double(liveFloat(LiveSetting::MaxFrameRate, overrides.maxFrameRate)) : 0.0;
+    const FrameLimiterMode mode = UserOverrides::get().frameLimiter;
+    return mode == FrameLimiterMode::Smooth || (mode == FrameLimiterMode::Auto && !autoLimitsAtStart()) ? limitedFrameRate() : 0.0;
   }
   // At the start of the application's next frame.
   inline double latencyFrameRate() {
-    const UserOverrides& overrides = UserOverrides::get();
-    return overrides.frameLimiter == FrameLimiterMode::Latency
-      ? double(liveFloat(LiveSetting::MaxFrameRate, overrides.maxFrameRate)) : 0.0;
+    const FrameLimiterMode mode = UserOverrides::get().frameLimiter;
+    return mode == FrameLimiterMode::Latency || (mode == FrameLimiterMode::Auto && autoLimitsAtStart()) ? limitedFrameRate() : 0.0;
+  }
+  // Whether the start of the application's frames may have to be held (when
+  // the device is made).
+  inline bool limitsAtStart() {
+    return UserOverrides::get().frameLimiter != FrameLimiterMode::Smooth && limitedFrameRate() > 0.0;
+  }
+
+  // The application's own time for a frame, where its frames are paced.
+  inline void noteAppFrame(double appMs) {
+    if (UserOverrides::get().frameLimiter != FrameLimiterMode::Auto)
+      return;
+    LiveBlock* block = liveBlock();
+    if (!block)
+      return;
+    static AutoLimiter limiter;
+    const double rate = limitedFrameRate();
+    const uint32_t atStart = limiter.note(appMs, rate > 0.0 ? 1000.0 / rate : 0.0) ? 0u : 1u;
+    if (block->limiterLatency.exchange(atStart, std::memory_order_relaxed) != atStart && rate > 0.0)
+      logMessage(LogLevel::Info, "frame limiter: %s", atStart ? "least latency" : "the frames come unevenly - shown at even distances");
+  }
+
+  // From the start of a frame to its picture out (for the frame rate display).
+  inline void noteFrameLatency(double ms) {
+    static double recent[64] = {};
+    static uint32_t count = 0;
+    recent[count++ % 64] = ms;
+    if (count % 32 || count < 64)
+      return;
+    double sorted[64];
+    std::copy(recent, recent + 64, sorted);
+    std::nth_element(sorted, sorted + 32, sorted + 64);
+    if (LiveBlock* block = liveBlock())
+      block->frameLatencyUs.store(uint32_t((std::min)(sorted[32] * 1000.0, 1e9)), std::memory_order_relaxed);
   }
 #endif
 
