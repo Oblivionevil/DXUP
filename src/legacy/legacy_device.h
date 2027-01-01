@@ -674,6 +674,14 @@ namespace dxup::legacy {
     void bindViewport();
     void updateFogDepth();
     bool preTransformed() const { return (m_ffpFvf & FvfPositionMask) == FvfXyzRhw; }
+    // Where the drivers differ: AMD's, else as NVIDIA's.
+    static bool amd() { return vendorId() == 0x1002; }
+    // What table fog takes where the projection gives no range of w: 0 w all
+    // the same, 1 the depth (AMD; transformed vertices), 2 the depth as the
+    // vertex stage wrote it, before the division by w and the viewport.
+    uint32_t fogDepthKind() const { return !m_fogOfDepth ? 0u : amd() || preTransformed() ? 1u : 2u; }
+    // The target's depth back to that of clip space (times w then).
+    void fogDepthRange(float* scaleOffset) const;
     // Pre-transformed vertices and a part of the depth range (bindViewport).
     bool needsWholeDepth() const { return preTransformed() && (m_viewport.minZ != 0.0f || m_viewport.maxZ != 1.0f); }
     void bindTextures();

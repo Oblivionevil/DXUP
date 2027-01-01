@@ -1497,8 +1497,13 @@ namespace dxup::legacy {
           const Op fog = inputReg(slotRegister(kSlotFog));
           const uint32_t f = scratch(), t = scratch(), depth = scratch();
           emit(DxIf, { scalar(cbuf(1, 3), 0) }, kTestNonzero);
-          // Of the depth, or w.
-          emit(DxMovC, { tempDst(depth, 1), scalar(cbuf(1, 3), 3), comp(inputReg(0), 2), comp(fog, 1) });
+          // Of w, the depth, or (2) the depth before the division by w: the
+          // target's depth out of the viewport's range (bumpLuminance[0].zw).
+          emit(DxMad, { tempDst(t, 1), comp(inputReg(0), 2), comp(cbuf(1, 12), 2), comp(cbuf(1, 12), 3) });
+          emit(DxMul, { tempDst(t, 1), comp(temp(t), 0), comp(fog, 1) });
+          emit(DxIEq, { tempDst(t, 2), scalar(cbuf(1, 3), 3), immU(2) });
+          emit(DxMovC, { tempDst(depth, 1), comp(temp(t), 1), comp(temp(t), 0), comp(inputReg(0), 2) });
+          emit(DxMovC, { tempDst(depth, 1), scalar(cbuf(1, 3), 3), comp(temp(depth), 0), comp(fog, 1) });
           // x = depth * density; f = mode 0: vertex fog; 3: (end - depth) / (end - start); else exp(-x or -x^2).
           emit(DxMul, { tempDst(t, 1), comp(temp(depth), 0), comp(cbuf(1, 2), 2) });
           emit(DxIEq, { tempDst(t, 2), scalar(cbuf(1, 3), 1), immU(2) });

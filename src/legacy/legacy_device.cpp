@@ -1514,7 +1514,7 @@ namespace dxup::legacy {
     // DLL, records of hash, size and DXBC appended as they compile.
     // Changes whenever the translator's output changes (the HLSL path's;
     // DXUP's compiler is not cached, it is faster than reading the cache).
-    constexpr uint64_t kTranslatorVersion = 12;
+    constexpr uint64_t kTranslatorVersion = 13;
 
     // dxup_pso_cache\d3d9_shaders.bin: fxc's code of translated variants. A
     // header with the translator version (another one: started anew), then
@@ -2308,7 +2308,7 @@ namespace dxup::legacy {
     float    alphaTest[4];   // reference, function, enabled
     float    fogColor[4];
     float    fogParams[4];   // start, end, density, 1 / (end - start)
-    uint32_t flags[4];       // fog enabled, fog table mode, alpha test (comparisons passing | 0x10), table fog of the depth
+    uint32_t flags[4];       // fog enabled, fog table mode, alpha test (comparisons passing | 0x10), table fog of: 0 w, 1 the depth, 2 the depth before the division by w
     float    bumpMatrix[8][4];
     float    bumpLuminance[8][4];
   };
@@ -2924,6 +2924,12 @@ namespace dxup::legacy {
       updateFogDepth();
   }
 
+  void Device::fogDepthRange(float* scaleOffset) const {
+    const float range = m_viewport.maxZ - m_viewport.minZ;
+    scaleOffset[0] = range != 0.0f ? 1.0f / range : 0.0f;
+    scaleOffset[1] = range != 0.0f ? -m_viewport.minZ / range : m_viewport.minZ;
+  }
+
   // Table fog is of w where the projection matrix gives a range of w, else of
   // the depth: Direct3D's runtime tells the drivers so (WINFO), for vertex
   // shaders and transformed vertices too. A matrix without an end (the far
@@ -3012,6 +3018,9 @@ namespace dxup::legacy {
      && m_viewport.height == viewport.height && asUint(m_viewport.minZ) == asUint(viewport.minZ)
      && asUint(m_viewport.maxZ) == asUint(viewport.maxZ))
       return;
+    if (m_renderStates[RsFogEnable] && fogDepthKind() == 2
+     && (m_viewport.minZ != viewport.minZ || m_viewport.maxZ != viewport.maxZ))
+      m_pixelConstantsDirty = m_shaderFixedDirty = true;   // (fogDepthRange)
     m_viewport.x = viewport.x;
     m_viewport.y = viewport.y;
     m_viewport.width = viewport.width;
@@ -3246,8 +3255,10 @@ namespace dxup::legacy {
       return;
     const uint32_t ffpFvf = decl ? decl->ffpFvf() : 0;
     if (ffpFvf != m_ffpFvf) {
-      if ((ffpFvf ^ m_ffpFvf) & FvfPositionMask)
+      if ((ffpFvf ^ m_ffpFvf) & FvfPositionMask) {
         m_pixelConstantsDirty = true;
+        m_shaderFixedDirty |= m_renderStates[RsFogEnable] && m_fogOfDepth;   // (fogDepthKind)
+      }
       m_ffpFvf = ffpFvf;
       m_vertexConstantsDirty = true;
       chooseVertexShader();
@@ -3500,7 +3511,10 @@ namespace dxup::legacy {
   ID3D11SamplerState* Device::d3dSampler(uint32_t sampler, bool compare) {
     const auto& ss = m_samplerStatesValues[sampler];
     // Recent samplers by the stage's states, before describing them.
-    const auto border = ((m_borderMask >> sampler) & 1) && m_textures[sampler] ? m_textures[sampler]->borderOrder() : Texture::BorderOrder::Same;
+    auto border = ((m_borderMask >> sampler) & 1) && m_textures[sampler] ? m_textures[sampler]->borderOrder() : Texture::BorderOrder::Same;
+    // (AMD's GPUs read a border through the view's channels, NVIDIA's not.)
+    if (border == Texture::BorderOrder::SwapRedBlue && !amd())
+      border = Texture::BorderOrder::Same;
     const uint64_t recentKey = hashBytes(ss) ^ uint64_t(compare) ^ (uint64_t(border) << 1);
     if (auto* cached = m_samplerCache.find(recentKey))
       return cached;
@@ -3858,9 +3872,11 @@ namespace dxup::legacy {
     c->rhwScale[1] = -2.0f / vh;
     c->rhwOffset[0] = -1.0f - 2.0f * float(m_viewport.x) / vw;
     c->rhwOffset[1] = 1.0f + 2.0f * float(m_viewport.y) / vh;
-    // Bound with the whole depth range (bindViewport).
-    c->rhwOffset[2] = (std::min)(m_viewport.minZ, m_viewport.maxZ);
-    c->rhwOffset[3] = (std::max)(m_viewport.minZ, m_viewport.maxZ);
+    // Bound with the whole depth range (bindViewport). AMD's driver keeps the
+    // depth within the viewport's range, NVIDIA's takes it as it is (clipped
+    // to 0-1 only).
+    c->rhwOffset[2] = amd() ? (std::min)(m_viewport.minZ, m_viewport.maxZ) : -3.0e38f;
+    c->rhwOffset[3] = amd() ? (std::max)(m_viewport.minZ, m_viewport.maxZ) : 3.0e38f;
 
     std::memcpy(c->materialDiffuse, &m_material.diffuse, 16);
     std::memcpy(c->materialAmbient, &m_material.ambient, 16);
@@ -4040,7 +4056,9 @@ namespace dxup::legacy {
     const uint32_t tableMode = rs[RsFogTableMode] <= 3 ? rs[RsFogTableMode] : 0;
     const bool transformed = (m_ffpFvf & FvfPositionMask) == FvfXyzRhw;
     const uint32_t vertexMode = !m_vertexShader && !transformed && rs[RsFogVertexMode] <= 3 ? rs[RsFogVertexMode] : 0;
-    c->fogTable[3] = float(tableMode ? tableMode | (m_fogOfDepth ? 4u : 0u) : vertexMode);
+    const uint32_t depthKind = fogDepthKind();
+    c->fogTable[3] = float(tableMode ? tableMode | (depthKind ? 4u : 0u) | (depthKind == 2 ? 8u : 0u) : vertexMode);
+    fogDepthRange(&c->bumpLuminance[0][2]);
     c->alphaTest[0] = float(rs[RsAlphaRef] & 0xff) / 255.0f;
     c->alphaTest[1] = float(rs[RsAlphaFunc]);
     c->alphaTest[2] = rs[RsAlphaTestEnable] && !m_alphaToCoverage ? 1.0f : 0.0f;
@@ -4048,7 +4066,7 @@ namespace dxup::legacy {
     c->pixelFlags[0] = rs[RsFogEnable] ? 1 : 0;
     c->pixelFlags[1] = stageCount;
     c->pixelFlags[2] = !tableMode && vertexMode && rs[RsRangeFogEnable] ? 1 : 0;
-    c->pixelFlags[3] = rs[RsSpecularEnable] && vendorId() == 0x1002 ? 1 : 0;
+    c->pixelFlags[3] = rs[RsSpecularEnable] ? 1 : 0;
     // The shader before the constants: binding it takes a reference, whose
     // locked instruction would wait for the write-combined constants to reach
     // memory (160 ns per draw).
@@ -4927,7 +4945,7 @@ namespace dxup::legacy {
     c.fogParams[3] = 1.0f / (std::fabs(fogRange) < 1e-6f ? (fogRange < 0.0f ? -1e-6f : 1e-6f) : fogRange);
     c.flags[0] = rs[RsFogEnable] ? 1 : 0;
     c.flags[1] = rs[RsFogTableMode] <= 3 ? rs[RsFogTableMode] : 0;
-    c.flags[3] = c.flags[1] && m_fogOfDepth ? 1 : 0;
+    c.flags[3] = c.flags[1] ? fogDepthKind() : 0;
     // D3DCMP_NEVER (1) to ALWAYS (8) minus one: less, equal, greater bits;
     // not equal and always pass unordered (NaN) values too.
     const uint32_t func = rs[RsAlphaFunc];
@@ -4942,6 +4960,7 @@ namespace dxup::legacy {
       c.bumpLuminance[stage][0] = asFloat(tss[TssBumpEnvLScale]);
       c.bumpLuminance[stage][1] = asFloat(tss[TssBumpEnvLOffset]);
     }
+    fogDepthRange(&c.bumpLuminance[0][2]);
     writeBuffer(m_shaderFixedConstants.get(), 0, &c, sizeof(c), true);
     m_shaderFixedDirty = false;
   }
@@ -4972,7 +4991,7 @@ namespace dxup::legacy {
     for (uint32_t i = 0; i < kMaxRenderTargets; i++) {
       Texture* target = m_renderTargets[i];
       if (target && !target->nullTarget())
-        rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb && i == 0);   // sRGB: the first target only
+        rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb && (i == 0 || !amd()));   // sRGB: the first target only on AMD
       if (rtvs[i])
         count = i + 1;
     }
@@ -6346,7 +6365,7 @@ namespace dxup::legacy {
       if (!target || target->nullTarget() || !(flags & ClearTarget))
         continue;
       target->flush(false);
-      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb && i == 0);
+      rtvs[i] = target->rtv(m_renderTargetSubresources[i], srgb && (i == 0 || !amd()));
     }
     ID3D11DepthStencilView* dsv = (flags & (ClearZBuffer | ClearStencil)) && m_depthStencil ? m_depthStencil->dsv() : nullptr;
     float rgba[4];
@@ -6429,7 +6448,7 @@ namespace dxup::legacy {
       ID3D11RenderTargetView* targets[kMaxRenderTargets] = {};
       for (uint32_t t = 0; t < kMaxRenderTargets; t++)
         targets[t] = m_renderTargets[t] && !m_renderTargets[t]->nullTarget()
-          ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb && t == 0) : nullptr;
+          ? m_renderTargets[t]->rtv(m_renderTargetSubresources[t], srgb && (t == 0 || !amd())) : nullptr;
       m_context->OMSetRenderTargets(kMaxRenderTargets, targets, view);
       m_context->OMSetDepthStencilState(depthState.get(), stencil & 0xff);
       m_context->OMSetBlendState(blend.get(), nullptr, 0xffffffffu);

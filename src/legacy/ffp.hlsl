@@ -285,10 +285,10 @@ cbuffer FfpPixel : register(b1) {
   uint4  stageArgs[MAX_STAGES];  // color arg 1, 2, 0, alpha args 1 | 2 << 8 | 0 << 16
   float4 stageConstant[MAX_STAGES];
   float4 bumpMatrix[MAX_STAGES];
-  float4 bumpLuminance[MAX_STAGES];
+  float4 bumpLuminance[MAX_STAGES];   // scale, offset; of the first also: depth in the target to depth in clip space (scale, offset)
   float4 textureFactor;
   float4 fogColor;
-  float4 fogTable;               // start, end, density, mode per pixel (0 none, 1 exp, 2 exp2, 3 linear; + 4: of the depth, not w)
+  float4 fogTable;               // start, end, density, mode per pixel (0 none, 1 exp, 2 exp2, 3 linear; + 4: of the depth, not w; + 8: before the division by w)
   float4 alphaTest;              // reference, function, enabled, specular enabled
   uint4  pixelFlags;             // fog enabled, stage count, range fog, stages not clamped
 };
@@ -444,7 +444,7 @@ float4 ps_main(PSInput input) : SV_Target {
       const float4 a0 = argument((args.w >> 16) & 0xffu, diffuse, current, texel, specular, temp, constant);
       alpha = combine(ops.y, a1, a2, a0, diffuse, texel, current).a;
     }
-    // With a specular color to add, AMD's driver clamps nothing before the
+    // With a specular color to add, Windows' drivers clamp nothing before the
     // sum (stages beyond 1 stay so, a color below 0 takes from the specular).
     float4 result = float4(color.rgb, alpha);
     if (!STAGES_UNCLAMPED)
@@ -461,7 +461,9 @@ float4 ps_main(PSInput input) : SV_Target {
   if (FOG_ENABLED) {
     float fog = input.fog.x;
     const uint tableMode = FOG_MODE & 3u;
-    const float depth = RANGE_FOG ? input.fog.z : (FOG_MODE & 4u) != 0 ? input.position.z : input.fog.y;
+    float depth = RANGE_FOG ? input.fog.z : (FOG_MODE & 4u) != 0 ? input.position.z : input.fog.y;
+    if (!RANGE_FOG && (FOG_MODE & 8u) != 0)
+      depth = (depth * bumpLuminance[0].z + bumpLuminance[0].w) * input.fog.y;
     if (tableMode == 3)
       fog = saturate((fogTable.y - depth) / fogRange(fogTable.x, fogTable.y));
     else if (tableMode == 1)

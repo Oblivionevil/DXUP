@@ -1785,6 +1785,18 @@ VO main(float2 p : POSITION, float4 offset : TEXCOORD1, float4 c : COLOR0) {
     return true;
   }
 
+  // Whether the scenes run on an AMD GPU, whose driver offers other formats
+  // than NVIDIA's.
+  bool onAmd(IDirect3DDevice9* d) {
+    IDirect3D9* d3d = nullptr;
+    D3DADAPTER_IDENTIFIER9 id = {};
+    if (SUCCEEDED(d->GetDirect3D(&d3d))) {
+      d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &id);
+      d3d->Release();
+    }
+    return id.VendorId == 0x1002;
+  }
+
   // Texture formats as shaders read them: point sampled, with the sampler's
   // sRGB state (which only 8888 and DXT formats have), beyond the border,
   // and in a vertex shader. Compared at the colors a pixel shader makes of
@@ -1813,7 +1825,10 @@ VO main(float2 p : POSITION, float4 offset : TEXCOORD1, float4 c : COLOR0) {
       { D3DFMT_L8, 1 }, { D3DFMT_A8L8, 2 }, { D3DFMT_A4L4, 1 }, { D3DFMT_A4R4G4B4, 2 }, { D3DFMT_X8B8G8R8, 4 }, { D3DFMT_X1R5G5B5, 2 },
       { D3DFMT_A1R5G5B5, 2 }, { D3DFMT_R5G6B5, 2 }, { D3DFMT_A8, 1 }, { D3DFMT_L16, 2 }, { D3DFMT_X8R8G8B8, 4 },
     };
+    const bool amd = onAmd(d);
     for (int f = 0; f < 11; f++) {
+      if (!amd && (f == 2 || f == 4))
+        continue;   // no textures on NVIDIA
       IDirect3DTexture9* texture = nullptr;
       if (FAILED(d->CreateTexture(4, 4, 1, 0, formats[f].format, D3DPOOL_MANAGED, &texture, nullptr)))
         continue;
@@ -1827,6 +1842,9 @@ VO main(float2 p : POSITION, float4 offset : TEXCOORD1, float4 c : COLOR0) {
         // (The border of formats with alpha and luminance alone takes other
         // channels than Direct3D 12 can.)
         if (way == 2 && (f == 1 || f == 2))
+          continue;
+        // (sRGB reads of these on NVIDIA: Direct3D 12 has no such views.)
+        if (!amd && way == 1 && (f == 0 || f == 1 || f == 3 || (f >= 5 && f <= 7)))
           continue;
         const DWORD stage = way == 3 ? DWORD(D3DVERTEXTEXTURESAMPLER0) : 0u;
         d->SetTexture(stage, texture);
@@ -1921,8 +1939,10 @@ VO main(float2 p : POSITION, float4 offset : TEXCOORD1, float4 c : COLOR0) {
     d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     const D3DFORMAT formats[6] = { D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8, D3DFMT_A2R10G10B10, D3DFMT_R5G6B5, D3DFMT_A16B16G16R16F, D3DFMT_G16R16F };
     const D3DMULTISAMPLE_TYPE types[4] = { D3DMULTISAMPLE_2_SAMPLES, D3DMULTISAMPLE_4_SAMPLES, D3DMULTISAMPLE_8_SAMPLES, D3DMULTISAMPLE_NONMASKABLE };
+    // (Nonmaskable quality 2: 8 samples on AMD and DXUP, 4 on NVIDIA.)
+    const int typeCount = onAmd(d) ? 4 : 3;
     for (int f = 0; f < 6; f++) {
-      for (int t = 0; t < 4; t++) {
+      for (int t = 0; t < typeCount; t++) {
         IDirect3DSurface9* target = nullptr;
         IDirect3DTexture9* resolved = nullptr;
         IDirect3DSurface9* level = nullptr;
@@ -4599,8 +4619,9 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
   }
 
   // Clears of a part (viewport, scissor, rectangles) reach every bound
-  // target; sRGB writing counts for the first only, in clears and draws; and
-  // 16-bit targets keep the upper bits of a clear's color.
+  // target; sRGB writing counts for the first only on AMD, for all on NVIDIA,
+  // in clears and draws; and 16-bit targets keep the upper bits of a clear's
+  // color.
   bool sceneClearTargets(IDirect3DDevice9* d) {
     d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff000000u, 1.0f, 0);
     const auto code = compile("struct O { float4 a : COLOR0; float4 b : COLOR1; }; O main() { O o; o.a = o.b = float4(0.2, 0.5, 0.8, 1); return o; }", "ps_2_0");
@@ -4658,7 +4679,8 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     }
     for (D3DFORMAT format : { D3DFMT_R5G6B5, D3DFMT_A1R5G5B5, D3DFMT_X1R5G5B5 }) {
       IDirect3DTexture9* sixteen = nullptr;
-      if (FAILED(d->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &sixteen, nullptr))) {
+      if ((format == D3DFMT_A1R5G5B5 && !onAmd(d))   // no target on NVIDIA
+       || FAILED(d->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &sixteen, nullptr))) {
         column++;
         continue;
       }
@@ -4978,7 +5000,7 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
             static_cast<BYTE*>(box.pBits)[z * box.SlicePitch + y * box.RowPitch + x] = block ? BYTE(x % 8 < 4 ? 0x5a : 0) : BYTE(0x30 + x * 4);
       texture->UnlockBox(0);
       d->SetTexture(0, texture);
-      for (DWORD srgb = 0; srgb < 2; srgb++) {
+      for (DWORD srgb = 0; srgb < (format == D3DFMT_L8 && !onAmd(d) ? 1u : 2u); srgb++) {
         d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, srgb);
         const float x = float(cell % 16) * 4 - 0.5f, y = float(cell / 16) * 4 - 0.5f;
         const float v[4][6] = { { x, y, 0.5f, 1, 0, 0 }, { x + 4, y, 0.5f, 1, 1, 0 }, { x, y + 4, 0.5f, 1, 0, 1 }, { x + 4, y + 4, 0.5f, 1, 1, 1 } };
