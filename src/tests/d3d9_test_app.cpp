@@ -5594,6 +5594,7 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
 
   // (What reportCrash names.)
   const char *g_running = nullptr, *g_runningOn = "";
+  const Runtime* g_windowsRuntime = nullptr;
 
   bool run(Runtime& runtime, const Scene& scene, std::vector<DWORD>& pixels, std::string& error) {
     g_running = scene.name;
@@ -5614,8 +5615,16 @@ float4 main(float2 t : TEXCOORD0) : COLOR { float v = tex2D(depth, t).r; return 
     IDirect3DDevice9* device = nullptr;
     HRESULT hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
                                    D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | scene.createFlags, &pp, &device);
+    // (Windows' own fails now and then on a busy PC; DXUP's may not.)
+    for (int attempt = 0; attempt < 10 && FAILED(hr) && &runtime == g_windowsRuntime; attempt++) {
+      Sleep(200);
+      hr = d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+                             D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE | scene.createFlags, &pp, &device);
+    }
     if (FAILED(hr)) {
-      error = "CreateDevice failed";
+      char text[80];
+      std::snprintf(text, sizeof(text), "CreateDevice failed (%s, 0x%08lx)", runtime.name, static_cast<unsigned long>(hr));
+      error = text;
       d3d->Release();
       DestroyWindow(window);
       return false;
@@ -8114,6 +8123,7 @@ int main(int argc, char** argv) {
   wchar_t systemDir[MAX_PATH];
   GetSystemDirectoryW(systemDir, MAX_PATH);
   Runtime windows = { "Windows" };
+  g_windowsRuntime = &windows;
   windows.module = LoadLibraryW((std::wstring(systemDir) + L"\\d3d9.dll").c_str());
   Runtime dxup = { "DXUP" };
   wchar_t exe[MAX_PATH];
