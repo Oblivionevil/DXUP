@@ -1787,6 +1787,7 @@ namespace dxup {
 
   // What of a texture its contents fill (d3d11_scene_scale.h): all of it, the
   // top left part the scene is drawn into, or one value everywhere (cleared).
+  // This is about its first mip; the others are always filled.
   enum class SceneContents : uint8_t { Full, Scaled, Uniform };
 
   class D3D11Texture2D : public D3D11DeviceChild<ID3D11Texture2D1> {
@@ -2137,6 +2138,16 @@ namespace dxup {
       return E_NOINTERFACE;
     }
 
+    // Of a 2D texture's view: its first mip, and whether it has more.
+    UINT firstMip() const {
+      return m_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D ? m_desc.Texture2D.MostDetailedMip
+           : m_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY ? m_desc.Texture2DArray.MostDetailedMip : 0u;
+    }
+    bool manyMips() const {
+      return m_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D ? m_desc.Texture2D.MipLevels != 1
+           : m_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY && m_desc.Texture2DArray.MipLevels != 1;
+    }
+
     // The resource without a new reference; the view keeps it alive.
     ID3D11Resource* GetResourceRaw() const { return static_cast<ID3D11Resource*>(this->bindData(0)); }
 
@@ -2250,6 +2261,12 @@ namespace dxup {
         return S_OK;
       }
       return E_NOINTERFACE;
+    }
+
+    // The mip of a 2D texture the view is on.
+    UINT mipSlice() const {
+      return m_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D ? m_desc.Texture2D.MipSlice
+           : m_desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY ? m_desc.Texture2DArray.MipSlice : 0u;
     }
 
     // The resource without a new reference; the view keeps it alive.
@@ -2366,6 +2383,12 @@ namespace dxup {
       return E_NOINTERFACE;
     }
 
+    // The mip of a 2D texture the view is on.
+    UINT mipSlice() const {
+      return m_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D ? m_desc.Texture2D.MipSlice
+           : m_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY ? m_desc.Texture2DArray.MipSlice : 0u;
+    }
+
     // The resource without a new reference; the view keeps it alive.
     ID3D11Resource* GetResourceRaw() const { return static_cast<ID3D11Resource*>(this->bindData(0)); }
 
@@ -2470,6 +2493,12 @@ namespace dxup {
         return S_OK;
       }
       return E_NOINTERFACE;
+    }
+
+    // The mip of a 2D texture the view is on.
+    UINT mipSlice() const {
+      return m_desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D ? m_desc.Texture2D.MipSlice
+           : m_desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY ? m_desc.Texture2DArray.MipSlice : 0u;
     }
 
     // The resource without a new reference; the view keeps it alive.

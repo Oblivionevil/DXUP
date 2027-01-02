@@ -38,13 +38,16 @@ namespace dxup::d3d12 {
       "  float4 row0, row1, row2, row3;\n"
       "  float2 viewSize, invViewSize;\n"
       "  float2 velocityScale;\n"
-      "  float velocityMode, pad;\n"
+      "  float velocityMode, shortEdges;\n"
       "};\n"
       "[numthreads(8, 8, 1)]\n"
       "void main(uint2 id : SV_DispatchThreadID) {\n"
       "  if (any(float2(id) >= viewSize))\n"
       "    return;\n"
-      "  const float depth = depthTex.Load(int3(id, 0));\n"
+      // (UpscaleRequest::shortEdges)
+      "  const uint edges = uint(shortEdges);\n"
+      "  const uint2 first = uint2((edges >> 2) & 1, edges >> 3), last = uint2(viewSize) - 1 - uint2(edges & 1, (edges >> 1) & 1);\n"
+      "  const float depth = depthTex.Load(int3(clamp(id, first, last), 0));\n"
       "  depthOut[id] = depth;\n"
       "  const float4 velocity = velocityTex.Load(int3(id, 0));\n"
       "  if (velocityMode > 0.5 && velocityMode < 1.5) {\n"
@@ -97,7 +100,7 @@ namespace dxup::d3d12 {
       "Texture2D<float4> frameColor : register(t0);\n"
       "Texture2D<float4> opaque : register(t1);\n"
       "RWTexture2D<float> reactive : register(u0);\n"
-      "cbuffer Constants : register(b0) { uint2 size; uint flags; uint pad; };\n"
+      "cbuffer Constants : register(b0) { uint2 size; uint flags; uint edges; };\n"
       "float3 tonemap(float3 c) {\n"
       "  c = max(c, 0.0f);\n"
       "  return (flags & 2) ? c / (1.0f + max(c.r, max(c.g, c.b))) : saturate(c);\n"
@@ -108,7 +111,9 @@ namespace dxup::d3d12 {
       "    return;\n"
       "  float value = 0.0f;\n"
       "  if (flags & 1) {\n"
-      "    const float3 f = frameColor.Load(int3(id, 0)).rgb, o = opaque.Load(int3(id, 0)).rgb;\n"
+      // (Edges the scene leaves out: as the motion shader above.)
+      "    const int3 at = int3(clamp(id, uint2((edges >> 2) & 1, edges >> 3), size - 1 - uint2(edges & 1, (edges >> 1) & 1)), 0);\n"
+      "    const float3 f = frameColor.Load(at).rgb, o = opaque.Load(at).rgb;\n"
       "    const float3 d = abs(tonemap(f) - tonemap(o));\n"
       "    const float m = max(d.r, max(d.g, d.b));\n"
       "    value = all(isfinite(f)) && all(isfinite(o)) && m >= 0.05f ? min(0.9f, (m - 0.05f) * 4.0f) : 0.0f;\n"
@@ -122,7 +127,7 @@ namespace dxup::d3d12 {
       float invViewSize[2];
       float velocityScale[2];
       float velocityMode;
-      float pad;
+      float shortEdges;
     };
 
     // Velocity calibration: on a sparse grid of moving pixels, the color
@@ -1436,7 +1441,7 @@ namespace dxup::d3d12 {
     if (m_deviceRemoved || !sceneColor || !request.depth)
       return false;
     const ImageDesc& sceneDesc = sceneColor->getDesc();
-    if (sceneDesc.mipLevels > 1 || sceneDesc.arraySize > 1)
+    if (sceneDesc.arraySize > 1)
       return false;
     // A multisampled scene (forward renderers with MSAA): the scene resolved
     // in, the result written back into every sample.
@@ -1494,6 +1499,37 @@ namespace dxup::d3d12 {
         resolveSubresource(input, 0, sceneColor, 0, passFormat);
       else
         copyImage(input, ImageSubresource{}, sceneColor, ImageSubresource{});
+      // Cards draw no pixel a viewport ends in, and none whose middle lies
+      // before it: moved by the jitter, the scene's viewports leave out its
+      // last or first column and row, which would show what was there before.
+      // They become as the ones beside them.
+      struct Side { uint32_t size, first, count, missing, beside; };
+      const auto side = [&](int axis, uint32_t size) {
+        const float start = request.sceneOrigin[axis] + request.jitterValue[axis] * request.jitterScale[axis];
+        Side s = { size, 0, size, ~0u, 0 };
+        if (size > 1 && start < 0.0f)
+          s = { size, 0, size - 1, size - 1, size - 2 };
+        else if (size > 1 && start > 0.5f)
+          s = { size, 1, size - 1, 0, 1 };
+        return s;
+      };
+      const Side x = side(0, request.directViewSize ? uint32_t(request.viewSizeValue[0]) : sceneDesc.width);
+      const Side y = side(1, request.directViewSize ? uint32_t(request.viewSizeValue[1]) : sceneDesc.height);
+      const bool column = x.missing != ~0u, row = y.missing != ~0u;
+      request.shortEdges = (column ? x.missing ? 1u : 4u : 0u) | (row ? y.missing ? 2u : 8u : 0u);
+      const auto fill = [&](uint32_t toX, uint32_t toY, uint32_t fromX, uint32_t fromY, uint32_t width, uint32_t height) {
+        const ImageCopyRegion region = { fromX, fromY, 0, width, height, 1 };
+        // (Not within one image; a resolved scene by way of the output.)
+        if (multisampled)
+          copyImageRegion(output, ImageSubresource{}, fromX, fromY, 0, input, ImageSubresource{}, &region);
+        copyImageRegion(input, ImageSubresource{}, toX, toY, 0, multisampled ? output : sceneColor, ImageSubresource{}, &region);
+      };
+      if (column)
+        fill(x.missing, y.first, x.beside, y.first, 1, y.count);
+      if (row)
+        fill(x.first, y.missing, x.first, y.beside, x.count, 1);
+      if (column && row)
+        fill(x.missing, y.missing, x.beside, y.beside, 1, 1);
     }
     request.color = input;
     request.output = output;
@@ -1507,9 +1543,8 @@ namespace dxup::d3d12 {
     if (!runUpscaler(request) || request.prepareOnly) {
       // A scene drawn scaled: what follows takes it and its depth as whole.
       if (!request.prepareOnly && request.scaleDepth && request.directViewSize) {
-        const float scale = request.viewSizeValue[0] / float(sceneDesc.width);
-        rescaleContents(sceneColor, scale, true);
-        rescaleContents(request.scaleDepth, scale, true);
+        rescaleContents(sceneColor, request.contentsScale, true);
+        rescaleContents(request.scaleDepth, request.contentsScale, true);
       }
       return false;
     }
@@ -1518,13 +1553,13 @@ namespace dxup::d3d12 {
     else
       copyImage(sceneColor, ImageSubresource{}, output, ImageSubresource{});
     // A scaled scene: its depth to the whole size for the passes after.
-    if (request.scaleDepth && request.directViewSize && request.viewSizeValue[0] > 0.0f)
-      scaleDepthUp(request.scaleDepth, request.viewSizeValue[0] / float(sceneDesc.width));
+    if (request.scaleDepth && request.directViewSize)
+      rescaleDepth(request.scaleDepth, request.contentsScale, true);
     return true;
   }
 
-  void D3D12BackendContext::scaleDepthUp(D3D12BackendImage* depth, float scale) {
-    if (!depth || depth->getDesc().sampleCount > 1 || !(scale > 0.0f) || scale == 1.0f)
+  void D3D12BackendContext::rescaleDepth(D3D12BackendImage* depth, float scale, bool up) {
+    if (!depth || depth->getDesc().sampleCount > 1 || !(scale > 0.0f && scale < 1.0f))
       return;
     const ImageDesc& depthDesc = depth->getDesc();
     const DXGI_FORMAT imageFormat = depthDesc.format;
@@ -1549,7 +1584,9 @@ namespace dxup::d3d12 {
     auto* copy = static_cast<D3D12BackendImage*>(m_scaleDepthCopy.get());
     const bool paused = pausePredication();
     copyImage(copy, ImageSubresource{}, depth, ImageSubresource{});
-    runMsaaPass(MsaaPass::ScaleDepth, depth, copy, depthViewFormat(imageFormat), depthReadFormat(imageFormat), scale);
+    uint32_t constants[4];
+    dxbc::scaledPassConstants(depthDesc.width, depthDesc.height, scale, up, constants);
+    runMsaaPass(MsaaPass::ScaleDepth, depth, copy, depthViewFormat(imageFormat), depthReadFormat(imageFormat), constants);
     resumePredication(paused);
   }
 
@@ -1559,9 +1596,8 @@ namespace dxup::d3d12 {
     if (!image || m_deviceRemoved || image->getDesc().sampleCount > 1 || image->getDesc().arraySize > 1 || !(scale > 0.0f && scale < 1.0f))
       return;
     const ImageDesc desc = image->getDesc();
-    const float factor = up ? scale : 1.0f / scale;
     if ((desc.bindFlags & BindFlags::DepthStencil) != BindFlags::None) {
-      scaleDepthUp(image, factor);
+      rescaleDepth(image, scale, up);
       return;
     }
     // A view that keeps the bits: typeless formats as the one without special
@@ -1626,10 +1662,10 @@ namespace dxup::d3d12 {
     const bool paused = pausePredication();
     copyImage(work[0], ImageSubresource{}, image, ImageSubresource{});
     ensureDescriptorHeapSpace();
-    uint32_t bits;
-    std::memcpy(&bits, &factor, sizeof(bits));
+    uint32_t constants[4];
+    dxbc::scaledPassConstants(desc.width, desc.height, scale, up, constants);
     D3D12BackendImage* target = direct ? image : work[1];
-    drawScalePass(pso, target, view, work[0], view, &bits);
+    drawScalePass(pso, target, view, work[0], view, constants, 4);
     transitionResource(target, D3D12_RESOURCE_STATE_COPY_SOURCE);
     restoreAfterInternalPass();
     if (!direct)
@@ -2140,6 +2176,7 @@ namespace dxup::d3d12 {
     }
     m_upscaledWhole = request.directViewSize || (renderWidth == colorDesc.width && renderHeight == colorDesc.height);
     constants.velocityMode = float(request.velocityMode);
+    constants.shortEdges = float(request.shortEdges);
     m_cmdList->SetComputeRootSignature(m_upscaleMotionRootSignature.Get());
     m_cmdList->SetPipelineState(m_upscaleMotionPso.Get());
     m_cmdList->SetComputeRootDescriptorTable(0, table);
@@ -2149,7 +2186,7 @@ namespace dxup::d3d12 {
     if (createReactivePass()) {
       D3D12_GPU_DESCRIPTOR_HANDLE reactiveTable = table;
       reactiveTable.ptr += uint64_t(5) * m_cbvSrvUavDescSize;
-      const uint32_t reactiveConstants[4] = { renderWidth, renderHeight, (haveOpaque ? 1u : 0u) | (request.hdr ? 2u : 0u), 0u };
+      const uint32_t reactiveConstants[4] = { renderWidth, renderHeight, (haveOpaque ? 1u : 0u) | (request.hdr ? 2u : 0u), request.shortEdges };
       m_cmdList->SetComputeRootSignature(m_reactiveRootSignature.Get());
       m_cmdList->SetPipelineState(m_reactivePso.Get());
       m_cmdList->SetComputeRootDescriptorTable(0, reactiveTable);

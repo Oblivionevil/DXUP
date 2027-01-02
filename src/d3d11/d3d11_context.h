@@ -2332,14 +2332,13 @@ namespace dxup {
       texture->sceneContents = SceneContents::Full;
     }
 
-    void sceneCleared(ID3D11Resource* resource) {
-      if (!m_sceneScale || m_isDeferred)
+    template <typename View>
+    void sceneCleared(const View* view) {
+      if (!m_sceneScale || m_isDeferred || view->mipSlice())
         return;
-      D3D11Texture2D* texture = texture2DOf(resource);
-      if (texture && texture->GetDescRef().MipLevels == 1 && texture->GetDescRef().ArraySize == 1)
+      D3D11Texture2D* texture = texture2DOf(view->GetResourceRaw());
+      if (texture && texture->GetDescRef().ArraySize == 1)
         texture->sceneContents = SceneContents::Uniform;
-      else
-        sceneWhole(resource);
     }
 
     // A whole texture copied: the contents go along, except to the CPU.
@@ -2371,8 +2370,12 @@ namespace dxup {
           D3D11Texture2D* texture = texture2DOf(state.srvResources[slot]);
           if (!texture || texture->sceneContents != SceneContents::Scaled)
             continue;
-          // (Drawn at a share that is not in use any more, or one too many.)
-          if (texture->sceneFactor != m_sceneScale->factor() || reads.count == reads.textures.size()) {
+          const auto* view = static_cast<D3D11ShaderResourceView*>(state.srvs[slot]);
+          if (view->firstMip())
+            continue;
+          // (Drawn at a share that is not in use any more, or one too many;
+          // read along with its smaller mips, which are whole.)
+          if (view->manyMips() || texture->sceneFactor != m_sceneScale->factor() || reads.count == reads.textures.size()) {
             sceneWhole(texture);
             continue;
           }
@@ -2385,7 +2388,7 @@ namespace dxup {
     // A full-screen pass that replaces all of a color target: what was in it
     // does not matter.
     bool sceneReplaced(UINT target, const D3D11_TEXTURE2D_DESC& desc, uint32_t vertices) const {
-      if (vertices > 6 || m_state.om.depthStencilView || !m_state.rs.numViewports || desc.MipLevels != 1)
+      if (vertices > 6 || m_state.om.depthStencilView || !m_state.rs.numViewports)
         return false;
       if (m_state.om.blendState) {
         D3D11_BLEND_DESC blend = {};
@@ -2428,8 +2431,14 @@ namespace dxup {
         markPipelineDirty();
     }
 
-    void setSceneViewport(bool scaled) {
-      if (scaled == m_injectViewportScaled)
+    // (target: one of the textures drawn into.)
+    void setSceneViewport(bool scaled, const D3D11_TEXTURE2D_DESC* target = nullptr) {
+      const bool other = scaled && (target->Width != m_sceneTarget[0] || target->Height != m_sceneTarget[1]);
+      if (other) {
+        m_sceneTarget[0] = target->Width;
+        m_sceneTarget[1] = target->Height;
+      }
+      if (scaled == m_injectViewportScaled && !other)
         return;
       m_injectScale = m_sceneScale->factor();
       setInjectJitter(m_injectViewportJittered, scaled);
@@ -2456,9 +2465,12 @@ namespace dxup {
       for (UINT i = 0; i < active; i++) {
         auto* view = static_cast<D3D11RenderTargetView*>(m_state.om.renderTargets[i]);
         D3D11Texture2D* texture = view ? texture2DOf(view->GetResourceRaw()) : nullptr;
-        if (view && (!texture || texture->IsSwapChainBuffer() || !scene.fits(texture->GetDescRef())))
+        // A full-screen pass into a texture with mips makes the first level of
+        // a pyramid: whole, as the others are.
+        if (view && (!texture || texture->IsSwapChainBuffer() || !scene.fits(texture->GetDescRef()) || view->mipSlice()
+         || (texture->GetDescRef().MipLevels > 1 && sceneReplaced(i, texture->GetDescRef(), vertices))))
           fits = false;
-        if (!texture)
+        if (!texture || view->mipSlice())
           continue;
         targets[targetCount++] = { texture, i };
         if (texture->sceneContents == SceneContents::Scaled && texture->sceneFactor != scene.factor())
@@ -2472,9 +2484,9 @@ namespace dxup {
           m_state.om.depthStencilState->GetDesc(&state);
         if (state.DepthEnable || state.StencilEnable) {
           D3D11Texture2D* texture = texture2DOf(dsv->GetResourceRaw());
-          if (!texture || !scene.fits(texture->GetDescRef()))
+          if (!texture || !scene.fits(texture->GetDescRef()) || dsv->mipSlice())
             fits = false;
-          if (texture) {
+          if (texture && !dsv->mipSlice()) {
             targets[targetCount++] = { texture, ~0u };
             scaled |= static_cast<ID3D11Resource*>(texture) == scene.depth() || texture->sceneContents == SceneContents::Scaled;
             if (state.DepthEnable)
@@ -2521,6 +2533,10 @@ namespace dxup {
         const ScaledShader* variant = nullptr;
         const IBackendShader* shader = shaders[i].second ? backendShaderOf(shaders[i].first, shaders[i].second) : nullptr;
         spaces[i].position = scaled && shaders[i].first == ShaderStage::Pixel;
+        if (spaces[i].position) {
+          spaces[i].targetWidth = targets[0].texture->GetDescRef().Width;
+          spaces[i].targetHeight = targets[0].texture->GetDescRef().Height;
+        }
         if (shader && (!spaces[i].reads.empty() || spaces[i].position || !spaces[i].stores.empty())) {
           variant = &m_sceneShaderCache.find(m_device, *shader, spaces[i]);
           if (!variant->possible) {
@@ -2535,7 +2551,7 @@ namespace dxup {
         setSceneShader(shaders[i].first, variant);
       }
       m_sceneDrawScaled = scaled;
-      setSceneViewport(scaled);
+      setSceneViewport(scaled, scaled ? &targets[0].texture->GetDescRef() : nullptr);
     }
 
     // Typed textures a shader writes: with the scene (scaled) those of its
@@ -2547,7 +2563,7 @@ namespace dxup {
         if (slot >= slotEnd)
           break;
         auto* view = static_cast<D3D11UnorderedAccessView*>(uavs[slot]);
-        D3D11Texture2D* texture = view ? texture2DOf(view->GetResourceRaw()) : nullptr;
+        D3D11Texture2D* texture = view && !view->mipSlice() ? texture2DOf(view->GetResourceRaw()) : nullptr;
         if (!texture)
           continue;
         const D3D11_TEXTURE2D_DESC& desc = texture->GetDescRef();
@@ -2580,7 +2596,7 @@ namespace dxup {
       for (uint64_t bits = m_sceneShaderCache.typedStores(*shader); bits && !scaled; bits &= bits - 1) {
         const UINT slot = lowestSetBit(bits);
         auto* view = slot < D3D11_1_UAV_SLOT_COUNT ? static_cast<D3D11UnorderedAccessView*>(m_state.cs.uavs[slot]) : nullptr;
-        D3D11Texture2D* texture = view ? texture2DOf(view->GetResourceRaw()) : nullptr;
+        D3D11Texture2D* texture = view && !view->mipSlice() ? texture2DOf(view->GetResourceRaw()) : nullptr;
         scaled = texture && texture->sceneContents == SceneContents::Scaled;
       }
       sceneStoresOf(*shader, m_state.cs.uavs, D3D11_1_UAV_SLOT_COUNT, scaled && scene.drawing(), space.stores);
@@ -3149,17 +3165,25 @@ namespace dxup {
       if (!m_state.rs.numViewports)
         return;
       float jitter[2] = {};
-      if (on)
+      if (on) {
         injectJitterValue(jitter);
+        for (int axis = 0; axis < 2; axis++) {
+          const float start = axis ? m_state.rs.viewports[0].TopLeftY : m_state.rs.viewports[0].TopLeftX;
+          m_injectSceneOrigin[axis] = start - std::floor(start);
+        }
+      }
       // (Scaled: the scene drawn into the top left at the quality's scale.)
-      const float k = scaled ? m_injectScale : 1.0f;
+      const auto edge = [&](float place, int axis) {
+        return scaled ? d3d12::dxbc::scaledEdge(place, m_sceneTarget[axis], m_injectScale) : place;
+      };
       Viewport viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX];
       for (UINT i = 0; i < m_state.rs.numViewports; i++) {
         const auto& viewport = m_state.rs.viewports[i];
-        viewports[i].x        = viewport.TopLeftX * k + jitter[0];
-        viewports[i].y        = viewport.TopLeftY * k + jitter[1];
-        viewports[i].width    = viewport.Width * k;
-        viewports[i].height   = viewport.Height * k;
+        const float left = edge(viewport.TopLeftX, 0), top = edge(viewport.TopLeftY, 1);
+        viewports[i].x        = left + jitter[0];
+        viewports[i].y        = top + jitter[1];
+        viewports[i].width    = scaled ? edge(viewport.TopLeftX + viewport.Width, 0) - left : viewport.Width;
+        viewports[i].height   = scaled ? edge(viewport.TopLeftY + viewport.Height, 1) - top : viewport.Height;
         viewports[i].minDepth = viewport.MinDepth;
         viewports[i].maxDepth = viewport.MaxDepth;
       }
@@ -3381,10 +3405,13 @@ namespace dxup {
       // depth scaled up after.
       if (sceneUpscalerInputs({ color, depth })) {
         request.directViewSize = true;
+        request.contentsScale = m_sceneScale->factor();
         request.viewSizeValue[0] = float(d3d12::dxbc::scaledExtent(colorImage->getDesc().width, m_sceneScale->factor()));
         request.viewSizeValue[1] = float(d3d12::dxbc::scaledExtent(colorImage->getDesc().height, m_sceneScale->factor()));
         request.scaleDepth = depthImage;
       }
+      for (int axis = 0; axis < 2; axis++)
+        request.sceneOrigin[axis] = m_injectSceneOrigin[axis] * (request.directViewSize ? request.contentsScale : 1.0f);
       request.renderHint = m_sceneScale ? m_sceneScale->hint() : 0.0f;
       // What the upscaler leaves: the whole picture, its depth scaled up. The
       // next frame is drawn scaled too (not while the camera is measured on
@@ -3632,10 +3659,11 @@ namespace dxup {
         const float factor = m_sceneScale->factor();
         request.viewSize = {};
         request.directViewSize = true;
+        request.contentsScale = factor;
         request.viewSizeValue[0] = float(d3d12::dxbc::scaledExtent(request.color->getDesc().width, factor));
         request.viewSizeValue[1] = float(d3d12::dxbc::scaledExtent(request.color->getDesc().height, factor));
-        request.jitterScale[0] *= factor;
-        request.jitterScale[1] *= factor;
+        request.jitterScale[0] *= d3d12::dxbc::scaledShare(request.color->getDesc().width, factor);
+        request.jitterScale[1] *= d3d12::dxbc::scaledShare(request.color->getDesc().height, factor);
         request.pixelVelocityScale = factor;
       }
     }
@@ -3742,10 +3770,9 @@ namespace dxup {
         if (ran)
           return;
         if (request.directViewSize) {
-          const float scale = request.viewSizeValue[0] / float(request.color->getDesc().width);
-          context->fillFromScaled(output, request.color, scale);
+          context->fillFromScaled(output, request.color, request.contentsScale);
           for (size_t i = 0; i < copyCount; i++)
-            context->fillFromScaled(copies[i], request.color, scale);
+            context->fillFromScaled(copies[i], request.color, request.contentsScale);
           return;
         }
         if (indexed)
@@ -3832,7 +3859,7 @@ namespace dxup {
         if (ran)
           return;
         if (request.directViewSize)
-          context->fillFromScaled(request.output, request.color, request.viewSizeValue[0] / float(request.color->getDesc().width));
+          context->fillFromScaled(request.output, request.color, request.contentsScale);
         else
           context->dispatch(x, y, z);
       });
@@ -3890,7 +3917,8 @@ namespace dxup {
       if (!isUpdatableResource(pDstResource, dim))
         return;
       writeForcedMsaaImage(pDstResource, !pDstBox);
-      sceneWhole(pDstResource, !pDstBox);
+      if (!DstSubresource)
+        sceneWhole(pDstResource, !pDstBox);
 
       if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
         ID3D11Buffer* buf = static_cast<ID3D11Buffer*>(pDstResource);
@@ -4219,11 +4247,13 @@ namespace dxup {
         const D3D11Texture2D* src = texture2DOf(pSrcResource);
         if (dst && src && !pSrcBox && !DstX && !DstY && !DstZ && !DstSubresource && !SrcSubresource
          && dst->GetDescRef().Width == src->GetDescRef().Width && dst->GetDescRef().Height == src->GetDescRef().Height
-         && dst->GetDescRef().MipLevels == 1 && dst->GetDescRef().ArraySize == 1) {
+         && dst->GetDescRef().ArraySize == 1) {
           sceneCopied(pDstResource, pSrcResource);
         } else {
-          sceneWhole(pSrcResource);
-          sceneWhole(pDstResource);
+          if (!SrcSubresource)
+            sceneWhole(pSrcResource);
+          if (!DstSubresource)
+            sceneWhole(pDstResource);
         }
       }
 
@@ -4753,7 +4783,7 @@ namespace dxup {
         if (IBackendImageView* shadow = clearedForcedMsaaShadow(view->GetResourceRaw(), view->GetShadowView(), true))
           m_backendCtx->clearRenderTarget(shadow, ColorRGBA);
       }
-      sceneCleared(static_cast<D3D11RenderTargetView*>(pRenderTargetView)->GetResourceRaw());
+      sceneCleared(static_cast<D3D11RenderTargetView*>(pRenderTargetView));
       if (backendRTV) {
         logTrackedRenderTargetClear(pRenderTargetView, backendRTV, ColorRGBA);
         m_backendCtx->clearRenderTarget(backendRTV, ColorRGBA);
@@ -4777,7 +4807,7 @@ namespace dxup {
       ClearFlags &= ((writtenPlanes & 1u) ? D3D11_CLEAR_DEPTH : 0u) | ((writtenPlanes & 2u) ? D3D11_CLEAR_STENCIL : 0u);
       if (!ClearFlags) return;
       if (ClearFlags & D3D11_CLEAR_DEPTH)
-        sceneCleared(view->GetResourceRaw());
+        sceneCleared(view);
       // The depth a buffer is cleared to tells its direction (0: inverted),
       // for upscalers that take a game's TAA inputs (d3d11.upscalerAuto).
       if ((ClearFlags & D3D11_CLEAR_DEPTH) && m_overrides.upscaler) {
@@ -4844,7 +4874,7 @@ namespace dxup {
       if (!pUnorderedAccessView) return;
       flushPendingBufferUpdates();
       writeForcedMsaaImage(static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView)->GetResourceRaw(), true);
-      sceneCleared(static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView)->GetResourceRaw());
+      sceneCleared(static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView));
       IBackendImageView* imageView = getBackendImageUAV(pUnorderedAccessView);
       if (imageView) {
         m_backendCtx->clearUnorderedAccessViewUint(imageView, Values);
@@ -4864,7 +4894,7 @@ namespace dxup {
       if (!pUnorderedAccessView) return;
       flushPendingBufferUpdates();
       writeForcedMsaaImage(static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView)->GetResourceRaw(), true);
-      sceneCleared(static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView)->GetResourceRaw());
+      sceneCleared(static_cast<D3D11UnorderedAccessView*>(pUnorderedAccessView));
       IBackendImageView* imageView = getBackendImageUAV(pUnorderedAccessView);
       if (imageView) {
         m_backendCtx->clearUnorderedAccessViewFloat(imageView, Values);
@@ -4891,6 +4921,7 @@ namespace dxup {
        || !(info.miscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS))
         return;
       flushPendingBufferUpdates();
+      sceneWhole(static_cast<D3D11ShaderResourceView*>(pShaderResourceView)->GetResourceRaw());
       IBackendImageView* backendSRV = getBackendImageSRV(pShaderResourceView);
       if (backendSRV) {
         m_backendCtx->generateMips(backendSRV);
@@ -4960,7 +4991,8 @@ namespace dxup {
       }
       // Textures with forced copies have a single subresource.
       writeForcedMsaaImage(pDstResource, true);
-      sceneWhole(pDstResource, true);
+      if (!DstSubresource)
+        sceneWhole(pDstResource, true);
       m_backendCtx->resolveSubresource(dstImg, DstSubresource, srcImg, SrcSubresource, Format);
     }
 
@@ -5645,7 +5677,8 @@ namespace dxup {
       ComPtr<ID3D11RenderTargetView> rtv;
       if (SUCCEEDED(pView->QueryInterface(__uuidof(ID3D11RenderTargetView), reinterpret_cast<void**>(rtv.GetAddressOf())))) {
         auto* view = static_cast<D3D11RenderTargetView*>(rtv.Get());
-        sceneWhole(view->GetResourceRaw(), NumRects == 0);
+        if (!view->mipSlice())
+          sceneWhole(view->GetResourceRaw(), NumRects == 0);
         if (IBackendImageView* shadow = clearedForcedMsaaShadow(view->GetResourceRaw(), view->GetShadowView(), NumRects == 0))
           m_backendCtx->clearView(shadow, true, Color, NumRects, rects.data());
         if (IBackendImageView* backendRTV = getBackendRTV(rtv.Get()))
@@ -5657,7 +5690,8 @@ namespace dxup {
       if (SUCCEEDED(pView->QueryInterface(__uuidof(ID3D11UnorderedAccessView), reinterpret_cast<void**>(uav.GetAddressOf())))) {
         flushPendingBufferUpdates();
         writeForcedMsaaImage(static_cast<D3D11UnorderedAccessView*>(uav.Get())->GetResourceRaw(), NumRects == 0);
-        sceneWhole(static_cast<D3D11UnorderedAccessView*>(uav.Get())->GetResourceRaw(), NumRects == 0);
+        if (!static_cast<D3D11UnorderedAccessView*>(uav.Get())->mipSlice())
+          sceneWhole(static_cast<D3D11UnorderedAccessView*>(uav.Get())->GetResourceRaw(), NumRects == 0);
         if (IBackendImageView* imageView = getBackendImageUAV(uav.Get()))
           m_backendCtx->clearView(imageView, false, Color, NumRects, rects.data());
         else if (IBackendBufferView* bufferView = getBackendBufferUAV(uav.Get()))
@@ -6001,6 +6035,7 @@ namespace dxup {
     // the viewports shifted by the jitter, and of which frame.
     std::unique_ptr<InjectTaa> m_injectTaa;
     bool     m_injectViewportJittered = false;
+    float    m_injectSceneOrigin[2] = {};     // where the scene's viewports begin in their first pixel, unshifted
     uint32_t m_injectTraceState = 0;   // 0 unchecked, 1 waiting, 2 armed, 3 off/done
     uint64_t m_injectTraceFrame = 0;
     uint64_t m_injectTraceCalls = 0;
@@ -6019,6 +6054,7 @@ namespace dxup {
     std::shared_ptr<std::atomic<bool>> m_gameTaaReady = std::make_shared<std::atomic<bool>>(false);
     float    m_injectScale = 1.0f;
     bool     m_injectViewportScaled = false;
+    UINT     m_sceneTarget[2] = { 1, 1 };      // the size of what is drawn into, scaled
     bool     m_injectSizesDiffer = false;
     // Deferred contexts: the list's draws for the upscaler (recordInjectDraw)
     // and the vertex shader constant slots taken for the camera.
@@ -7913,15 +7949,18 @@ namespace dxup {
 
     void applyRasterizerScissorState() {
       // (The scene scaled inside its targets: the scissors with it.)
-      const float k = m_injectViewportScaled ? m_injectScale : 1.0f;
-      auto scale = [k](LONG v) { return k == 1.0f ? int32_t(v) : int32_t(std::floor(float(v) * k + 0.5f)); };
+      const auto edge = [this](float place, int axis) {
+        return m_injectViewportScaled ? d3d12::dxbc::scaledEdge(place, m_sceneTarget[axis], m_injectScale) : place;
+      };
       if (rasterizerScissorEnabled() && m_state.rs.numScissorRects) {
         Rect backendRects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
         for (UINT i = 0; i < m_state.rs.numScissorRects; i++) {
-          backendRects[i].left = scale(m_state.rs.scissorRects[i].left);
-          backendRects[i].top = scale(m_state.rs.scissorRects[i].top);
-          backendRects[i].right = scale(m_state.rs.scissorRects[i].right);
-          backendRects[i].bottom = scale(m_state.rs.scissorRects[i].bottom);
+          const D3D11_RECT& rect = m_state.rs.scissorRects[i];
+          backendRects[i] = { int32_t(rect.left), int32_t(rect.top), int32_t(rect.right), int32_t(rect.bottom) };
+          if (m_injectViewportScaled) {
+            backendRects[i] = { int32_t(edge(float(rect.left), 0)), int32_t(edge(float(rect.top), 1)),
+                                int32_t(edge(float(rect.right), 0)), int32_t(edge(float(rect.bottom), 1)) };
+          }
         }
         sendScissorRects(m_state.rs.numScissorRects, backendRects);
       } else if (rasterizerScissorEnabled()) {
@@ -7932,10 +7971,10 @@ namespace dxup {
         Rect backendRects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE_MAX] = {};
         for (UINT i = 0; i < m_state.rs.numViewports; i++) {
           const auto& viewport = m_state.rs.viewports[i];
-          backendRects[i].left = static_cast<int32_t>(viewport.TopLeftX * k);
-          backendRects[i].top = static_cast<int32_t>(viewport.TopLeftY * k);
-          backendRects[i].right = static_cast<int32_t>(std::ceil((viewport.TopLeftX + viewport.Width) * k));
-          backendRects[i].bottom = static_cast<int32_t>(std::ceil((viewport.TopLeftY + viewport.Height) * k));
+          backendRects[i].left = static_cast<int32_t>(edge(viewport.TopLeftX, 0));
+          backendRects[i].top = static_cast<int32_t>(edge(viewport.TopLeftY, 1));
+          backendRects[i].right = static_cast<int32_t>(std::ceil(edge(viewport.TopLeftX + viewport.Width, 0)));
+          backendRects[i].bottom = static_cast<int32_t>(std::ceil(edge(viewport.TopLeftY + viewport.Height, 1)));
         }
         sendScissorRects(m_state.rs.numViewports, backendRects);
       }

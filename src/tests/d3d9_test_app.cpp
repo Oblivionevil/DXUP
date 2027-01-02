@@ -7510,13 +7510,21 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
     // The pre-transformed quad: 1.5 pixels a frame to the right, back every 40.
     auto movingLeft = [](uint32_t frame) { return 30.0f + 1.5f * float(frame % 40); };
+    // (48 frames more, cleared to red: what the scene leaves out at the
+    // picture's edges would show it.)
     bool dumped = false;
-    for (uint32_t frame = 0; frame < 900 && !dumped; frame++) {
+    uint32_t after = 0;
+    double edges[4] = {}, beside = 0.0;
+    IDirect3DSurface9* read = nullptr;
+    if (FAILED(device->CreateOffscreenPlainSurface(size, size, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &read, nullptr)))
+      return 31;
+    for (uint32_t frame = 0; frame < 900 && after < 48; frame++) {
+      after += dumped;
       float viewProj[16];
       viewProjAt(float(frame), viewProj);
       device->SetRenderTarget(0, sceneSurface);
       device->SetDepthStencilSurface(depth);
-      device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff334d80u, 1.0f, 0);
+      device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, dumped ? 0xffff0000u : 0xff334d80u, 1.0f, 0);
       device->BeginScene();
       device->SetRenderState(D3DRS_ZENABLE, TRUE);
       device->SetVertexShader(vs);
@@ -7569,7 +7577,34 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
         return 32;
       if ((frame & 15) == 0)
         dumped = GetFileAttributesW(dumpPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+      // The outermost columns and rows against the ones beside them, at every
+      // jitter. (A camera that turns brings no history there.)
+      if (after > 40) {
+        D3DLOCKED_RECT locked = {};
+        if (FAILED(device->GetRenderTargetData(sceneSurface, read)) || FAILED(read->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
+          return 41;
+        const auto difference = [&](UINT x0, UINT y0, UINT x1, UINT y1) {
+          const uint8_t* a = static_cast<const uint8_t*>(locked.pBits) + size_t(y0) * locked.Pitch + x0 * 4;
+          const uint8_t* b = static_cast<const uint8_t*>(locked.pBits) + size_t(y1) * locked.Pitch + x1 * 4;
+          return (std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2])) / 3.0 / (size / 2) / 8.0;
+        };
+        // (The floor fills the lower half; the first row is the sky's, but
+        // for pillars.)
+        for (UINT i = size / 2; i < size; i++) {
+          const UINT x = i - size / 4;
+          edges[0] += difference(0, i, 1, i);
+          edges[1] += difference(size - 1, i, size - 2, i);
+          edges[2] += difference(x, 0, x, 1);
+          edges[3] += difference(x, size - 1, x, size - 2);
+          beside += (difference(1, i, 2, i) + difference(size - 2, i, size - 3, i) + difference(x, size - 2, x, size - 3)) / 3.0;
+        }
+        read->UnlockRect();
+      }
     }
+    std::printf("upscaler edges: first column %.1f, last column %.1f, first row %.1f, last row %.1f from the next, others %.1f\n",
+      edges[0], edges[1], edges[2], edges[3], beside);
+    const bool edgesWhole = beside > 0.0 && (std::max)({ edges[0], edges[1], edges[2], edges[3] }) < 2.0 * beside + 1.5;
+    read->Release();
     worldBuffer->Release();
     weaponBuffer->Release();
     back->Release();
@@ -7687,7 +7722,9 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
       static_cast<unsigned long long>(dumpFrame), sceneError, sceneMotion, weaponError);
     if (sceneError > 0.1 || sceneMotion < 1.0)
       return 37;
-    return weaponError > 0.1 ? 38 : 0;
+    if (weaponError > 0.1)
+      return 38;
+    return edgesWhole ? 0 : 40;
   }
 
   // d3d11.upscalerInject on Direct3D 9: a turning camera over a floor with

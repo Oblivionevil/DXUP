@@ -13,7 +13,8 @@
 // draw with it bound, one that reads a scaled texture or goes on in one is
 // drawn scaled when all its targets have the screen's shape (half and
 // quarter sizes too; never a swap chain's buffer). Shadow maps, look-up
-// tables and interfaces drawn on their own stay as they are. What cannot
+// tables and interfaces drawn on their own stay as they are, and so do the
+// smaller mips of a texture (pyramids of depths, of brightness). What cannot
 // follow - a shader of a kind the rewriting does not know, a copy to the CPU,
 // a part of a copy - gets the texture brought to its whole size first.
 
@@ -135,7 +136,12 @@ namespace dxup {
   public:
     const ScaledShader& find(D3D11Device* device, const IBackendShader& original, const d3d12::dxbc::ScaledSpace& space) {
       std::vector<uint32_t> key = { uint32_t(original.getBytecodeHash()), uint32_t(original.getBytecodeHash() >> 32),
-        uint32_t(original.getBytecodeSize()), space.position ? 1u : 0u };
+        uint32_t(original.getBytecodeSize()), 0u, 0u };
+      // (Most targets have the same share of both sides, whatever their size.)
+      if (space.position) {
+        const float shares[2] = { d3d12::dxbc::scaledShare(space.targetWidth, space.scale), d3d12::dxbc::scaledShare(space.targetHeight, space.scale) };
+        std::memcpy(&key[3], shares, sizeof(shares));
+      }
       for (const auto& read : space.reads)
         key.insert(key.end(), { read.slot, read.width, read.height });
       key.push_back(~0u);

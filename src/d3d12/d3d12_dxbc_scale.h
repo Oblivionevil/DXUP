@@ -10,6 +10,11 @@
 // application's full size - pixel positions, texture coordinates, thread ids,
 // what it works out from them - and only where it meets a texture with such
 // contents the coordinate is brought down to the part that holds them.
+//
+// That part is whole pixels (scaledExtent), and a texture's share of a side is
+// what they are of it: for 135 rows at half the scale 67 of 135. So every edge
+// lies between pixels: what a card makes of a viewport that ends within one
+// (Windows' own rasterizer leaves it out) does not matter.
 namespace dxup::d3d12::dxbc {
 
   struct ScaledTexture {
@@ -19,16 +24,41 @@ namespace dxup::d3d12::dxbc {
 
   struct ScaledSpace {
     float scale = 1.0f;
-    // A pixel shader drawn scaled: SV_Position is brought up to the full size.
+    // A pixel shader drawn scaled: SV_Position is brought up to the full size,
+    // that of its targets.
     bool  position = false;
+    uint32_t targetWidth = 1, targetHeight = 1;
     std::vector<ScaledTexture> reads;    // shader resources
     std::vector<ScaledTexture> stores;   // typed unordered access views
   };
 
   // How many pixels of a scaled texture's side hold its contents.
   inline uint32_t scaledExtent(uint32_t size, float scale) {
-    const uint32_t scaled = uint32_t(std::floor(float(size) * scale + 0.5f));
-    return scaled ? scaled : 1u;
+    const float scaled = std::ceil(float(size) * scale - 0.5f);
+    return scaled > 1.0f ? uint32_t(scaled) : 1u;
+  }
+
+  // The same as a share of the side.
+  inline float scaledShare(uint32_t size, float scale) {
+    return float(scaledExtent(size, scale)) / float(size);
+  }
+
+  // Where an edge at `place` of the full size lies (viewports, scissors): one
+  // between pixels stays one, and neighbours go on meeting there.
+  inline float scaledEdge(float place, uint32_t size, float scale) {
+    const float scaled = place * scaledShare(size, scale);
+    return place == std::floor(place) ? std::ceil(scaled - 0.5f) : scaled;
+  }
+
+  // The constants of DXUP's passes that bring a texture's contents to the
+  // whole of it (up) or into the part: what a pixel's place is multiplied by,
+  // and the last texel to read.
+  inline void scaledPassConstants(uint32_t width, uint32_t height, float scale, bool up, uint32_t out[4]) {
+    const float factor[2] = { up ? scaledShare(width, scale) : 1.0f / scaledShare(width, scale),
+                              up ? scaledShare(height, scale) : 1.0f / scaledShare(height, scale) };
+    std::memcpy(out, factor, sizeof(factor));
+    out[2] = (up ? scaledExtent(width, scale) : width) - 1;
+    out[3] = (up ? scaledExtent(height, scale) : height) - 1;
   }
 
   namespace scale_detail {
@@ -196,7 +226,7 @@ namespace dxup::d3d12::dxbc {
           e.dst(kPosition, positionMask);
           rewritten.push_back(0x00101006u | (components << 4));
           rewritten.push_back(uint32_t(positionInput));
-          e.imm(1.0f / s, 1.0f / s, 1.0f, 1.0f);
+          e.imm(1.0f / scaledShare(space.targetWidth, s), 1.0f / scaledShare(space.targetHeight, s), 1.0f, 1.0f);
           e.end();
         }
       }
@@ -219,7 +249,7 @@ namespace dxup::d3d12::dxbc {
 
       // What of them is a texture with scaled contents, and its coordinate.
       const ScaledTexture* texture = nullptr;
-      uint32_t coordinate = ~0u, derivatives = ~0u;
+      uint32_t coordinate = ~0u, derivatives = ~0u, offsets = ~0u;
       bool integer = false, store = false;
       const auto resourceAt = [&](uint32_t operand, uint32_t type, const std::vector<ScaledTexture>& list) -> const ScaledTexture* {
         if (operand >= count || operandType(tokens[operands[operand]]) != type || ((tokens[operands[operand]] >> 20) & 3) != 1
@@ -241,6 +271,7 @@ namespace dxup::d3d12::dxbc {
         case 0x7f: case 0x80:                                    // gather4_po, gather4_po_c
           texture = resourceAt(3, kResource, space.reads);
           coordinate = 1;
+          offsets = 2;
           break;
         case 0x2d:                                               // ld
           texture = resourceAt(2, kResource, space.reads);
@@ -267,9 +298,22 @@ namespace dxup::d3d12::dxbc {
           break;
       }
 
+      // Offsets in the instruction (sample controls) are texels of the full
+      // size: they go into the coordinate.
+      uint32_t controls = 0;
+      float offset[2] = {};
+      for (uint32_t i = uint32_t(at) + 1; texture && i < operandAt; i++) {
+        if ((tokens[i] & 0x3f) == 1) {
+          controls = i;
+          offset[0] = float(int32_t(tokens[i] << 19) >> 28);
+          offset[1] = float(int32_t(tokens[i] << 15) >> 28);
+        }
+      }
+
       if (texture) {
         changed = true;
         const uint32_t width = scaledExtent(texture->width, s), height = scaledExtent(texture->height, s);
+        const float shareX = scaledShare(texture->width, s), shareY = scaledShare(texture->height, s);
         constexpr float kLast = 0.5f + 1.0f / 128.0f;
         const auto copyOf = [&](uint32_t operand) {
           return copyOperand(&tokens[operands[operand]], sizes[operand], positionInput, kPosition, rewritten) != 0;
@@ -277,12 +321,30 @@ namespace dxup::d3d12::dxbc {
         if (!integer) {
           // Up to just before the last texel's middle: filtering and gathering
           // take it and the one before it, none beyond.
-          e.begin(0x38);   // mul
+          e.begin(0x32);   // mad
           e.dst(kCoord, 0xf);
           if (!copyOf(coordinate))
             return false;
-          e.imm(s, s, 1.0f, 1.0f);
+          e.imm(shareX, shareY, 1.0f, 1.0f);
+          e.imm(offset[0] * shareX / float(texture->width), offset[1] * shareY / float(texture->height));
           e.end();
+          if (offsets != ~0u) {
+            e.begin(0x2b); // itof
+            e.dst(kWork, 0xf);
+            if (!copyOf(offsets))
+              return false;
+            e.end();
+            e.begin(0x32);
+            e.dst(kCoord, 0x3);
+            e.src(kWork, kXyxx);
+            e.imm(shareX / float(texture->width), shareY / float(texture->height));
+            e.src(kCoord, kXyxx);
+            e.end();
+            e.begin(0x36); // mov
+            e.dst(kWork, 0xf);
+            e.immInt(0, 0);
+            e.end();
+          }
           e.begin(0x33);   // min
           e.dst(kCoord, 0x3);
           e.src(kCoord, kXyxx);
@@ -293,7 +355,7 @@ namespace dxup::d3d12::dxbc {
             e.dst(i ? kMore : kWork, 0xf);
             if (!copyOf(derivatives + i))
               return false;
-            e.imm(s, s, 1.0f, 1.0f);
+            e.imm(shareX, shareY, 1.0f, 1.0f);
             e.end();
           }
         } else {
@@ -309,8 +371,8 @@ namespace dxup::d3d12::dxbc {
           e.begin(0x32);   // mad
           e.dst(kWork, 0x3);
           e.src(kWork, kXyxx);
-          e.imm(s, s);
-          e.imm(0.5f * s, 0.5f * s);
+          e.imm(shareX, shareY);
+          e.imm((0.5f + offset[0]) * shareX, (0.5f + offset[1]) * shareY);
           e.end();
           e.begin(0x41);   // round_ni
           e.dst(kWork, 0x3);
@@ -318,13 +380,19 @@ namespace dxup::d3d12::dxbc {
           e.end();
           if (store) {
             // Of the full size's pixels that come to the same one only the one
-            // it stands for (floor((x + 0.5) / scale)) writes; the others
-            // outside the texture, where writes are dropped.
+            // it stands for (floor((x + 0.5) / share)) writes; the others
+            // outside the texture, where writes are dropped, and so do those
+            // beyond the full size (they stand for no texel of the part).
+            e.begin(0x33);   // min
+            e.dst(kWork, 0x3);
+            e.src(kWork, kXyxx);
+            e.imm(float(width - 1), float(height - 1));
+            e.end();
             e.begin(0x32);
             e.dst(kWork, 0xc);
             e.src(kWork, kXxxy);
-            e.imm(0.0f, 0.0f, 1.0f / s, 1.0f / s);
-            e.imm(0.0f, 0.0f, 0.5f / s, 0.5f / s);
+            e.imm(0.0f, 0.0f, 1.0f / shareX, 1.0f / shareY);
+            e.imm(0.0f, 0.0f, 0.5f / shareX, 0.5f / shareY);
             e.end();
             e.begin(0x41);
             e.dst(kWork, 0xc);
@@ -368,9 +436,13 @@ namespace dxup::d3d12::dxbc {
 
       const size_t start = rewritten.size();
       rewritten.insert(rewritten.end(), tokens.begin() + at, tokens.begin() + operandAt);
+      if (controls)
+        rewritten[start + (controls - at)] &= ~(0xffu << 9);
       for (uint32_t i = 0; i < count; i++) {
         if (texture && i == coordinate)
           e.src(kCoord, kXyzw);
+        else if (texture && i == offsets)
+          e.src(kWork, kXyzw);
         else if (texture && derivatives != ~0u && (i == derivatives || i == derivatives + 1))
           e.src(i == derivatives ? kWork : kMore, kXyzw);
         else if (!copyOperand(&tokens[operands[i]], sizes[i], positionInput, kPosition, rewritten))

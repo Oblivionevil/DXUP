@@ -59,15 +59,16 @@ namespace dxup::d3d12 {
     // second pass; MIT license) as in d3d12_rcas_shader.h.
     const char* const kSharpenShader = kRcasShader;
 
-    // rescaleContents: the texel nearest to the pixel's place times factor.
+    // rescaleContents: the texel nearest to the pixel's place times factor,
+    // none beyond the last that holds contents.
     const char kRescaleShader[] =
       "Texture2D<float4> src : register(t0);\n"
-      "cbuffer Constants : register(b0) { float factor; };\n"
-      "float4 main(float4 pos : SV_Position) : SV_Target { return src.Load(int3(int2(floor(pos.xy * factor)), 0)); }\n";
+      "cbuffer Constants : register(b0) { float2 factor; int2 last; };\n"
+      "float4 main(float4 pos : SV_Position) : SV_Target { return src.Load(int3(min(int2(floor(pos.xy * factor)), last), 0)); }\n";
     const char kRescaleIntegerShader[] =
       "Texture2D<uint4> src : register(t0);\n"
-      "cbuffer Constants : register(b0) { float factor; };\n"
-      "uint4 main(float4 pos : SV_Position) : SV_Target { return src.Load(int3(int2(floor(pos.xy * factor)), 0)); }\n";
+      "cbuffer Constants : register(b0) { float2 factor; int2 last; };\n"
+      "uint4 main(float4 pos : SV_Position) : SV_Target { return src.Load(int3(min(int2(floor(pos.xy * factor)), last), 0)); }\n";
 
     DXGI_FORMAT unormOf(DXGI_FORMAT format) {
       switch (format) {

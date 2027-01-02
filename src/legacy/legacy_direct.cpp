@@ -2109,6 +2109,7 @@ namespace dxup::legacy {
       std::unique_ptr<InjectTaa> m_injectTaa;
       bool                 m_injectViewportJittered = false;
       uint64_t             m_injectJitterFrame = 0;
+      float                m_injectSceneOrigin[2] = {};   // see d3d12::UpscaleRequest::sceneOrigin
       bool                 m_injectCapture = false;        // the backend records scene draws
       bool                 m_injectCaptureUsed = false;
       uint64_t             m_injectCaptureFrame = 0;
@@ -2976,8 +2977,11 @@ namespace dxup::legacy {
       if (!m_viewportCount)
         return;
       float jitter[2] = {};
-      if (on)
+      if (on) {
         m_injectTaa->jitter(jitter);
+        m_injectSceneOrigin[0] = m_viewports[0].TopLeftX - std::floor(m_viewports[0].TopLeftX);
+        m_injectSceneOrigin[1] = m_viewports[0].TopLeftY - std::floor(m_viewports[0].TopLeftY);
+      }
       Viewport viewports[kViewports];
       for (UINT i = 0; i < m_viewportCount; i++) {
         const D3D11_VIEWPORT& viewport = m_viewports[i];
@@ -3050,6 +3054,7 @@ namespace dxup::legacy {
       request.velocityMode = 2;
       request.directJitter = true;
       m_injectTaa->jitter(request.jitterValue);
+      std::memcpy(request.sceneOrigin, m_injectSceneOrigin, sizeof(request.sceneOrigin));
       request.directClip = true;
       request.jitterScale[0] = overrides.upscalerJitterScale[0];
       request.jitterScale[1] = overrides.upscalerJitterScale[1];

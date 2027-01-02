@@ -9271,10 +9271,10 @@ namespace dxup::d3d12 {
         "  }\n"
         "  return count > 0.0f ? sum / max(count, 1.0f) : src.Load(int2(pos.xy), 0);\n"
         "}\n",
-        // ScaleDepth: the top left part (scale of each side) to the whole.
+        // ScaleDepth: as rescaleContents' shaders (d3d12_backend_scale.cpp).
         "Texture2D<float> src : register(t0);\n"
-        "cbuffer Scale : register(b0) { float scale; };\n"
-        "float main(float4 pos : SV_Position) : SV_Depth { return src.Load(int3(int2(pos.xy * scale), 0)); }\n",
+        "cbuffer Scale : register(b0) { float2 factor; int2 last; };\n"
+        "float main(float4 pos : SV_Position) : SV_Depth { return src.Load(int3(min(int2(pos.xy * factor), last), 0)); }\n",
       };
       static const char* const kSampleCounts[] = { "1", "2", "4", "8", "16" };
       const D3D_SHADER_MACRO macros[] = { { "SAMPLES", kSampleCounts[sampleIndex] }, { nullptr, nullptr } };
@@ -9327,7 +9327,7 @@ namespace dxup::d3d12 {
   }
 
   void D3D12BackendContext::runMsaaPass(MsaaPass pass, D3D12BackendImage* dst, D3D12BackendImage* src,
-                                        DXGI_FORMAT format, DXGI_FORMAT readFormat, float constant) {
+                                        DXGI_FORMAT format, DXGI_FORMAT readFormat, const uint32_t* constants) {
 #ifdef _WIN32
     if (!dst || !src || m_deviceRemoved)
       return;
@@ -9399,8 +9399,8 @@ namespace dxup::d3d12 {
     ID3D12DescriptorHeap* heaps[] = { m_shaderVisibleCbvSrvUavHeap.Get(), m_shaderVisibleSamplerHeap.Get() };
     m_cmdList->SetDescriptorHeaps(2, heaps);
     m_cmdList->SetGraphicsRootDescriptorTable(0, gpuSrv);
-    if (pass == MsaaPass::ScaleDepth)
-      m_cmdList->SetGraphicsRoot32BitConstants(1, 1, &constant, 0);
+    if (constants)
+      m_cmdList->SetGraphicsRoot32BitConstants(1, 4, constants, 0);
     m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VIEWPORT viewport = {};
     viewport.Width = static_cast<float>(dstDesc.width);
@@ -9418,7 +9418,7 @@ namespace dxup::d3d12 {
     restoreAfterInternalPass();
     m_copyOpsSinceFlush++;
 #else
-    (void)pass; (void)dst; (void)src; (void)format; (void)readFormat; (void)constant;
+    (void)pass; (void)dst; (void)src; (void)format; (void)readFormat; (void)constants;
 #endif
   }
 
