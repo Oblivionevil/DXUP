@@ -13335,7 +13335,8 @@ void main(PSIn i, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1) { o0 =
           if (marker == 0.0f)
             continue;
           const int id = int(marker + 0.5f) - 1;
-          if (id < 0 || id > 3 || found[id] || color[x * 4 + 1] != 0.25f || color[x * 4 + 3] != 0.75f) {
+          // (Interpolated by 1/w: NVIDIA and WARP give the last bit more or less.)
+          if (id < 0 || id > 3 || found[id] || std::fabs(color[x * 4 + 1] - 0.25f) > 1e-6f || std::fabs(color[x * 4 + 3] - 0.75f) > 1e-6f) {
             std::snprintf(text, sizeof(text), "pixel %u,%u: unexpected colour %.3f %.3f %.3f %.3f", x, y,
               double(marker), double(color[x * 4 + 1]), double(color[x * 4 + 2]), double(color[x * 4 + 3]));
             break;
