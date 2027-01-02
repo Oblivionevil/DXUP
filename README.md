@@ -223,7 +223,8 @@ game does not notice. DXUP draws the scene into the top left part of the
 game's own render targets - it starts from the scene's depth buffer and
 spreads to what is made of it - and rewrites the shaders that read or write
 such textures, by pixel, filtered or in compute shaders, so that they find the
-contents there. Shadow maps, look-up tables and the interface keep their size.
+contents there. Shadow maps, look-up tables, small effect textures (bloom) and
+the interface keep their size.
 What DXUP cannot rewrite gets the texture scaled to its whole size first.
 Games that draw their scene through command lists or with MSAA stay at their
 size. In DXUP's in-game menu the render resolution changes at once.

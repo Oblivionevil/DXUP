@@ -33,6 +33,7 @@
 #include "../d3d12/d3d12_auto_limiter.h"
 
 #include <functional>
+#include <random>
 #include <string>
 #include <thread>
 #include <set>
@@ -142,8 +143,8 @@ namespace {
 
   // Whether DXUP's d3d11.dll (next to the executable) is loaded.
   bool runsOnDxup();
-  // The picture of testUpscalerScaledScene.
-  constexpr UINT kScaledSceneWidth = 384, kScaledSceneHeight = 216, kScaledScenePictures = 32;
+  // The picture of testUpscalerScaledScene: half of it has odd sides.
+  constexpr UINT kScaledSceneWidth = 386, kScaledSceneHeight = 218, kScaledScenePictures = 32;
 
   std::string formatHResult(HRESULT hr) {
     char* message = nullptr;
@@ -583,6 +584,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         {"headless", &Dx11TestApp::testHeadless},
         {"upscaler_image_quality", &Dx11TestApp::testUpscalerImageQuality},
         {"upscaler_scaled_scene", &Dx11TestApp::testUpscalerScaledScene},
+        {"upscaler_scaled_chains", &Dx11TestApp::testUpscalerScaledChains},
         {"frame_generation", &Dx11TestApp::testFrameGeneration},
         {"frame_generation_dlss", &Dx11TestApp::testFrameGenerationDlss},
         {"upscaler_quality", &Dx11TestApp::testUpscalerQuality},
@@ -13844,6 +13846,25 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
             error = text;
             return false;
           }
+        }
+      }
+      return true;
+    }
+
+    // The same with eight random passes more in the frame (DXUP_SCENE_SEED, see
+    // runScaledSceneChild): three chains of them here, any other by hand.
+    bool testUpscalerScaledChains(std::string& error) {
+      for (int seed = 1; seed <= 3; seed++) {
+        // (The C runtime's copy too: testUpscalerScaledScene reads it there.)
+        _putenv_s("DXUP_SCENE_SEED", std::to_string(seed).c_str());
+        _putenv_s("DXUP_SCALED_QUALITY", seed == 2 ? "quality" : "performance");
+        const bool passed = testUpscalerScaledScene(error);
+        _putenv_s("DXUP_SCENE_SEED", "");
+        _putenv_s("DXUP_SCALED_QUALITY", "");
+        if (!passed) {
+          if (error.compare(0, 4, "SKIP") != 0)
+            error = "seed " + std::to_string(seed) + ": " + error;
+          return false;
         }
       }
       return true;
@@ -31250,11 +31271,15 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
   // what lies behind its surroundings, its top sets the exposure), ambient
   // occlusion at half the size in a compute shader,
   // lighting, a transparent plate that tests the depth itself, a glow made at
-  // an eighth of the size (an odd number of rows), TAA, fog and tone mapping,
+  // half the size (an odd number of rows), TAA, fog and tone mapping,
   // an interface. Modes: "reference" (the average of 64 subpixel
   // places without TAA), "native" (its own TAA), "half" (all of it at half the
   // size, brought up by nearest texels), "scaled" (until DXUP reports a smaller
-  // scene than output, and 200 frames more). Returns 0 or the failed check.
+  // scene than output, and 200 frames more). With DXUP_SCENE_SEED a chain of
+  // eight more passes before the TAA, drawn at random: sizes, mips, pixel and
+  // compute shaders, tiles, copies, ways to read; every target holds a glare
+  // before, which shows where a pass leaves something out or reads beyond.
+  // Returns 0 or the failed check.
   int runScaledSceneChild(const char* mode, const char* path) {
     const bool reference = std::strcmp(mode, "reference") == 0, half = std::strcmp(mode, "half") == 0, scaled = std::strcmp(mode, "scaled") == 0;
     const UINT width = kScaledSceneWidth / (half ? 2 : 1), height = kScaledSceneHeight / (half ? 2 : 1);
@@ -31421,6 +31446,43 @@ Texture2D<float4> source : register(t0);
 SamplerState linearClamp : register(s0);
 float4 main(Screen i) : SV_Target { return float4(source.SampleLevel(linearClamp, i.uv, 0).rgb, 0.15f); }
 )";
+    static const char* kChain = R"(
+Texture2D<float4> source : register(t0);
+SamplerState linearClamp : register(s0);
+SamplerState linearBorder : register(s2);
+cbuffer Chain : register(b1) { float2 sourceSize; float2 targetSize; int way; int mip; int2 reserved; };
+// Each way comes near the source itself.
+float4 chain(float2 position, bool derivatives) {
+  const float2 uv = position / targetSize;
+  const int2 texel = int2(uv * sourceSize);
+  const int2 last = int2(sourceSize) - 1;
+  if (way == 1)
+    return 0.5f * (source.SampleLevel(linearClamp, uv, mip, int2(2, -1)) + source.SampleLevel(linearClamp, uv, mip, int2(-2, 1)));
+  if (way == 2)
+    return source.Load(int3(texel, mip));
+  if (way == 3)
+    return 0.5f * (source.Load(int3(min(texel, last - 1), mip), int2(1, 1)) + source.Load(int3(max(texel, 1), mip), int2(-1, -1)));
+  if (way == 4)
+    return float4(dot(source.GatherRed(linearClamp, uv), 0.25f), dot(source.GatherGreen(linearClamp, uv), 0.25f), dot(source.GatherBlue(linearClamp, uv), 0.25f), 1.0f);
+  if (way == 5) {
+    float4 sum = 0.0f;
+    for (int k = -3; k <= 3; k++)
+      sum += source.SampleLevel(linearClamp, uv + float2(k, -k) * 1.5f / targetSize, mip);
+    return sum / 7.0f;
+  }
+  if (way == 6)
+    return source.SampleLevel(linearBorder, uv, mip);
+  return source.SampleLevel(linearClamp, uv, mip);
+}
+float4 chain_ps(Screen i) : SV_Target {
+  if (way == 7)
+    return source.Sample(linearClamp, i.position.xy / targetSize);
+  return chain(i.position.xy, true);
+}
+RWTexture2D<float4> chained : register(u0);
+[numthreads(8, 8, 1)]
+void chain_cs(uint3 id : SV_DispatchThreadID) { chained[id.xy] = chain(float2(id.xy) + 0.5f, false); }
+)";
     static const char* kTaa = R"(
 Texture2D<float4> color : register(t0);
 Texture2D<float> depth : register(t1);
@@ -31462,7 +31524,8 @@ float4 main(Screen i) : SV_Target {
     ComPtr<ID3DBlob> blob;
     ComPtr<ID3D11VertexShader> screenVs, plateVs;
     ComPtr<ID3D11PixelShader> gbufferPs, pyramidBasePs, pyramidPs, lightPs, glassPs, glowPs, glowOnPs, postPs, interfacePs;
-    ComPtr<ID3D11ComputeShader> occlusionCs, taaCs;
+    ComPtr<ID3D11ComputeShader> occlusionCs, taaCs, chainCs;
+    ComPtr<ID3D11PixelShader> chainPs;
     const auto vertexShader = [&](const char* entry, ComPtr<ID3D11VertexShader>& vs) {
       return compile("", entry, "vs_5_0", blob) && SUCCEEDED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, vs.ReleaseAndGetAddressOf()));
     };
@@ -31476,7 +31539,11 @@ float4 main(Screen i) : SV_Target {
      || !pixelShader(kPyramidBase, pyramidBasePs) || !pixelShader(kPyramid, pyramidPs)
      || !pixelShader(kGlass, glassPs) || !pixelShader(kGlow, glowPs) || !pixelShader(kGlowOn, glowOnPs)
      || !pixelShader(kPost, postPs) || !pixelShader(kInterface, interfacePs)
-     || !computeShader(kOcclusion, occlusionCs) || !computeShader(kTaa, taaCs))
+     || !computeShader(kOcclusion, occlusionCs) || !computeShader(kTaa, taaCs)
+     || !compile(kChain, "chain_ps", "ps_5_0", blob)
+     || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, chainPs.GetAddressOf()))
+     || !compile(kChain, "chain_cs", "cs_5_0", blob)
+     || FAILED(device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, chainCs.GetAddressOf())))
       return 4;
 
     struct Surface {
@@ -31510,9 +31577,9 @@ float4 main(Screen i) : SV_Target {
      || !surface(velocity, width, height, DXGI_FORMAT_R16G16_UNORM, D3D11_BIND_RENDER_TARGET)
      || !surface(occlusion, width / 2, height / 2, DXGI_FORMAT_R8_UNORM, D3D11_BIND_UNORDERED_ACCESS)
      || !surface(lit, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET)
-     || !surface(glow[0], width / 8, height / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET)
-     || !surface(glow[1], width / 8, height / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET)
-     || !surface(glow[2], width / 8, height / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, 0)
+     || !surface(glow[0], width / 2, height / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET)
+     || !surface(glow[1], width / 2, height / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET)
+     || !surface(glow[2], width / 2, height / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 0)
      || !surface(history[0], width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS)
      || !surface(history[1], width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS)
      || !surface(final, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET)
@@ -31547,11 +31614,15 @@ float4 main(Screen i) : SV_Target {
     samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
     samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
-    ID3D11SamplerState* samplers[2] = {};
-    ComPtr<ID3D11SamplerState> linearClamp, pointClamp;
+    ID3D11SamplerState* samplers[3] = {};
+    ComPtr<ID3D11SamplerState> linearClamp, pointClamp, linearBorder;
     device->CreateSamplerState(&samplerDesc, linearClamp.GetAddressOf());
     samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     device->CreateSamplerState(&samplerDesc, pointClamp.GetAddressOf());
+    samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    samplerDesc.AddressU = samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_BORDER;
+    device->CreateSamplerState(&samplerDesc, linearBorder.GetAddressOf());
+    samplers[2] = linearBorder.Get();
     samplers[0] = linearClamp.Get();
     samplers[1] = pointClamp.Get();
     D3D11_BLEND_DESC blendDesc = {};
@@ -31587,6 +31658,59 @@ float4 main(Screen i) : SV_Target {
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, view.GetAddressOf())) || FAILED(device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf()))
      || FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()))))
       return 6;
+    // The chain of this seed.
+    struct ChainPass {
+      Surface target;
+      UINT    width = 0, height = 0, mips = 1;
+      int     source = -1;            // -1: the lit scene, else the pass before with that number
+      int     way = 0, mip = 0, kind = 0;   // kind: 0 a draw, 1 four scissored ones, 2 four viewports, 3 a dispatch, 4 a copy, 5 a copied box
+      bool    makesMips = false;
+    };
+    std::vector<ChainPass> chain;
+    ComPtr<ID3D11Buffer> chainCb;
+    if (const char* seed = std::getenv("DXUP_SCENE_SEED"); seed && std::atoi(seed) > 0) {
+      std::mt19937 random(uint32_t(std::atoi(seed)));
+      const auto pick = [&](uint32_t count) { return uint32_t(random() % count); };
+      for (int i = 0; i < 8; i++) {
+        ChainPass pass;
+        pass.source = int(pick(uint32_t(i) + 1)) - 1;
+        if (pick(3))
+          pass.source = i - 1;        // mostly a chain
+        ChainPass* from = pass.source < 0 ? nullptr : &chain[size_t(pass.source)];
+        const UINT share = 1u << pick(4);
+        const bool up = pick(2) != 0;
+        pass.width = (width + (up ? share - 1 : 0)) / share;
+        pass.height = (height + (up ? share - 1 : 0)) / share;
+        pass.kind = int(pick(6));
+        pass.way = int(pick(8));
+        if (pass.kind >= 4) {
+          pass.width = from ? from->width : width;
+          pass.height = from ? from->height : height;
+        }
+        pass.mips = pick(4) == 0 && pass.kind != 3 && pass.kind != 4 ? 0u : 1u;
+        pass.makesMips = pass.mips == 0;
+        if (from && from->makesMips && pass.kind < 4)
+          pass.mip = int(pick(3));
+        if (pass.kind == 3 && pass.way == 7)
+          pass.way = 0;
+        if (pass.kind == 4 && from && from->mips == 0)
+          pass.kind = 5;
+        const D3D11_TEXTURE2D_DESC desc = { pass.width, pass.height, pass.mips, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT,
+          UINT(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | (pass.mips == 1 ? D3D11_BIND_UNORDERED_ACCESS : 0)), 0,
+          UINT(pass.makesMips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0) };
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, pass.target.texture.GetAddressOf()))
+         || FAILED(device->CreateShaderResourceView(pass.target.texture.Get(), nullptr, pass.target.srv.GetAddressOf()))
+         || FAILED(device->CreateRenderTargetView(pass.target.texture.Get(), nullptr, pass.target.rtv.GetAddressOf()))
+         || (pass.mips == 1 && FAILED(device->CreateUnorderedAccessView(pass.target.texture.Get(), nullptr, pass.target.uav.GetAddressOf()))))
+          return 5;
+        if (std::strcmp(mode, "scaled") == 0)
+          std::printf("chain %d: %ux%u%s from %d mip %d, kind %d way %d\n", i, pass.width, pass.height, pass.makesMips ? " with mips" : "", pass.source, pass.mip, pass.kind, pass.way);
+        chain.push_back(std::move(pass));
+      }
+      const D3D11_BUFFER_DESC chainDesc = { 32, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+      if (FAILED(device->CreateBuffer(&chainDesc, nullptr, chainCb.GetAddressOf())))
+        return 6;
+    }
     const auto halton = [](uint32_t index, uint32_t base) {
       float f = 1.0f, r = 0.0f;
       for (; index; index /= base) {
@@ -31616,8 +31740,8 @@ float4 main(Screen i) : SV_Target {
       context->VSSetConstantBuffers(0, 1, cbs);
       context->PSSetConstantBuffers(0, 1, cbs);
       context->CSSetConstantBuffers(0, 2, cbs);
-      context->PSSetSamplers(0, 2, samplers);
-      context->CSSetSamplers(0, 2, samplers);
+      context->PSSetSamplers(0, 3, samplers);
+      context->CSSetSamplers(0, 3, samplers);
       // The G-buffer.
       context->ClearRenderTargetView(albedo.rtv.Get(), zero);
       context->ClearRenderTargetView(normal.rtv.Get(), zero);
@@ -31663,7 +31787,7 @@ float4 main(Screen i) : SV_Target {
       context->ClearRenderTargetView(lit.rtv.Get(), glare);
       context->RSSetState(tiled.Get());
       for (UINT tile = 0; tile < 4; tile++) {
-        const LONG x[3] = { 0, LONG(width / 2 + 1), LONG(width) }, y[3] = { 0, LONG(height / 2 - 1), LONG(height) };
+        const LONG x[3] = { 0, LONG(width / 2 | 1), LONG(width) }, y[3] = { 0, LONG(height / 2 | 1), LONG(height) };
         const D3D11_RECT rect = { x[tile & 1], y[tile >> 1], x[(tile & 1) + 1], y[(tile >> 1) + 1] };
         const D3D11_VIEWPORT place = { float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top), 0.0f, 1.0f };
         context->RSSetViewports(1, &place);
@@ -31683,7 +31807,7 @@ float4 main(Screen i) : SV_Target {
       context->PSSetShaderResources(0, 4, none);
       context->OMSetRenderTargets(0, nullptr, nullptr);
       // The glow: made small, spread up and down, laid over the picture.
-      const D3D11_VIEWPORT glowSize = { 0.0f, 0.0f, float(width / 8), float(height / 8), 0.0f, 1.0f };
+      const D3D11_VIEWPORT glowSize = { 0.0f, 0.0f, float(width / 2), float(height / 2), 0.0f, 1.0f };
       context->RSSetViewports(1, &glowSize);
       context->VSSetShader(screenVs.Get(), nullptr, 0);
       context->PSSetShader(glowPs.Get(), nullptr, 0);
@@ -31696,7 +31820,7 @@ float4 main(Screen i) : SV_Target {
         context->Draw(3, 0);
       }
       // (Copied as a part of a texture: DXUP hands out all of it.)
-      const D3D11_BOX box = { 0, 0, 0, width / 8, height / 8, 1 };
+      const D3D11_BOX box = { 0, 0, 0, width / 2, height / 2, 1 };
       context->OMSetRenderTargets(0, nullptr, nullptr);
       context->CopySubresourceRegion(glow[2].texture.Get(), 0, 0, 0, 0, glow[1].texture.Get(), 0, &box);
       context->RSSetViewports(1, &viewport);
@@ -31709,6 +31833,75 @@ float4 main(Screen i) : SV_Target {
       context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
       context->PSSetShaderResources(0, 4, none);
       context->OMSetRenderTargets(0, nullptr, nullptr);
+      // The random passes.
+      for (ChainPass& pass : chain) {
+        ChainPass* from = pass.source < 0 ? nullptr : &chain[size_t(pass.source)];
+        Surface& source = from ? from->target : lit;
+        const UINT sourceWidth = from ? from->width : width, sourceHeight = from ? from->height : height;
+        ID3D11ShaderResourceView* noSrv = nullptr;
+        context->PSSetShaderResources(0, 1, &noSrv);
+        context->CSSetShaderResources(0, 1, &noSrv);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        context->ClearRenderTargetView(pass.target.rtv.Get(), glare);
+        struct { float sourceSize[2], targetSize[2]; int32_t way, mip, reserved[2]; } constants = {
+          { float((std::max)(sourceWidth >> pass.mip, 1u)), float((std::max)(sourceHeight >> pass.mip, 1u)) },
+          { float(pass.width), float(pass.height) }, pass.way, pass.mip, {} };
+        context->Map(chainCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        std::memcpy(mapped.pData, &constants, sizeof(constants));
+        context->Unmap(chainCb.Get(), 0);
+        if (pass.kind == 4) {
+          context->CopyResource(pass.target.texture.Get(), source.texture.Get());
+        } else if (pass.kind == 5) {
+          const D3D11_BOX all = { 0, 0, 0, pass.width, pass.height, 1 };
+          context->CopySubresourceRegion(pass.target.texture.Get(), 0, 0, 0, 0, source.texture.Get(), 0, &all);
+        } else if (pass.kind == 3) {
+          context->CSSetShader(chainCs.Get(), nullptr, 0);
+          context->CSSetConstantBuffers(1, 1, chainCb.GetAddressOf());
+          context->CSSetShaderResources(0, 1, source.srv.GetAddressOf());
+          context->CSSetUnorderedAccessViews(0, 1, pass.target.uav.GetAddressOf(), nullptr);
+          context->Dispatch((pass.width + 7) / 8, (pass.height + 7) / 8, 1);
+          context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+          context->CSSetConstantBuffers(1, 1, view.GetAddressOf());
+        } else {
+          context->VSSetShader(screenVs.Get(), nullptr, 0);
+          context->PSSetShader(chainPs.Get(), nullptr, 0);
+          context->PSSetConstantBuffers(1, 1, chainCb.GetAddressOf());
+          context->OMSetRenderTargets(1, pass.target.rtv.GetAddressOf(), nullptr);
+          context->PSSetShaderResources(0, 1, source.srv.GetAddressOf());
+          if (pass.kind)
+            context->RSSetState(tiled.Get());
+          const LONG x[3] = { 0, LONG(pass.width / 3 + 1), LONG(pass.width) }, y[3] = { 0, LONG(pass.height / 3), LONG(pass.height) };
+          for (UINT tile = 0; tile < (pass.kind ? 4u : 1u); tile++) {
+            const D3D11_RECT rect = { x[tile & 1], y[tile >> 1], x[(tile & 1) + 1], y[(tile >> 1) + 1] };
+            const D3D11_VIEWPORT whole = { 0.0f, 0.0f, float(pass.width), float(pass.height), 0.0f, 1.0f };
+            const D3D11_VIEWPORT place = { float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top), 0.0f, 1.0f };
+            context->RSSetViewports(1, pass.kind == 2 ? &place : &whole);
+            context->RSSetScissorRects(1, &rect);
+            context->Draw(3, 0);
+          }
+          context->RSSetState(raster.Get());
+          context->PSSetConstantBuffers(1, 1, view.GetAddressOf());
+          context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        if (pass.makesMips)
+          context->GenerateMips(pass.target.srv.Get());
+      }
+      if (!chain.empty()) {
+        // (Each of them over the picture.)
+        context->RSSetViewports(1, &viewport);
+        context->OMSetBlendState(blend.Get(), nullptr, 0xffffffffu);
+        context->VSSetShader(screenVs.Get(), nullptr, 0);
+        context->PSSetShader(glowOnPs.Get(), nullptr, 0);
+        context->PSSetShaderResources(0, 1, none);
+        context->OMSetRenderTargets(1, lit.rtv.GetAddressOf(), nullptr);
+        for (ChainPass& pass : chain) {
+          context->PSSetShaderResources(0, 1, pass.target.srv.GetAddressOf());
+          context->Draw(3, 0);
+        }
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
+        context->PSSetShaderResources(0, 4, none);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+      }
       // TAA.
       const int write = int(frame & 1), read = write ^ 1;
       if (!reference) {

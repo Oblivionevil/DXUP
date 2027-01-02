@@ -11,10 +11,10 @@
 // Every texture knows whether its contents fill it or that part only
 // (SceneContents). What has such contents spreads from the scene's depth: a
 // draw with it bound, one that reads a scaled texture or goes on in one is
-// drawn scaled when all its targets have the screen's shape (half and
-// quarter sizes too; never a swap chain's buffer). Shadow maps, look-up
-// tables and interfaces drawn on their own stay as they are, and so do the
-// smaller mips of a texture (pyramids of depths, of brightness). What cannot
+// drawn scaled when all its targets have the screen's shape (half its size
+// too; never a swap chain's buffer). Shadow maps, look-up tables, smaller
+// effect textures and interfaces drawn on their own stay as they are, and so
+// do the smaller mips of a texture (pyramids of depths, of brightness). What cannot
 // follow - a shader of a kind the rewriting does not know, a copy to the CPU,
 // a part of a copy - gets the texture brought to its whole size first.
 
@@ -46,11 +46,12 @@ namespace dxup {
     }
     ID3D11Resource* depth() const { return m_depth; }
 
-    // A texture of the scene's shape: its size or a part of it, whose rounded
-    // sides may be a pixel off.
+    // A texture of the scene's shape: its size or half of it, whose rounded
+    // sides may be a pixel off. Smaller ones (bloom, exposure, depth of field)
+    // cost little and stay whole: drawn smaller still they would blur.
     bool fits(const D3D11_TEXTURE2D_DESC& desc) const {
       if (!m_width || desc.SampleDesc.Count > 1 || desc.ArraySize > 1 || desc.Width > m_width || desc.Height > m_height
-       || desc.Width < 16 || desc.Height < 16)
+       || desc.Width < 16 || desc.Height < 16 || desc.Width * 3 < m_width)
         return false;
       const uint64_t a = uint64_t(desc.Width) * m_height, b = uint64_t(desc.Height) * m_width;
       return (a > b ? a - b : b - a) <= uint64_t(2) * (std::max)(m_width, m_height);
