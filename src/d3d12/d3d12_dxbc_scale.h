@@ -28,6 +28,9 @@ namespace dxup::d3d12::dxbc {
     // that of its targets.
     bool  position = false;
     uint32_t targetWidth = 1, targetHeight = 1;
+    // The sampler slots that read a border color beyond a texture's width and
+    // height.
+    uint32_t borderSamplers[2] = {};
     std::vector<ScaledTexture> reads;    // shader resources
     std::vector<ScaledTexture> stores;   // typed unordered access views
   };
@@ -65,7 +68,7 @@ namespace dxup::d3d12::dxbc {
 
   namespace scale_detail {
 
-    constexpr uint32_t kTemp = 0u, kInput = 1u, kResource = 7u, kUav = 30u;
+    constexpr uint32_t kTemp = 0u, kInput = 1u, kSampler = 6u, kResource = 7u, kUav = 30u;
 
     inline uint32_t operandType(uint32_t token) { return (token >> 12) & 0xff; }
 
@@ -179,9 +182,9 @@ namespace dxup::d3d12::dxbc {
       }
       at += length;
     }
-    if (tempDeclarations > 1 || tempCount + 4 > 4096)
+    if (tempDeclarations > 1 || tempCount + 5 > 4096)
       return false;
-    const uint32_t kCoord = tempCount, kWork = tempCount + 1, kMore = tempCount + 2, kPosition = tempCount + 3;
+    const uint32_t kCoord = tempCount, kWork = tempCount + 1, kMore = tempCount + 2, kPosition = tempCount + 3, kBeyond = tempCount + 4;
     const auto find = [](const std::vector<ScaledTexture>& list, uint32_t slot) -> const ScaledTexture* {
       for (const ScaledTexture& texture : list) {
         if (texture.slot == slot)
@@ -199,7 +202,7 @@ namespace dxup::d3d12::dxbc {
       const uint32_t opcode = tokens[at] & 0x7ff, length = instructionLength(tokens, at);
       if (opcode == 0x68) {
         rewritten.push_back(tokens[at]);
-        rewritten.push_back(tempCount + 4);
+        rewritten.push_back(tempCount + 5);
         tempsDeclared = true;
         at += length;
         continue;
@@ -211,7 +214,7 @@ namespace dxup::d3d12::dxbc {
       }
       if (!tempsDeclared) {
         rewritten.push_back(0x68u | (2u << 24));
-        rewritten.push_back(tempCount + 4);
+        rewritten.push_back(tempCount + 5);
         tempsDeclared = true;
       }
       if (!started) {
@@ -251,7 +254,7 @@ namespace dxup::d3d12::dxbc {
 
       // What of them is a texture with scaled contents, and its coordinate.
       const ScaledTexture* texture = nullptr;
-      uint32_t coordinate = ~0u, derivatives = ~0u, offsets = ~0u;
+      uint32_t coordinate = ~0u, derivatives = ~0u, offsets = ~0u, sampler = ~0u;
       bool integer = false, store = false;
       const auto resourceAt = [&](uint32_t operand, uint32_t type, const std::vector<ScaledTexture>& list) -> const ScaledTexture* {
         if (operand >= count || operandType(tokens[operands[operand]]) != type || ((tokens[operands[operand]] >> 20) & 3) != 1
@@ -264,16 +267,19 @@ namespace dxup::d3d12::dxbc {
         case 0x6c: case 0x6d: case 0x7e:                         // lod, gather4, gather4_c
           texture = resourceAt(2, kResource, space.reads);
           coordinate = 1;
+          sampler = 3;
           break;
         case 0x49:                                               // sample_d
           texture = resourceAt(2, kResource, space.reads);
           coordinate = 1;
           derivatives = 4;
+          sampler = 3;
           break;
         case 0x7f: case 0x80:                                    // gather4_po, gather4_po_c
           texture = resourceAt(3, kResource, space.reads);
           coordinate = 1;
           offsets = 2;
+          sampler = 4;
           break;
         case 0x2d:                                               // ld
           texture = resourceAt(2, kResource, space.reads);
@@ -298,6 +304,18 @@ namespace dxup::d3d12::dxbc {
               return false;
           }
           break;
+      }
+
+      // A sampler that reads a border color beyond the texture (one indexed
+      // by a value counts as such when any does).
+      uint32_t border = 0;   // mask: x, y
+      if (texture && sampler < count && operandType(tokens[operands[sampler]]) == kSampler) {
+        const uint32_t token = tokens[operands[sampler]];
+        const uint32_t slot = ((token >> 20) & 3) == 1 && ((token >> 22) & 7) == 0 ? tokens[operands[sampler] + sizes[sampler] - 1] : ~0u;
+        for (uint32_t axis = 0; axis < 2; axis++) {
+          if (slot < 32 ? ((space.borderSamplers[axis] >> slot) & 1) != 0 : space.borderSamplers[axis] != 0)
+            border |= 1u << axis;
+        }
       }
 
       // Offsets in the instruction (sample controls) are texels of the full
@@ -347,11 +365,26 @@ namespace dxup::d3d12::dxbc {
             e.immInt(0, 0);
             e.end();
           }
+          if (border) {
+            e.begin(0x31); // lt
+            e.dst(kBeyond, 0x3);
+            e.imm(shareX, shareY);
+            e.src(kCoord, kXyxx);
+            e.end();
+          }
           e.begin(0x33);   // min
           e.dst(kCoord, 0x3);
           e.src(kCoord, kXyxx);
           e.imm((float(width) - kLast) / float(texture->width), (float(height) - kLast) / float(texture->height));
           e.end();
+          if (border) {
+            e.begin(0x37); // movc: out of the texture, as it is before the first texel
+            e.dst(kCoord, border);
+            e.src(kBeyond, kXyxx);
+            e.imm(2.0f, 2.0f);
+            e.src(kCoord, kXyxx);
+            e.end();
+          }
           for (uint32_t i = 0; derivatives != ~0u && i < 2; i++) {
             e.begin(0x38);
             e.dst(i ? kMore : kWork, 0xf);

@@ -3134,6 +3134,9 @@ namespace dxup {
     }
 
     IBackendSampler* GetBackendSampler() const { return static_cast<IBackendSampler*>(bindData(0)); }
+    bool readsBorder(int axis) const {
+      return (axis ? m_desc.AddressV : m_desc.AddressU) == D3D11_TEXTURE_ADDRESS_BORDER;
+    }
     // The same with bias more on its mip level of detail (the scene drawn
     // scaled inside its targets: textures as sharp as at the whole size).
     // Made on first use.

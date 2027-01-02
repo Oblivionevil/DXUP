@@ -2385,6 +2385,17 @@ namespace dxup {
       }
     }
 
+    // The samplers of a stage that read a border color beyond a texture.
+    template <typename Stage>
+    static void sceneBordersOf(const Stage& state, d3d12::dxbc::ScaledSpace& space) {
+      space.borderSamplers[0] = space.borderSamplers[1] = 0;
+      for (UINT slot = 0; slot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT && !space.reads.empty(); slot++) {
+        const auto* sampler = static_cast<D3D11SamplerState*>(state.samplers[slot]);
+        for (int axis = 0; sampler && axis < 2; axis++)
+          space.borderSamplers[axis] |= uint32_t(sampler->readsBorder(axis)) << slot;
+      }
+    }
+
     // A full-screen pass that replaces all of a color target: what was in it
     // does not matter.
     bool sceneReplaced(UINT target, const D3D11_TEXTURE2D_DESC& desc, uint32_t vertices) const {
@@ -2511,6 +2522,7 @@ namespace dxup {
         spaces[i].stores.clear();
         if (const IBackendShader* shader = shaders[i].second ? backendShaderOf(shaders[i].first, shaders[i].second) : nullptr)
           sceneReadsOf(stateOf(shaders[i].first), *shader, reads[i], spaces[i].reads);
+        sceneBordersOf(stateOf(shaders[i].first), spaces[i]);
         scaled |= reads[i].count != 0;
       }
       scaled = scaled && scene.drawing() && fits && targetCount;
@@ -2592,6 +2604,7 @@ namespace dxup {
       space.stores.clear();
       SceneReads reads;
       sceneReadsOf(m_state.cs, *shader, reads, space.reads);
+      sceneBordersOf(m_state.cs, space);
       bool scaled = reads.count != 0;
       for (uint64_t bits = m_sceneShaderCache.typedStores(*shader); bits && !scaled; bits &= bits - 1) {
         const UINT slot = lowestSetBit(bits);

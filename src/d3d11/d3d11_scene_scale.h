@@ -144,7 +144,7 @@ namespace dxup {
       }
       for (const auto& read : space.reads)
         key.insert(key.end(), { read.slot, read.width, read.height });
-      key.push_back(~0u);
+      key.insert(key.end(), { ~0u, space.reads.empty() ? 0u : space.borderSamplers[0], space.reads.empty() ? 0u : space.borderSamplers[1] });
       for (const auto& store : space.stores)
         key.insert(key.end(), { store.slot, store.width, store.height });
       const auto known = m_shaders.find(key);

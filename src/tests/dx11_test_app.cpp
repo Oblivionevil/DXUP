@@ -12850,8 +12850,9 @@ Output main(uint vertexId : SV_VertexID) {
 Texture2D<float4> scene : register(t3);
 Texture2D<float4> other : register(t1);
 SamplerState linearClamp : register(s0);
+SamplerState linearBorder : register(s2);
 cbuffer Sizes : register(b0) { float2 inverseSize; float2 size; int2 shift; };
-struct Output { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; float4 d : SV_Target3; float4 e : SV_Target4; float4 f : SV_Target5; };
+struct Output { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; float4 d : SV_Target3; float4 e : SV_Target4; float4 f : SV_Target5; float4 g : SV_Target6; };
 Output main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
   Output o;
   const float2 screen = position.xy * inverseSize;
@@ -12865,6 +12866,8 @@ Output main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
   // Texels beside it: offsets in the instruction and from a constant.
   o.e = float4(scene.SampleLevel(linearClamp, uv, 0, int2(-3, 2)).rg, scene.Load(int3(position.xy, 0), int2(4, -1)).rg);
   o.f = float4(scene.GatherGreen(linearClamp, screen, shift).yzwx);
+  // Beyond the texture: a border color across, the last texels down.
+  o.g = scene.SampleLevel(linearBorder, uv * 1.5f - 0.25f, 0);
   return o;
 }
 )";
@@ -12923,7 +12926,12 @@ void main(uint3 id : SV_DispatchThreadID) {
       std::memcpy(&sizes[5], &shiftY, 4);
       const D3D11_BUFFER_DESC cbDesc = { sizeof(sizes), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
       const D3D11_SUBRESOURCE_DATA cbData = { sizes, 0, 0 };
+      ComPtr<ID3D11SamplerState> borderSampler;
+      D3D11_SAMPLER_DESC borderDesc = samplerDesc;
+      borderDesc.AddressU = D3D11_TEXTURE_ADDRESS_BORDER;
+      borderDesc.BorderColor[0] = borderDesc.BorderColor[1] = borderDesc.BorderColor[2] = borderDesc.BorderColor[3] = 1.0f;
       if (FAILED(m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, vs.GetAddressOf()))
+       || FAILED(m_device->CreateSamplerState(&borderDesc, borderSampler.GetAddressOf()))
        || FAILED(m_device->CreateSamplerState(&samplerDesc, sampler.GetAddressOf()))
        || FAILED(m_device->CreateBuffer(&cbDesc, &cbData, cb.GetAddressOf()))) {
         error = "state creation failed";
@@ -12944,6 +12952,7 @@ void main(uint3 id : SV_DispatchThreadID) {
           space.targetWidth = width;
           space.targetHeight = height;
           space.reads.push_back({ 3, width, height });
+          space.borderSamplers[0] = 1u << 2;
           std::vector<uint8_t> out;
           if (!dxup::d3d12::dxbc::scaledSpace(psCode.data(), psCode.size(), space, out)) {
             error = formatString("scale %.3f: the pixel shader was not rewritten", double(scale));
@@ -12981,17 +12990,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         desc.SampleDesc.Count = 1;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         const D3D11_SUBRESOURCE_DATA sceneData = { texels.data(), width * 16, 0 }, zeroData = { zeros.data(), width * 16, 0 };
-        ComPtr<ID3D11Texture2D> scene, other, targets[8];
+        ComPtr<ID3D11Texture2D> scene, other, targets[9];
         ComPtr<ID3D11ShaderResourceView> sceneSrv, otherSrv;
-        ID3D11RenderTargetView* rtvs[6] = {};
-        ComPtr<ID3D11RenderTargetView> rtvHold[6];
+        ID3D11RenderTargetView* rtvs[7] = {};
+        ComPtr<ID3D11RenderTargetView> rtvHold[7];
         ComPtr<ID3D11UnorderedAccessView> uavs[2];
         hr = m_device->CreateTexture2D(&desc, &sceneData, scene.GetAddressOf());
         if (SUCCEEDED(hr)) hr = m_device->CreateTexture2D(&desc, &zeroData, other.GetAddressOf());
         if (SUCCEEDED(hr)) hr = m_device->CreateShaderResourceView(scene.Get(), nullptr, sceneSrv.GetAddressOf());
         if (SUCCEEDED(hr)) hr = m_device->CreateShaderResourceView(other.Get(), nullptr, otherSrv.GetAddressOf());
         // (4 and 5: the compute shader's.)
-        for (int i = 0; i < 8 && SUCCEEDED(hr); i++) {
+        for (int i = 0; i < 9 && SUCCEEDED(hr); i++) {
           const bool rendered = i < 4 || i > 5;
           desc.BindFlags = rendered ? D3D11_BIND_RENDER_TARGET : D3D11_BIND_UNORDERED_ACCESS;
           desc.Format = i != 5 ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32_FLOAT;
@@ -13019,7 +13028,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         m_context->PSSetShaderResources(1, 1, otherSrv.GetAddressOf());
         m_context->PSSetSamplers(0, 1, sampler.GetAddressOf());
         m_context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
-        m_context->OMSetRenderTargets(6, rtvs, nullptr);
+        m_context->PSSetSamplers(2, 1, borderSampler.GetAddressOf());
+        m_context->OMSetRenderTargets(7, rtvs, nullptr);
         m_context->Draw(3, 0);
         m_context->ClearState();
         m_context->CSSetShader(cs.Get(), nullptr, 0);
@@ -13030,8 +13040,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         m_context->CSSetUnorderedAccessViews(1, 2, uavList, nullptr);
         m_context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
         m_context->ClearState();
-        std::vector<float> got[8];
-        for (int i = 0; i < 8; i++) {
+        std::vector<float> got[9];
+        for (int i = 0; i < 9; i++) {
           targets[i]->GetDesc(&desc);
           desc.Usage = D3D11_USAGE_STAGING;
           desc.BindFlags = 0;
@@ -13070,6 +13080,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             float sampledBeside[4], gatheredBeside[4], loadedBeside[4];
             value(held(u - 3.0f / float(width), texelU), held(v + 2.0f / float(height), texelV), sampledBeside);
             value(u + float(shiftX) / float(width), held(v + float(shiftY) / float(height), texelV), gatheredBeside);
+            const float wideU = u * 1.5f - 0.25f, wideV = v * 1.5f - 0.25f;
+            float wide[4];
+            value(held(wideU, texelU), held(wideV, texelV), wide);
+            if (wideU < 0.0f || wideU > 1.0f)
+              wide[0] = wide[1] = 1.0f;
+            // (Half a texel at the border is a mixture.)
+            const bool mixed = std::fabs(wideU) < texelU || std::fabs(wideU - 1.0f) < texelU;
             const UINT fullX = UINT(u * float(width)), fullY = UINT(v * float(height));
             const bool loadable = fullX + 4 < width && fullY >= 1;
             value(held((float(fullX + 4) + 0.5f) / float(width), texelU), held((float(fullY) - 0.5f) / float(height), texelV), loadedBeside);
@@ -13103,6 +13120,8 @@ void main(uint3 id : SV_DispatchThreadID) {
               what = "a texel loaded beside it";
             } else if (std::fabs(got[7][at * 4] - gatheredBeside[1]) > 0.4f * texelV * 1.01f || std::fabs(got[7][at * 4 + 2] - gatheredBeside[1]) > 0.4f * texelV * 1.01f) {
               what = "texels gathered beside it";
+            } else if (!mixed && (std::fabs(got[8][at * 4] - wide[0]) > 0.002f || std::fabs(got[8][at * 4 + 1] - wide[1]) > 0.002f)) {
+              what = "beyond the texture with a border color";
             } else if (differs(&got[4][at * 4], load, 0.6f * (std::max)(texelU, texelV))) {
               what = "a compute shader's texel";
             } else if (got[5][at] != 1.0f) {
