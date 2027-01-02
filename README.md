@@ -264,6 +264,11 @@ full screen is only pretended and Present reports no occlusion. Meant for
 automated tests while someone works at the PC, not for play, and not for
 games with anti-cheat. DXUP's test programs honour it too.
 
+Games started with the file make no sound and run at low CPU and GPU
+priority. What a game does before its first window and picture still reaches
+the desktop it is on; started on a desktop of its own (`CreateDesktop`), it
+cannot take the foreground, the cursor or the keyboard from the user at all.
+
 ## Status and known issues
 
 - DXUP is tested on one PC with an NVIDIA GeForce RTX 5090. Other NVIDIA,

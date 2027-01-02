@@ -3131,18 +3131,6 @@ float4 main(float4 pos : SV_Position) : SV_Target {
       return true;
     }
 
-    // DXUP's d3d11.dll lies next to the program.
-    static bool runningOnDxup() {
-      wchar_t exePath[MAX_PATH] = {}, d3d11Path[MAX_PATH] = {};
-      HMODULE d3d11Module = GetModuleHandleW(L"d3d11.dll");
-      const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-      const DWORD d3d11Length = d3d11Module ? GetModuleFileNameW(d3d11Module, d3d11Path, MAX_PATH) : 0;
-      const wchar_t* exeName = std::wcsrchr(exePath, L'\\');
-      const wchar_t* d3d11Name = std::wcsrchr(d3d11Path, L'\\');
-      return exeLength && d3d11Length && exeName && d3d11Name && exeName - exePath == d3d11Name - d3d11Path
-        && !_wcsnicmp(exePath, d3d11Path, size_t(exeName - exePath));
-    }
-
     // What a texture made without initial data holds where a dropped one of
     // the same description lay a moment ago. Direct3D 11 leaves it undefined:
     // Windows' NVIDIA driver shows the old contents, but zeros in a D24S8
@@ -3243,7 +3231,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         report += std::string(report.empty() ? "" : ", ") + kind.name + " " + std::to_string(oldContents) + "/" + std::to_string(3 * kCount);
       }
       std::printf("  old contents in new textures: %s\n", report.c_str());
-      if (failures && runningOnDxup()) {
+      if (failures && runsOnDxup()) {
         error = "old contents: " + report;
         return false;
       }
@@ -23716,7 +23704,7 @@ float4 main(float4 p : SV_Position) : SV_Target { return value; }
       // The same values through an sRGB view are other bits. (Windows' AMD
       // driver leaves this clear out too, comparing the values only: checked
       // with DXUP's d3d11.dll.)
-      const bool dxupD3d11 = runningOnDxup();
+      const bool dxupD3d11 = runsOnDxup();
       const float gray[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
       m_context->ClearRenderTargetView(rtv.Get(), gray);
       m_context->ClearRenderTargetView(srgbRtv.Get(), gray);

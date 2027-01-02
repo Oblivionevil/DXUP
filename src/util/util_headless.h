@@ -17,8 +17,12 @@
 //   process's window is let go at each Present.
 // - The game's modules find its window in the foreground when they ask, and
 //   do not move the user's cursor (answerForeground).
+// - Games started through the file make no sound (util_headless_audio.h).
 // Everything stays in this process: thread hooks without a module, no
 // hooks in other programs. Not for anti-cheat protected games.
+// What a game does before its first window and picture still reaches the
+// user's desktop: start it on a desktop of its own (CreateDesktop), where
+// foreground, cursor and keyboard are out of its reach.
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -29,6 +33,7 @@
 #include <unordered_map>
 
 #include "util_paths.h"
+#include "util_headless_audio.h"
 
 namespace dxup::headless {
 
@@ -106,10 +111,25 @@ namespace dxup::headless {
       hooks[thread] = SetWindowsHookExW(WH_CBT, &cbtProc, nullptr, thread);
   }
 
-  // The front back to the window behind (the user's): the first visible
-  // top-level window of another process below this one.
+  // The window another program had in front last (watchThread).
+  inline std::atomic<HWND>& frontBefore() {
+    static std::atomic<HWND> window{nullptr};
+    return window;
+  }
+
+  // The front back to the user's window: the one that had it last, else the
+  // first visible top-level window of another process below this one. Also
+  // when nobody has it: a refused activation can leave that behind.
   inline void giveFrontAway(HWND window) {
-    if (GetForegroundWindow() != window)
+    HWND front = GetForegroundWindow();
+    if (front && front != window)
+      return;
+    HWND before = frontBefore().load(std::memory_order_relaxed);
+    if (before && IsWindow(before) && IsWindowVisible(before) && !IsIconic(before)) {
+      SetForegroundWindow(before);
+      return;
+    }
+    if (!front)
       return;
     for (HWND next = GetWindow(window, GW_HWNDNEXT); next; next = GetWindow(next, GW_HWNDNEXT)) {
       DWORD process = 0;
@@ -188,6 +208,13 @@ namespace dxup::headless {
   inline void CALLBACK windowEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
     if (object != OBJID_WINDOW || child != CHILDID_SELF || !topLevel(window))
       return;
+    DWORD owner = 0;
+    GetWindowThreadProcessId(window, &owner);
+    if (owner != GetCurrentProcessId()) {
+      if (event == EVENT_SYSTEM_FOREGROUND)
+        frontBefore().store(window, std::memory_order_relaxed);
+      return;
+    }
     adoptWindow(window);
     if (event == EVENT_SYSTEM_FOREGROUND)
       giveFrontAway(window);
@@ -195,7 +222,15 @@ namespace dxup::headless {
 
   inline DWORD WINAPI watchThread(void*) {
     const DWORD process = GetCurrentProcessId();
-    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &windowEvent, process, 0, WINEVENT_OUTOFCONTEXT);
+    // (Of every program, to know whose the front was; only told, nothing of
+    // this runs in them.)
+    if (HWND front = GetForegroundWindow()) {
+      DWORD owner = 0;
+      GetWindowThreadProcessId(front, &owner);
+      if (owner != process)
+        frontBefore().store(front, std::memory_order_relaxed);
+    }
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &windowEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
     SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, &windowEvent, process, 0, WINEVENT_OUTOFCONTEXT);
     // The windows there already.
     EnumWindows([](HWND window, LPARAM) -> BOOL {
@@ -205,6 +240,9 @@ namespace dxup::headless {
         adoptWindow(window);
       return TRUE;
     }, 0);
+    // (COM stays for this thread's life.)
+    if (dxupSiblingExists("dxup_headless.txt") && SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+      silenceProcess();
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
       DispatchMessageW(&message);

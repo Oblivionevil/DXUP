@@ -1600,6 +1600,12 @@ namespace dxup {
       traceCall(line);
     }
 
+    // What a texture holds of the scene drawn smaller (d3d11_scene_scale.h).
+    static const char* traceContents(ID3D11Resource* resource) {
+      const SceneContents contents = static_cast<D3D11Texture2D*>(resource)->sceneContents;
+      return contents == SceneContents::Scaled ? " SCALED" : contents == SceneContents::Uniform ? " cleared" : "";
+    }
+
     static std::string describeTraceResource(ID3D11Resource* resource) {
       if (!resource)
         return "null";
@@ -1609,8 +1615,8 @@ namespace dxup {
       if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
         D3D11_TEXTURE2D_DESC d = {};
         static_cast<ID3D11Texture2D*>(resource)->GetDesc(&d);
-        sprintf_s(out, "tex2d %ux%u fmt=%u mips=%u arr=%u samples=%u bind=0x%x", d.Width, d.Height,
-          static_cast<unsigned>(d.Format), d.MipLevels, d.ArraySize, d.SampleDesc.Count, d.BindFlags);
+        sprintf_s(out, "tex2d %p %ux%u fmt=%u mips=%u arr=%u samples=%u bind=0x%x%s", static_cast<void*>(resource), d.Width, d.Height,
+          static_cast<unsigned>(d.Format), d.MipLevels, d.ArraySize, d.SampleDesc.Count, d.BindFlags, traceContents(resource));
       } else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
         D3D11_TEXTURE3D_DESC d = {};
         static_cast<ID3D11Texture3D*>(resource)->GetDesc(&d);
@@ -6271,9 +6277,9 @@ namespace dxup {
         if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
           D3D11_TEXTURE2D_DESC d = {};
           static_cast<ID3D11Texture2D*>(resource)->GetDesc(&d);
-          sprintf_s(out, "tex2d %p %ux%u fmt=%u mips=%u arr=%u usage=%u bind=0x%x",
+          sprintf_s(out, "tex2d %p %ux%u fmt=%u mips=%u arr=%u usage=%u bind=0x%x%s",
             static_cast<void*>(resource), d.Width, d.Height, static_cast<unsigned>(d.Format), d.MipLevels, d.ArraySize,
-            static_cast<unsigned>(d.Usage), d.BindFlags);
+            static_cast<unsigned>(d.Usage), d.BindFlags, traceContents(resource));
         } else if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
           D3D11_BUFFER_DESC d = {};
           static_cast<ID3D11Buffer*>(resource)->GetDesc(&d);

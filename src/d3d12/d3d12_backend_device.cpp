@@ -1,4 +1,5 @@
 #include "d3d12_backend_device.h"
+#include "../util/util_headless.h"
 #include "d3d12_command_recorder.h"
 #include "d3d12_backend_context.h"
 #include "d3d12_cs_thread.h"
@@ -2391,28 +2392,30 @@ namespace dxup::d3d12 {
 
   // dxgi.highPriority: the process at high CPU priority (not realtime,
   // which would starve the system's own input and audio threads) and in the
-  // GPU scheduler's high class (realtime needs administrator rights). Once
-  // per process.
-  static void raiseProcessPriority() {
+  // GPU scheduler's high class (realtime needs administrator rights). Or
+  // below normal in both: headless games, which run beside the user's
+  // programs. Once per process.
+  static void setProcessPriority(bool high) {
     static std::once_flag once;
-    std::call_once(once, [] {
-      const BOOL cpu = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-      // D3DKMTSetProcessSchedulingPriorityClass (gdi32), 3 = high.
+    std::call_once(once, [high] {
+      const BOOL cpu = SetPriorityClass(GetCurrentProcess(), high ? HIGH_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS);
+      // D3DKMTSetProcessSchedulingPriorityClass (gdi32), 3 = high, 1 = below normal.
       using SetClassFn = LONG(APIENTRY*)(HANDLE, int);
       LONG gpu = -1;
       if (HMODULE gdi = LoadLibraryW(L"gdi32.dll")) {
         if (auto setClass = reinterpret_cast<SetClassFn>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")))
-          gpu = setClass(GetCurrentProcess(), 3);
+          gpu = setClass(GetCurrentProcess(), high ? 3 : 1);
       }
-      logMessage(LogLevel::Warn, "dxgi.highPriority: CPU priority class high %s, GPU scheduling class high %s (status 0x%08lx)",
-        cpu ? "set" : "refused", gpu == 0 ? "set" : "refused", static_cast<unsigned long>(gpu));
+      if (high)
+        logMessage(LogLevel::Warn, "dxgi.highPriority: CPU priority class high %s, GPU scheduling class high %s (status 0x%08lx)",
+          cpu ? "set" : "refused", gpu == 0 ? "set" : "refused", static_cast<unsigned long>(gpu));
     });
   }
 
   void D3D12BackendDevice::createCommandQueue() {
     const bool high = UserOverrides::get().highPriority;
-    if (high)
-      raiseProcessPriority();
+    if (high || (headless::enabled() && dxupSiblingExists("dxup_headless.txt")))
+      setProcessPriority(high);
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type     = D3D12_COMMAND_LIST_TYPE_DIRECT;
     queueDesc.Priority = high ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
