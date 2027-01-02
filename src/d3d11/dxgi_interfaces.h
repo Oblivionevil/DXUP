@@ -865,7 +865,8 @@ namespace dxup {
     const UINT clientHeight = haveClient ? UINT(client.bottom - client.top) : 0;
     if (overrides.upscalerQuality && overrides.upscaler && overrides.upscalerInject) {
       const UINT realWidth = width ? width : clientWidth, realHeight = height ? height : clientHeight;
-      if (upscalerQualitySize(realWidth, realHeight, appWidth, appHeight)) {
+      // (Direct3D 7-9 through d3d11.dll: the scene is scaled in its targets.)
+      if (!GetPropW(window, L"DXUP.OwnSize") && upscalerQualitySize(realWidth, realHeight, appWidth, appHeight)) {
         width = realWidth;
         height = realHeight;
         return true;

@@ -111,9 +111,9 @@ namespace dxup::d3d12 {
     // to its whole size afterwards, for the passes after the upscaler.
     D3D12BackendImage*  scaleDepth = nullptr;
     // The render size's last column (1) and row (2) or first ones (4, 8) hold
-    // nothing of the scene: its depth there as the one beside it. Set by
-    // runInjectedUpscaler, which knows from the jitter and where the scene's
-    // viewports begin without it (Direct3D 9's: half a pixel in).
+    // nothing of the scene: its depth there as the one beside it. Found by
+    // fillSceneEdges from the jitter and where the scene's viewports begin
+    // without it (Direct3D 9's: half a pixel in).
     uint32_t            shortEdges = 0;
     float               sceneOrigin[2] = {};
     Constant            jitter;            // float2: render pixels
@@ -1738,6 +1738,8 @@ namespace dxup::d3d12 {
                                                 uint32_t srcSamples);
     void runMsaaPass(MsaaPass pass, D3D12BackendImage* dst, D3D12BackendImage* src, DXGI_FORMAT format,
                      DXGI_FORMAT readFormat, const uint32_t* constants = nullptr);
+    void fillSceneEdges(UpscaleRequest& request, D3D12BackendImage* input, D3D12BackendImage* from);
+    Rc<IBackendImage>           m_edgeStrips[2];    // a column and a row on their way within an image
     // rescaleContents for a depth buffer: stencil untouched.
     void rescaleDepth(D3D12BackendImage* depth, float scale, bool up);
     Rc<IBackendImage>           m_scaleDepthCopy;

@@ -1363,6 +1363,7 @@ namespace dxup::d3d12 {
       request.velocityFormat = depthReadFormat(request.depthFormat != DXGI_FORMAT_UNKNOWN
         ? request.depthFormat : request.depth->getDesc().format);
     }
+    fillSceneEdges(request, request.color, nullptr);
     if (!runUpscaler(request)) {
       m_frameGenHudless = nullptr;
       return tell(false);
@@ -1499,37 +1500,7 @@ namespace dxup::d3d12 {
         resolveSubresource(input, 0, sceneColor, 0, passFormat);
       else
         copyImage(input, ImageSubresource{}, sceneColor, ImageSubresource{});
-      // Cards draw no pixel a viewport ends in, and none whose middle lies
-      // before it: moved by the jitter, the scene's viewports leave out its
-      // last or first column and row, which would show what was there before.
-      // They become as the ones beside them.
-      struct Side { uint32_t size, first, count, missing, beside; };
-      const auto side = [&](int axis, uint32_t size) {
-        const float start = request.sceneOrigin[axis] + request.jitterValue[axis] * request.jitterScale[axis];
-        Side s = { size, 0, size, ~0u, 0 };
-        if (size > 1 && start < 0.0f)
-          s = { size, 0, size - 1, size - 1, size - 2 };
-        else if (size > 1 && start > 0.5f)
-          s = { size, 1, size - 1, 0, 1 };
-        return s;
-      };
-      const Side x = side(0, request.directViewSize ? uint32_t(request.viewSizeValue[0]) : sceneDesc.width);
-      const Side y = side(1, request.directViewSize ? uint32_t(request.viewSizeValue[1]) : sceneDesc.height);
-      const bool column = x.missing != ~0u, row = y.missing != ~0u;
-      request.shortEdges = (column ? x.missing ? 1u : 4u : 0u) | (row ? y.missing ? 2u : 8u : 0u);
-      const auto fill = [&](uint32_t toX, uint32_t toY, uint32_t fromX, uint32_t fromY, uint32_t width, uint32_t height) {
-        const ImageCopyRegion region = { fromX, fromY, 0, width, height, 1 };
-        // (Not within one image; a resolved scene by way of the output.)
-        if (multisampled)
-          copyImageRegion(output, ImageSubresource{}, fromX, fromY, 0, input, ImageSubresource{}, &region);
-        copyImageRegion(input, ImageSubresource{}, toX, toY, 0, multisampled ? output : sceneColor, ImageSubresource{}, &region);
-      };
-      if (column)
-        fill(x.missing, y.first, x.beside, y.first, 1, y.count);
-      if (row)
-        fill(x.first, y.missing, x.first, y.beside, x.count, 1);
-      if (column && row)
-        fill(x.missing, y.missing, x.beside, y.beside, 1, 1);
+      fillSceneEdges(request, input, multisampled ? nullptr : sceneColor);
     }
     request.color = input;
     request.output = output;
@@ -1556,6 +1527,65 @@ namespace dxup::d3d12 {
     if (request.scaleDepth && request.directViewSize)
       rescaleDepth(request.scaleDepth, request.contentsScale, true);
     return true;
+  }
+
+  // Cards draw no pixel a viewport ends in, and none whose middle lies before
+  // it: moved by the jitter, the scene's viewports leave out its last or first
+  // column and row, which would show what was there before. In the upscaler's
+  // input they become as the ones beside them (from another image that holds
+  // the same picture, or the input itself); request.shortEdges tells the
+  // passes that read the depth.
+  void D3D12BackendContext::fillSceneEdges(UpscaleRequest& request, D3D12BackendImage* input, D3D12BackendImage* from) {
+    const ImageDesc& desc = input->getDesc();
+    struct Side { uint32_t first, count, missing, beside; };
+    const auto side = [&](int axis, uint32_t size) {
+      const float start = request.sceneOrigin[axis] + request.jitterValue[axis] * request.jitterScale[axis];
+      Side s = { 0, size, ~0u, 0 };
+      if (size > 1 && start < 0.0f)
+        s = { 0, size - 1, size - 1, size - 2 };
+      else if (size > 1 && start > 0.5f)
+        s = { 1, size - 1, 0, 1 };
+      return s;
+    };
+    const Side x = side(0, request.directViewSize ? uint32_t(request.viewSizeValue[0]) : desc.width);
+    const Side y = side(1, request.directViewSize ? uint32_t(request.viewSizeValue[1]) : desc.height);
+    const bool column = x.missing != ~0u, row = y.missing != ~0u;
+    request.shortEdges = (column ? x.missing ? 1u : 4u : 0u) | (row ? y.missing ? 2u : 8u : 0u);
+    const auto fill = [&](uint32_t toX, uint32_t toY, uint32_t fromX, uint32_t fromY, uint32_t width, uint32_t height) {
+      ImageCopyRegion region = { fromX, fromY, 0, width, height, 1 };
+      D3D12BackendImage* source = from;
+      if (!source) {
+        // (Nothing copies within an image: by way of a strip of a column's or
+        // a row's size.)
+        Rc<IBackendImage>& strip = m_edgeStrips[height > 1 || width == 1 ? 0 : 1];
+        const uint32_t stripWidth = &strip == &m_edgeStrips[0] ? 1u : desc.width, stripHeight = &strip == &m_edgeStrips[0] ? desc.height : 1u;
+        const ImageDesc* have = strip ? &strip->getDesc() : nullptr;
+        if (!have || have->width != stripWidth || have->height != stripHeight || have->format != desc.format) {
+          if (strip)
+            synchronize();
+          ImageDesc made = {};
+          made.type = ImageType::Tex2D;
+          made.width = stripWidth;
+          made.height = stripHeight;
+          made.depth = made.mipLevels = made.arraySize = made.sampleCount = 1;
+          made.format = desc.format;
+          made.bindFlags = BindFlags::ShaderResource;
+          strip = m_device->createImage(made);
+        }
+        source = static_cast<D3D12BackendImage*>(strip.get());
+        if (!source)
+          return;
+        copyImageRegion(source, ImageSubresource{}, 0, 0, 0, input, ImageSubresource{}, &region);
+        region.x = region.y = 0;
+      }
+      copyImageRegion(input, ImageSubresource{}, toX, toY, 0, source, ImageSubresource{}, &region);
+    };
+    if (column)
+      fill(x.missing, y.first, x.beside, y.first, 1, y.count);
+    if (row)
+      fill(x.first, y.missing, x.first, y.beside, x.count, 1);
+    if (column && row)
+      fill(x.missing, y.missing, x.beside, y.beside, 1, 1);
   }
 
   void D3D12BackendContext::rescaleDepth(D3D12BackendImage* depth, float scale, bool up) {

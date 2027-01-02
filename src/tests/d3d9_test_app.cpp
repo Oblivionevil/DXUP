@@ -7401,13 +7401,16 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
   // (constants in DXUP's ring, as in games). The 40th upscaled frame's
   // motion (dxup_upscaler_dump.bin) against the real one: the scene's from
   // the camera, none for the weapon. Returns 0 or the failed check.
-  int upscalerMotionChild(Runtime& runtime, const std::wstring& dir, bool userPointers) {
+  // With a path in `picture` the camera comes to rest instead, a sky is drawn
+  // in four scissored tiles, and the scene's picture after 260 frames is
+  // written there (256 x 256, X8R8G8B8).
+  int upscalerMotionChild(Runtime& runtime, const std::wstring& dir, bool userPointers, const char* picture = nullptr) {
     const std::wstring marker = dir + L"dxup_upscaler_dump.txt", dumpPath = dir + L"dxup_upscaler_dump.bin";
     const std::wstring profile = dir + L"dxup_upscaler_inject.txt";
     DeleteFileW(dumpPath.c_str());
     DeleteFileW(profile.c_str());
     DeleteFileW((dir + L"dxup_upscaler.txt").c_str());
-    if (FILE* file = _wfopen(marker.c_str(), L"w")) {
+    if (FILE* file = picture ? nullptr : _wfopen(marker.c_str(), L"w")) {
       std::fputs("120\n", file);
       std::fclose(file);
     }
@@ -7518,13 +7521,13 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
     IDirect3DSurface9* read = nullptr;
     if (FAILED(device->CreateOffscreenPlainSurface(size, size, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &read, nullptr)))
       return 31;
-    for (uint32_t frame = 0; frame < 900 && after < 48; frame++) {
+    for (uint32_t frame = 0; frame < (picture ? 260u : 900u) && after < 48; frame++) {
       after += dumped;
       float viewProj[16];
-      viewProjAt(float(frame), viewProj);
+      viewProjAt(float(picture ? (std::min)(frame, 80u) : frame), viewProj);
       device->SetRenderTarget(0, sceneSurface);
       device->SetDepthStencilSurface(depth);
-      device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, dumped ? 0xffff0000u : 0xff334d80u, 1.0f, 0);
+      device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, dumped || picture ? 0xffff0000u : 0xff334d80u, 1.0f, 0);
       device->BeginScene();
       device->SetRenderState(D3DRS_ZENABLE, TRUE);
       device->SetVertexShader(vs);
@@ -7563,6 +7566,24 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
         device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, marker, sizeof(Colored));
         device->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
       }
+      if (picture) {
+        // The sky behind it all, in tiles that meet at odd pixels (a seam
+        // shows red).
+        struct Colored { float x, y, z, rhw; DWORD color; };
+        const Colored sky[4] = { { -0.5f, -0.5f, 1.0f, 1.0f, 0xff3060a0u }, { extent, -0.5f, 1.0f, 1.0f, 0xff3060a0u },
+                                 { -0.5f, extent, 1.0f, 1.0f, 0xff80b0e0u }, { extent, extent, 1.0f, 1.0f, 0xff80b0e0u } };
+        device->SetVertexShader(nullptr);
+        device->SetPixelShader(nullptr);
+        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+        for (int tile = 0; tile < 4; tile++) {
+          const LONG tx[3] = { 0, 105, LONG(size) }, ty[3] = { 0, 35, LONG(size) };
+          const RECT rect = { tx[tile & 1], ty[tile >> 1], tx[(tile & 1) + 1], ty[(tile >> 1) + 1] };
+          device->SetScissorRect(&rect);
+          device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, sky, sizeof(Colored));
+        }
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+      }
       // The interface: the scene onto the back buffer.
       device->SetRenderTarget(0, back);
       device->SetDepthStencilSurface(nullptr);
@@ -7575,6 +7596,19 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
       device->EndScene();
       if (FAILED(device->Present(nullptr, nullptr, nullptr, nullptr)))
         return 32;
+      if (picture) {
+        D3DLOCKED_RECT locked = {};
+        if (frame + 1 < 260)
+          continue;
+        FILE* file = std::fopen(picture, "wb");
+        if (!file || FAILED(device->GetRenderTargetData(sceneSurface, read)) || FAILED(read->LockRect(&locked, nullptr, D3DLOCK_READONLY)))
+          return 42;
+        for (UINT y = 0; y < size; y++)
+          std::fwrite(static_cast<const uint8_t*>(locked.pBits) + size_t(y) * locked.Pitch, 4, size, file);
+        std::fclose(file);
+        read->UnlockRect();
+        continue;
+      }
       if ((frame & 15) == 0)
         dumped = GetFileAttributesW(dumpPath.c_str()) != INVALID_FILE_ATTRIBUTES;
       // The outermost columns and rows against the ones beside them, at every
@@ -7600,6 +7634,12 @@ VO main(float3 p : POSITION, float4 c : COLOR0) { VO o; o.p = float4(p.xy, 0.5, 
         }
         read->UnlockRect();
       }
+    }
+    if (picture) {
+      for (IUnknown* object : std::initializer_list<IUnknown*>{ read, worldBuffer, weaponBuffer, back, depth, sceneSurface, scene, ps, vs, device, d3d })
+        object->Release();
+      DestroyWindow(window);
+      return 0;
     }
     std::printf("upscaler edges: first column %.1f, last column %.1f, first row %.1f, last row %.1f from the next, others %.1f\n",
       edges[0], edges[1], edges[2], edges[3], beside);
@@ -8010,6 +8050,7 @@ int main(int argc, char** argv) {
   size_t benchShadersLimit = 0;
   bool childLoading = false, childLimiter = false, childDirect = false, childRaisedMsaa = false, childForcedMsaa = false, childSgssaa = false, childGlitch = false, childTrace = false, childInject = false, childMotion = false, childMotionUp = false, identifier = false, childDpi = false, childFloatStrict = false, childDropped = false, childUnlockedRead = false, childWorkerSwitch = false, smallTexturesOnWindows = false;
   int childSmallTextures = 0;
+  const char* childPicture = nullptr;
   int childRounds = 1;
   bool childSelfTest = false, dxupOnly = false, childWorker = false, childPresent = false;
   DWORD childException = 0;
@@ -8039,6 +8080,10 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--upscaler-motion-child") == 0) {
       childMotion = true;
       childMotionUp = i + 1 < argc && std::strcmp(argv[i + 1], "up") == 0;
+    }
+    else if (std::strcmp(argv[i], "--upscaler-picture-child") == 0 && i + 1 < argc) {
+      childMotion = true;
+      childPicture = argv[++i];
     }
     else if (std::strcmp(argv[i], "--frame-limiter-child") == 0) childLimiter = true;
     else if (std::strcmp(argv[i], "--present-child") == 0 && i + 4 < argc) {
@@ -8104,7 +8149,7 @@ int main(int argc, char** argv) {
   if (childInject)
     return upscalerInjectChild(dxup, dir);
   if (childMotion)
-    return upscalerMotionChild(dxup, dir, childMotionUp);
+    return upscalerMotionChild(dxup, dir, childMotionUp, childPicture);
   if (childLimiter)
     return frameLimiterChild(dxup);
 
@@ -8624,6 +8669,66 @@ int main(int argc, char** argv) {
     if (wantScene("upscaler_motion_objects")) {
       const int code = runWith(settings("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\n").c_str(), "--upscaler-motion-child", 180000);
       report("upscaler_motion_objects", code == 0, "code " + std::to_string(code));
+    }
+    // The scene drawn smaller inside its target (d3d11.upscalerQuality): near
+    // the picture at its whole size, at the edges and at tiles' seams too.
+    // (Not with d3d12only: the Direct3D 11 layer's work.)
+    if (wantScene("upscaler_render_size") && !prefix[0] && _stricmp(backendChoice, "d3d12only") != 0) {
+      char temp[MAX_PATH] = {};
+      GetTempPathA(MAX_PATH, temp);
+      const std::string path = std::string(temp) + "dxup_d3d9_render_size.bin";
+      const auto picture = [&](const char* more, std::vector<uint8_t>& out) {
+        DeleteFileA(path.c_str());
+        for (const wchar_t* name : { L"logdxup_dxup_d3d9.log", L"logdxup_dxgi.log", L"logdxup.log" })
+          DeleteFileW((dir + name).c_str());
+        const int code = runWith(settings(more).c_str(), ("--upscaler-picture-child \"" + path + "\"").c_str(), 180000);
+        out.assign(256 * 256 * 4, 0);
+        FILE* file = std::fopen(path.c_str(), "rb");
+        const bool read = file && std::fread(out.data(), 1, out.size(), file) == out.size();
+        if (file)
+          std::fclose(file);
+        DeleteFileA(path.c_str());
+        return code ? code : read ? 0 : 43;
+      };
+      std::vector<uint8_t> whole, scaled;
+      int code = picture("", whole);
+      std::string detail = "code " + std::to_string(code);
+      bool ok = code == 0;
+      for (const char* quality : { "quality", "balanced", "performance" }) {
+        if (!ok)
+          break;
+        code = picture((std::string("d3d11.upscaler = dxup\nd3d11.upscalerInject = true\nd3d11.upscalerQuality = ") + quality + "\n").c_str(), scaled);
+        const bool smaller = readLogs(dir).find("inside its targets") != std::string::npos;
+        // All of it, and the outermost two rows and columns and the seams.
+        double sum = 0.0, lines = 0.0;
+        uint32_t count = 0;
+        for (uint32_t y = 0; y < 256; y++) {
+          for (uint32_t x = 0; x < 256; x++) {
+            const size_t i = (size_t(y) * 256 + x) * 4;
+            const double d = (std::abs(whole[i] - scaled[i]) + std::abs(whole[i + 1] - scaled[i + 1]) + std::abs(whole[i + 2] - scaled[i + 2])) / 3.0;
+            sum += d;
+            if (x < 2 || x > 253 || y < 2 || y > 253 || (y < 40 && (x == 104 || x == 105)) || y == 34 || y == 35) {
+              lines += d;
+              count++;
+            }
+          }
+        }
+        sum /= 256.0 * 256.0;
+        lines /= count;
+        char text[160];
+        std::snprintf(text, sizeof(text), ", %s %s%.1f off (edges and seams %.1f)", quality, code ? ("code " + std::to_string(code) + " ").c_str() : "", sum, lines);
+        detail += std::string(text) + (smaller ? "" : ", not drawn smaller");
+        ok = code == 0 && smaller && sum < 6.0 && lines < 1.5 * sum + 1.0;
+        if (const char* keep = std::getenv("DXUP_KEEP_PICTURES")) {
+          for (const auto& p : { std::make_pair("whole", &whole), std::make_pair(quality, &scaled) }) {
+            if (FILE* file = std::fopen((std::string(keep) + "\\d3d9_" + p.first + ".bgra").c_str(), "wb")) {
+              std::fwrite(p.second->data(), 1, p.second->size(), file);
+              std::fclose(file);
+            }
+          }
+        }
+      }
+      report("upscaler_render_size", ok, detail);
     }
     // The same from user pointers (DXUP's vertex ring, last frame's vertices
     // drawn too) and a pre-transformed quad the CPU moves.

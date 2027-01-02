@@ -13935,6 +13935,21 @@ float4 main(uint vertexId : SV_VertexID) : SV_Position {
           std::printf("upscaler image dxup, scene at 59 %%: %.2f dB against the supersampled picture\n", scaledPsnr);
           if (!edgesWhole("scaled"))
             return false;
+          // A game that takes its size from a smaller back buffer, upscaled
+          // at Present (upscalerInject set and nothing known of the game).
+          for (const char* name : { "dxup_upscaler.txt", "dxup_upscaler_inject.txt" })
+            DeleteFileA((marker.substr(0, marker.find_last_of('\\') + 1) + name).c_str());
+          if (!runChildWithConfig(scaledConfig.c_str(), ("--upscaler-image-child present \"" + upscaled + "\"").c_str(), error) || !load(upscaled, up)) {
+            error = "at Present: " + (error.empty() ? std::string("the child wrote no picture") : error);
+            return false;
+          }
+          std::printf("upscaler image dxup, at Present from 59 %%: %.2f dB against the supersampled picture\n", psnr(up, ref));
+          if (!edgesWhole("at Present"))
+            return false;
+          if (psnr(up, ref) < aliasedPsnr - 1.5) {
+            error = "the frame upscaled at Present too poorly";
+            passed = false;
+          }
           if (psnr(withMips, ref) < scaledPsnr - 0.5) {
             error = formatString("scaled: a scene with mips comes to %.2f dB, one without to %.2f dB", psnr(withMips, ref), scaledPsnr);
             return false;
@@ -29469,6 +29484,8 @@ void main(uint2 id : SV_DispatchThreadID) {
 }
 
 namespace {
+  bool decodeScreenshot(const std::string& shot, UINT size, std::vector<uint8_t>& pixels);
+
   // See testUpscalerImageQuality. "reference": the still scene supersampled
   // 16 times (viewport offsets of a 4x4 grid, averaged) and drawn once,
   // written as floats (RGB, 256x256) to the two paths; "upscaled": the scene
@@ -29477,7 +29494,7 @@ namespace {
   // application makes from it every frame. Returns 0 or the failed step.
   int runUpscalerImageChild(const char* mode, const char* path, const char* aliasedPath) {
     constexpr UINT size = 256;
-    const bool reference = std::strcmp(mode, "reference") == 0, mips = std::strcmp(mode, "mips") == 0;
+    const bool reference = std::strcmp(mode, "reference") == 0, mips = std::strcmp(mode, "mips") == 0, atPresent = std::strcmp(mode, "present") == 0;
     WNDCLASSA windowClass = {};
     windowClass.lpfnWndProc = DefWindowProcA;
     windowClass.hInstance = GetModuleHandleA(nullptr);
@@ -29504,6 +29521,15 @@ namespace {
     if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
           D3D11_SDK_VERSION, &scDesc, swapChain.GetAddressOf(), device.GetAddressOf(), nullptr, context.GetAddressOf())))
       return 3;
+    // "present": a game that draws at the size its back buffer says.
+    UINT drawn = size;
+    if (atPresent) {
+      swapChain->GetDesc(&scDesc);
+      drawn = scDesc.BufferDesc.Width;
+      std::printf("upscaler image: the back buffer is %ux%u\n", drawn, scDesc.BufferDesc.Height);
+      if (drawn >= size)
+        return 12;
+    }
     // Thin pillars and fine stripes on the floor: what aliases.
     static const char* kVs = R"(
 cbuffer Camera : register(b0) { row_major float4x4 viewProj; };
@@ -29560,7 +29586,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
      || !compiler.compile(kCopyPs, "main", "ps_5_0", blob, error)
      || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, copyPs.GetAddressOf())))
       return 4;
-    D3D11_TEXTURE2D_DESC desc = { size, size, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT,
+    D3D11_TEXTURE2D_DESC desc = { drawn, drawn, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT,
       D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
     ComPtr<ID3D11Texture2D> scene, depth, backBuffer, staging;
     ComPtr<ID3D11RenderTargetView> sceneRtv, backRtv;
@@ -29623,7 +29649,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
       const float clear[4] = { 0.2f, 0.3f, 0.5f, 1.0f };
       context->ClearRenderTargetView(sceneRtv.Get(), clear);
       context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-      const D3D11_VIEWPORT viewport = { offsetX, offsetY, float(size), float(size), 0.0f, 1.0f };
+      const D3D11_VIEWPORT viewport = { offsetX, offsetY, float(drawn), float(drawn), 0.0f, 1.0f };
       context->OMSetRenderTargets(1, sceneRtv.GetAddressOf(), dsv.Get());
       context->RSSetViewports(1, &viewport);
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -29634,7 +29660,7 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
         context->DrawInstanced(36, 17, 0, 0);
     };
     auto present = [&]() {
-      const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(size), float(size), 0.0f, 1.0f };
+      const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, float(drawn), float(drawn), 0.0f, 1.0f };
       context->OMSetRenderTargets(1, backRtv.GetAddressOf(), nullptr);
       if (mips)
         context->GenerateMips(sceneSrv.Get());
@@ -29698,6 +29724,39 @@ float4 main(float4 position : SV_Position) : SV_Target { return scene.Load(int3(
     for (uint32_t frame = 0; frame < 240; frame++) {
       drawScene(0.0f, 0.0f);
       present();
+    }
+    if (atPresent) {
+      // The upscaler works at Present: the picture as DXUP shows it. (Of
+      // eight frames, added up: a jitter of its own each.)
+      char dllPath[MAX_PATH] = {};
+      HMODULE module = GetModuleHandleA("d3d11.dll");
+      if (!module || !GetModuleFileNameA(module, dllPath, MAX_PATH))
+        return 13;
+      std::string dir = dllPath;
+      dir.resize(dir.find_last_of("\\/") + 1);
+      const std::string marker = dir + "dxup_screenshot.txt", shot = dir + "dxup_test_upscaled.png";
+      std::vector<uint8_t> pixels;
+      picture.assign(size_t(size) * size * 3, 0.0f);
+      for (int taken = 0; taken < 8; taken++) {
+        DeleteFileA(shot.c_str());
+        if (FILE* file = std::fopen(marker.c_str(), "w")) {
+          std::fputs("dxup_test_upscaled.png\n", file);
+          std::fclose(file);
+        }
+        bool found = false;
+        for (uint32_t frame = 0; frame < 2000 && !found; frame++) {
+          drawScene(0.0f, 0.0f);
+          present();
+          found = GetFileAttributesA(marker.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(shot.c_str()) != INVALID_FILE_ATTRIBUTES;
+          Sleep(1);
+        }
+        DeleteFileA(marker.c_str());
+        if (!found || !decodeScreenshot(shot, size, pixels))
+          return 14;
+        for (size_t i = 0; i < pixels.size(); i++)
+          picture[i] += float(pixels[i / 3 * 3 + 2 - i % 3]) / 255.0f / 8.0f;
+      }
+      return write(path, picture) ? 0 : 15;
     }
     // The scene as the upscaler left it (it writes back into the scene).
     drawScene(0.0f, 0.0f);
@@ -30096,6 +30155,40 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     return 0;
   }
 
+  // A screenshot of DXUP's, size x size (BGR): written on a thread of its own,
+  // decoded once it is whole, then deleted.
+  bool decodeScreenshot(const std::string& shot, UINT size, std::vector<uint8_t>& pixels) {
+    pixels.assign(size_t(size) * size * 3, 0);
+    bool decoded = false;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+      const GUID clsidFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+      const GUID bgr24 = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c } };
+      ComPtr<IWICImagingFactory> factory;
+      if (SUCCEEDED(CoCreateInstance(clsidFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.GetAddressOf())))) {
+        const std::wstring widePath(shot.begin(), shot.end());
+        for (int attempt = 0; attempt < 40 && !decoded; attempt++) {
+          Sleep(50);
+          ComPtr<IWICBitmapDecoder> decoder;
+          ComPtr<IWICBitmapFrameDecode> frame;
+          ComPtr<IWICFormatConverter> converter;
+          UINT width = 0, height = 0;
+          decoded = SUCCEEDED(factory->CreateDecoderFromFilename(widePath.c_str(), nullptr, GENERIC_READ,
+                      WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf()))
+                 && SUCCEEDED(decoder->GetFrame(0, frame.GetAddressOf()))
+                 && SUCCEEDED(frame->GetSize(&width, &height)) && width == size && height == size
+                 && SUCCEEDED(factory->CreateFormatConverter(converter.GetAddressOf()))
+                 && SUCCEEDED(converter->Initialize(frame.Get(), bgr24, WICBitmapDitherTypeNone, nullptr, 0.0,
+                      WICBitmapPaletteTypeCustom))
+                 && SUCCEEDED(converter->CopyPixels(nullptr, size * 3, UINT(pixels.size()), pixels.data()));
+        }
+      }
+    }
+    CoUninitialize();
+    DeleteFileA(shot.c_str());
+    return decoded;
+  }
+
   // See testScreenshot: a 256x256 swap chain cleared to a blue-ish colour
   // with a red top left quadrant; dxup_screenshot.txt asks DXUP for a
   // screenshot, which is decoded and checked. Returns 0 or the failed step.
@@ -30165,36 +30258,8 @@ float4 main(float4 position : SV_Position) : SV_Target { return image.Load(int3(
     DeleteFileA(marker.c_str());
     if (!found)
       return 10;
-    // The file is written on a thread of DXUP's: decode it once it is whole.
-    std::vector<uint8_t> pixels(size_t(size) * size * 3);
-    bool decoded = false;
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    {
-      const GUID clsidFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
-      const GUID bgr24 = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c } };
-      ComPtr<IWICImagingFactory> factory;
-      if (SUCCEEDED(CoCreateInstance(clsidFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.GetAddressOf())))) {
-        const std::wstring widePath(shot.begin(), shot.end());
-        for (int attempt = 0; attempt < 40 && !decoded; attempt++) {
-          Sleep(50);
-          ComPtr<IWICBitmapDecoder> decoder;
-          ComPtr<IWICBitmapFrameDecode> frame;
-          ComPtr<IWICFormatConverter> converter;
-          UINT width = 0, height = 0;
-          decoded = SUCCEEDED(factory->CreateDecoderFromFilename(widePath.c_str(), nullptr, GENERIC_READ,
-                      WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf()))
-                 && SUCCEEDED(decoder->GetFrame(0, frame.GetAddressOf()))
-                 && SUCCEEDED(frame->GetSize(&width, &height)) && width == size && height == size
-                 && SUCCEEDED(factory->CreateFormatConverter(converter.GetAddressOf()))
-                 && SUCCEEDED(converter->Initialize(frame.Get(), bgr24, WICBitmapDitherTypeNone, nullptr, 0.0,
-                      WICBitmapPaletteTypeCustom))
-                 && SUCCEEDED(converter->CopyPixels(nullptr, size * 3, UINT(pixels.size()), pixels.data()));
-        }
-      }
-    }
-    CoUninitialize();
-    DeleteFileA(shot.c_str());
-    if (!decoded)
+    std::vector<uint8_t> pixels;
+    if (!decodeScreenshot(shot, size, pixels))
       return 11;
     auto matches = [&](UINT x, UINT y, int b, int g, int r) {
       const uint8_t* p = pixels.data() + (size_t(y) * size + x) * 3;

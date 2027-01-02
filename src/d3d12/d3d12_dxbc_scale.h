@@ -44,10 +44,11 @@ namespace dxup::d3d12::dxbc {
   }
 
   // Where an edge at `place` of the full size lies (viewports, scissors): one
-  // between pixels stays one, and neighbours go on meeting there.
+  // between pixels stays one, and neighbours go on meeting there. What it lies
+  // within a pixel (a jitter, Direct3D 9's half) is kept in proportion.
   inline float scaledEdge(float place, uint32_t size, float scale) {
-    const float scaled = place * scaledShare(size, scale);
-    return place == std::floor(place) ? std::ceil(scaled - 0.5f) : scaled;
+    const float share = scaledShare(size, scale), pixel = std::floor(place);
+    return std::ceil(pixel * share - 0.5f) + (place - pixel) * share;
   }
 
   // The constants of DXUP's passes that bring a texture's contents to the

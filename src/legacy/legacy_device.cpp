@@ -6955,6 +6955,10 @@ namespace dxup::legacy {
       if (m_tearing)
         desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
       created->flags = desc.Flags;
+      // (DXUP's DXGI: no buffers smaller than this for d3d11.upscalerQuality.
+      // Direct3D 7-9 games size their rendering themselves, and the back
+      // buffer they draw into is not this one: only the picture would shrink.)
+      SetPropW(window, L"DXUP.OwnSize", reinterpret_cast<HANDLE>(1));
       HRESULT hr = m_factory->CreateSwapChainForHwnd(m_device.get(), window, &desc, nullptr, nullptr, created->swapChain.put());
       if (FAILED(hr))
         return hr;
