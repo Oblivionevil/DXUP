@@ -12891,6 +12891,24 @@ void main(uint3 id : SV_DispatchThreadID) {
       const auto value = [](float u, float v, float out[4]) {
         out[0] = 0.2f + 0.5f * u; out[1] = 0.3f + 0.4f * v; out[2] = u * v; out[3] = 1.0f - 0.5f * u;
       };
+      // Where viewports' edges go: the whole size to the whole part, pixels'
+      // edges to pixels' edges no further than half a pixel off, and a jitter
+      // (to either side) in proportion.
+      for (const float scale : { 2.0f / 3.0f, 0.5f, 1.0f / 1.7f, 1.0f / 3.0f }) {
+        using namespace dxup::d3d12::dxbc;
+        const float share = scaledShare(width, scale);
+        bool right = scaledEdge(float(width), width, scale) == float(scaledExtent(width, scale)) && scaledEdge(0.0f, width, scale) == 0.0f;
+        for (int pixel = -3; pixel <= int(width) + 3; pixel++) {
+          const float edge = scaledEdge(float(pixel), width, scale);
+          right &= edge == std::floor(edge) && std::fabs(edge - float(pixel) * share) <= 0.5001f;
+          for (const float off : { -0.45f, -0.2f, 0.1f, 0.3f, 0.5f })
+            right &= std::fabs(scaledEdge(float(pixel) + off, width, scale) - edge - off * share) < 1e-3f;
+        }
+        if (!right) {
+          error = formatString("%u pixels, scale %.3f: viewport edges", width, double(scale));
+          return false;
+        }
+      }
       ComPtr<ID3D11VertexShader> vs;
       ComPtr<ID3D11SamplerState> sampler;
       ComPtr<ID3D11Buffer> cb;
